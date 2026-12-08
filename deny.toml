@@ -1,0 +1,18 @@
+[advisories]
+multiple-versions = "deny"
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+
+[bans]
+multiple-versions = "deny"
+candle-core = "deny"
+mlx-rs = "deny"
+tch = "deny"
+burn = "deny"
+wgpu = "deny"
+pyo3 = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
