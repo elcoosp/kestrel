@@ -7,10 +7,10 @@
 
 ### Axioms (priority order)
 
-1. **Every decode iteration is a bandwidth transaction.** Minimize bytes per *committed* token. Launch overhead, sampling, IPC and SSD access must hide under that transaction.
+1. **Every decode iteration is a bandwidth transaction.** Minimize bytes per _committed_ token. Launch overhead, sampling, IPC and SSD access must hide under that transaction.
 2. **Nothing anonymous grows.** Memory is either fixed-size wired GPU memory or clean file-backed pages. Zero swap by construction.
 3. **The prefix is an asset.** Snapshot once, persist to NVMe by content hash, restore in <2 ms, branch copy-on-write, stream-prefill tool output while the tool is still running.
-4. **The CPU is never in the token loop.** Drafting, verification, acceptance, and state commit are GPU-resident. The CPU runs a short *inter-iteration gap* (Engram gather, grammar masks) that overlaps early-layer GPU work.
+4. **The CPU is never in the token loop.** Drafting, verification, acceptance, and state commit are GPU-resident. The CPU runs a short _inter-iteration gap_ (Engram gather, grammar masks) that overlaps early-layer GPU work.
 5. **Determinism.** Batch-invariant decode kernels, fixed reduction orders, no float atomics, seeded sampling, record/replay as a CI gate.
 
 ---
@@ -25,34 +25,34 @@
 
 ### 0.2 Errata against the two earlier drafts (all fixed below)
 
-| # | Earlier claim | Problem | Fix in this document |
-|---|---|---|---|
-| E1 | "Tree-verify weight traffic is identical to B=1" | False for MoE: W verified tokens touch the **union** of their expert sets (≈4.7× routed bytes at W=5 if routing is independent) | Explicit union model, cost-aware window controller (§7) |
-| E2 | GDN rollback replay "<0.2 ms amortized" | Partial reject is the *common* case; eager replay costs ≈1.3 ms (≈5 %) per iteration | **Deferred-commit replay**: zero extra state traffic (§8.3) |
-| E3 | CPU suffix/n-gram matcher "runs while GPU executes iteration *i*" | Its context is stale by one iteration; also forces CPU into the loop | GPU-resident n-gram draft index (§7.2) |
-| E4 | CPU Engram gather fully hidden by previous iteration | Engram keys depend on the *new* draft-tree tokens, known only at iteration boundary | Two-CB iteration; gather overlaps layers 0–1 (§6) |
-| E5 | "~6.5 TFLOPS achieved f16" | M4 10-core peak ≈4.3 TFLOPS; ~2.5 TFLOPS is a realistic matmul ceiling | Prefill ≈350–450 tok/s; TTFT numbers corrected (§10, §11) |
-| E6 | "Expert weights read once from SLC across the batch" | Unfounded cache assumption | Explicit expert-major token grouping so each expert is streamed once by construction (§5.3) |
-| E7 | 20 B Q4 groups loaded with byte loops | Unaligned, ALU-bound, poor coalescing | Plane-split T8×256 tiles, 16 B vector loads (§4, §5.2) |
-| E8 | Expert FFN inter ≈192 ↩ | Inconsistent with 35B backbone | I=512 ↩ (256×40×3×2048×512 = 32.2B experts ✓) |
-| E9 | Hot-path result publication waits for CB completion | Adds ~100 µs/iter | Fast-path epoch word + completion-handler fallback (§2.4) |
-| E10 | Abliterated-checkpoint note | Out of scope for an architecture doc | Removed |
+| #   | Earlier claim                                                     | Problem                                                                                                                         | Fix in this document                                                                        |
+| --- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| E1  | "Tree-verify weight traffic is identical to B=1"                  | False for MoE: W verified tokens touch the **union** of their expert sets (≈4.7× routed bytes at W=5 if routing is independent) | Explicit union model, cost-aware window controller (§7)                                     |
+| E2  | GDN rollback replay "<0.2 ms amortized"                           | Partial reject is the _common_ case; eager replay costs ≈1.3 ms (≈5 %) per iteration                                            | **Deferred-commit replay**: zero extra state traffic (§8.3)                                 |
+| E3  | CPU suffix/n-gram matcher "runs while GPU executes iteration _i_" | Its context is stale by one iteration; also forces CPU into the loop                                                            | GPU-resident n-gram draft index (§7.2)                                                      |
+| E4  | CPU Engram gather fully hidden by previous iteration              | Engram keys depend on the _new_ draft-tree tokens, known only at iteration boundary                                             | Two-CB iteration; gather overlaps layers 0–1 (§6)                                           |
+| E5  | "~6.5 TFLOPS achieved f16"                                        | M4 10-core peak ≈4.3 TFLOPS; ~2.5 TFLOPS is a realistic matmul ceiling                                                          | Prefill ≈350–450 tok/s; TTFT numbers corrected (§10, §11)                                   |
+| E6  | "Expert weights read once from SLC across the batch"              | Unfounded cache assumption                                                                                                      | Explicit expert-major token grouping so each expert is streamed once by construction (§5.3) |
+| E7  | 20 B Q4 groups loaded with byte loops                             | Unaligned, ALU-bound, poor coalescing                                                                                           | Plane-split T8×256 tiles, 16 B vector loads (§4, §5.2)                                      |
+| E8  | Expert FFN inter ≈192 ↩                                           | Inconsistent with 35B backbone                                                                                                  | I=512 ↩ (256×40×3×2048×512 = 32.2B experts ✓)                                               |
+| E9  | Hot-path result publication waits for CB completion               | Adds ~100 µs/iter                                                                                                               | Fast-path epoch word + completion-handler fallback (§2.4)                                   |
+| E10 | Abliterated-checkpoint note                                       | Out of scope for an architecture doc                                                                                            | Removed                                                                                     |
 
 ### 0.3 Working dimensions `↩`
 
-| Symbol | Value ↩ | Rationale |
-|---|---|---|
-| `d_model` | 2048 | scratch, TG memory |
-| `vocab` | 151,936 | lm_head = 311M params |
-| GDN | 32 v-heads, 16 qk-heads, d=128; state 32×128×128 f32 = **2 MiB/layer** | 60 MiB total; conv state (width 4, 8192 ch) ≈3 MiB total |
-| QSA | 16 q-heads, 4 KV-heads, d_head 128 (KV elems/token/layer = 1024) | |
-| QSA layer ids | {3,7,…,39} | u64 bitmask in `ModelConfig` |
-| Expert FFN inter `I` | 512 | solves 35B backbone |
-| Active split (params) | routed ≈1.0B, non-routed ≈1.9B (GDN 1.0, QSA 0.2, shared 0.13, lm_head 0.31, routers/norms 0.05, MTP-incremental ~0.4 at draft time) | sums to ≈3B |
-| Active bytes | non-routed **D = 1.24 GB** (≈5.2 bpw, upgraded tensors), routed **R = 0.56 GB** (4.5 bpw) | |
-| Per-iteration state/KV traffic **S** | 0.19 GB (GDN r+w 0.126, sparse KV + block summaries 0.065) | |
-| Engram | 10.0M rows × 2048 dim, R=8 rows/token (multi-head n-gram hashes) | structure `↩`: converter reads real layout; gating math runs on GPU |
-| MTP incremental active | ~0.4B ≈ 0.27 GB/draft step | **highest-risk assumption** (§13.1) |
+| Symbol                               | Value ↩                                                                                                                              | Rationale                                                           |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| `d_model`                            | 2048                                                                                                                                 | scratch, TG memory                                                  |
+| `vocab`                              | 151,936                                                                                                                              | lm_head = 311M params                                               |
+| GDN                                  | 32 v-heads, 16 qk-heads, d=128; state 32×128×128 f32 = **2 MiB/layer**                                                               | 60 MiB total; conv state (width 4, 8192 ch) ≈3 MiB total            |
+| QSA                                  | 16 q-heads, 4 KV-heads, d_head 128 (KV elems/token/layer = 1024)                                                                     |                                                                     |
+| QSA layer ids                        | {3,7,…,39}                                                                                                                           | u64 bitmask in `ModelConfig`                                        |
+| Expert FFN inter `I`                 | 512                                                                                                                                  | solves 35B backbone                                                 |
+| Active split (params)                | routed ≈1.0B, non-routed ≈1.9B (GDN 1.0, QSA 0.2, shared 0.13, lm_head 0.31, routers/norms 0.05, MTP-incremental ~0.4 at draft time) | sums to ≈3B                                                         |
+| Active bytes                         | non-routed **D = 1.24 GB** (≈5.2 bpw, upgraded tensors), routed **R = 0.56 GB** (4.5 bpw)                                            |                                                                     |
+| Per-iteration state/KV traffic **S** | 0.19 GB (GDN r+w 0.126, sparse KV + block summaries 0.065)                                                                           |                                                                     |
+| Engram                               | 10.0M rows × 2048 dim, R=8 rows/token (multi-head n-gram hashes)                                                                     | structure `↩`: converter reads real layout; gating math runs on GPU |
+| MTP incremental active               | ~0.4B ≈ 0.27 GB/draft step                                                                                                           | **highest-risk assumption** (§13.1)                                 |
 
 ---
 
@@ -104,25 +104,25 @@ pub struct RingHeader {                      // 512 B, slots begin at +512
 }
 ```
 
-Cursors are monotonic `u64`; `index = cursor % slot_count`. Producer: Acquire `tail` → write slot → Release `head`. 4096 slots (256 KB/ring). Header fields are line-isolated (Apple cache line = 128 B). Backpressure is applied *between* iterations, never mid-CB.
+Cursors are monotonic `u64`; `index = cursor % slot_count`. Producer: Acquire `tail` → write slot → Release `head`. 4096 slots (256 KB/ring). Header fields are line-isolated (Apple cache line = 128 B). Backpressure is applied _between_ iterations, never mid-CB.
 
 **One E2aSlot per iteration** carries up to 8 committed tokens: the harness sees bursts, not per-token events.
 
 ### 2.3 Regions
 
-| Region | Size | Contents | GPU-wrapped |
-|---|---|---|---|
-| `ring.a2e` / `ring.e2a` | 256 KB × 2 | slots | e2a: yes |
-| `blob` | 16 MB | token arena (u32), DFA tables, stream buffers | no |
-| `logits` | 4 × 608 KB + top-64 lists | f32 logits slots (rarely fully written, §9) | yes |
-| `mask` | 128 × 74 KB ≈ 9.5 MB | DFA-state → vocab bitmask rows + allowed lists | yes |
-| `engram_stage` | 2 × 64 KB | CPU-gathered Layer-2 vectors per tree node | yes |
+| Region                  | Size                      | Contents                                       | GPU-wrapped |
+| ----------------------- | ------------------------- | ---------------------------------------------- | ----------- |
+| `ring.a2e` / `ring.e2a` | 256 KB × 2                | slots                                          | e2a: yes    |
+| `blob`                  | 16 MB                     | token arena (u32), DFA tables, stream buffers  | no          |
+| `logits`                | 4 × 608 KB + top-64 lists | f32 logits slots (rarely fully written, §9)    | yes         |
+| `mask`                  | 128 × 74 KB ≈ 9.5 MB      | DFA-state → vocab bitmask rows + allowed lists | yes         |
+| `engram_stage`          | 2 × 64 KB                 | CPU-gathered Layer-2 vectors per tree node     | yes         |
 
 Total ≈ 27 MB.
 
 ### 2.4 GPU → harness publication
 
-- **Fast path:** `accept_commit` writes the E2aSlot body, then a device-scope `atomic_store_explicit(…, memory_order_release)` to the slot's `seq`. The daemon *and* harness spin-poll `seq` (Acquire). This works in practice on Apple unified memory but is **not documented as guaranteed** (risk R6).
+- **Fast path:** `accept_commit` writes the E2aSlot body, then a device-scope `atomic_store_explicit(…, memory_order_release)` to the slot's `seq`. The daemon _and_ harness spin-poll `seq` (Acquire). This works in practice on Apple unified memory but is **not documented as guaranteed** (risk R6).
 - **Guaranteed path:** the completion handler of the CB stores the ring `head` with Release. Whichever arrives first advances the harness; both are idempotent.
 - The harness never touches Metal.
 
@@ -145,30 +145,30 @@ Two classes, deliberately:
 - **Class W (wired, GPU-resident):** weights (`mmap` of the `.q4m4` compute sections wrapped as no-copy `MTLBuffer`s), KV pool, states, scratch. Pinned permanently by **one `MTLResidencySet`** attached to the queue. All buffers `StorageModeShared`, `hazardTrackingModeUntracked`, `setPurgeableState(.nonVolatile)`.
 - **Class F (clean file pages, evictable):** the Engram table. **Never GPU-mapped.** Under pressure macOS drops and re-reads clean pages from NVMe; clean pages are never swapped. This is the structural reason there is no swap thrash.
 
-| Component | GB | Class | Notes |
-|---|---:|---|---|
-| Compute weights (`.q4m4`) | 19.50 | W | hard budget (§4.5) |
-| QSA KV pool, Q8, 128k ctx ↩ | 1.426 | W | 10,880 B/token; paged (64-token pages) |
-| KV staging, block tables, block summaries | 0.10 | W | mean-pooled K per page for sparse select |
-| GDN live states ping-pong (2 × 60 MiB) | 0.126 | W | §8.3 |
-| GDN conv states + replay-input cache + MTP state | 0.02 | W | replay cache ≈0.5 MB/node × 8 × 2 |
-| Snapshot arena: 8 slots × 64 MiB | 0.54 | W | T0 ×1, T1 ×1, turn checkpoints ×6; KV shared CoW |
-| Scratch `MTLHeap` | 0.40 | W | 2048-token prefill tiles, MoE intermediates |
-| GPU n-gram draft index + token history | 0.04 | W | §7.2 |
-| GPU-wrapped shm | 0.03 | W | |
-| **Wired subtotal** | **≈22.2** | | requires `iogpu.wired_limit_mb ≈ 24576` (verify default first) |
-| Engram table on NVMe | 15.7 | F | `MADV_RANDOM`; explicit `F_RDADVISE` |
-| Engram hot set (governed) | ≤4.5 | F | system-prompt n-grams stay hot naturally |
-| Daemon runtime (Rust heap, tokenizer, DFA) | 0.35 | anon | bounded, no per-token allocation |
-| **Daemon peak RSS** | **≈27.1** | | **<28 GB ✓** |
-| macOS + harness | ~4.5 | — | outside daemon; governors absorb |
+| Component                                        |        GB | Class | Notes                                                          |
+| ------------------------------------------------ | --------: | ----- | -------------------------------------------------------------- |
+| Compute weights (`.q4m4`)                        |     19.50 | W     | hard budget (§4.5)                                             |
+| QSA KV pool, Q8, 128k ctx ↩                      |     1.426 | W     | 10,880 B/token; paged (64-token pages)                         |
+| KV staging, block tables, block summaries        |      0.10 | W     | mean-pooled K per page for sparse select                       |
+| GDN live states ping-pong (2 × 60 MiB)           |     0.126 | W     | §8.3                                                           |
+| GDN conv states + replay-input cache + MTP state |      0.02 | W     | replay cache ≈0.5 MB/node × 8 × 2                              |
+| Snapshot arena: 8 slots × 64 MiB                 |      0.54 | W     | T0 ×1, T1 ×1, turn checkpoints ×6; KV shared CoW               |
+| Scratch `MTLHeap`                                |      0.40 | W     | 2048-token prefill tiles, MoE intermediates                    |
+| GPU n-gram draft index + token history           |      0.04 | W     | §7.2                                                           |
+| GPU-wrapped shm                                  |      0.03 | W     |                                                                |
+| **Wired subtotal**                               | **≈22.2** |       | requires `iogpu.wired_limit_mb ≈ 24576` (verify default first) |
+| Engram table on NVMe                             |      15.7 | F     | `MADV_RANDOM`; explicit `F_RDADVISE`                           |
+| Engram hot set (governed)                        |      ≤4.5 | F     | system-prompt n-grams stay hot naturally                       |
+| Daemon runtime (Rust heap, tokenizer, DFA)       |      0.35 | anon  | bounded, no per-token allocation                               |
+| **Daemon peak RSS**                              | **≈27.1** |       | **<28 GB ✓**                                                   |
+| macOS + harness                                  |      ~4.5 | —     | outside daemon; governors absorb                               |
 
 **KV math (only 10 QSA layers pay):** per token per layer, K+V = 1024 elems at Q8A32 (34 B/32) = 1088 B; ×10 = **10,880 B/token**. 64k → 713 MB, 128k → 1.426 GB. The 30 GDN layers add nothing as context grows.
 
 ### 3.1 Governors
 
 - **Memory pressure** (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`): WARN → `mincore()`-sample Engram row groups and `madvise(MADV_DONTNEED)` coldest until hot set ≤3 GB; drop turn checkpoints to 2; refuse new contexts >64k. CRITICAL → hot set ≤1.5 GB.
-- **Thermal/throughput:** poll `thermalState` every 5 s *and* track a 60 s EMA of ms/iteration vs. calibrated baseline. On Serious or ≥12 % drift: cap `W_max` 8→4, `d_mtp` 3→1. Recover with hysteresis.
+- **Thermal/throughput:** poll `thermalState` every 5 s _and_ track a 60 s EMA of ms/iteration vs. calibrated baseline. On Serious or ≥12 % drift: cap `W_max` 8→4, `d_mtp` 3→1. Recover with hysteresis.
 - **Profiles** (converter output, selectable at launch): `balanced` (19.5 GB, default), `turbo` (≈16.5 GB: routed experts `Q3A64`, frees 3 GB for larger Engram hot set + deeper snapshot arena), `safe` (wired ≤20.5 GB if the wired limit cannot be raised).
 
 ### 3.2 Cold start
@@ -183,31 +183,31 @@ Single file, little-endian, **every section offset and length a multiple of 16 K
 
 ### 4.1 Container
 
-| Offset | Size | Field |
-|---|---|---|
-| 0 | 8 | magic `Q4M4\0\x01\0\0` |
-| 8 | 4 | version = 1 |
-| 12 | 4 | flags (bit0 engram, bit1 MTP, bit2 turbo-profile) |
-| 16 | 32 | config-compat SHA-256 (invalidates snapshots on mismatch) |
-| 48 | 4+4 | tensor count, section count |
-| 64 | 32 | payload SHA-256 |
-| 128 | 512 | `ModelConfig`: d_model, n_layers, **hybrid mask u64**, n_experts=256, top_k=8, GDN geometry, rope θ, vocab, engram geometry + hash salts, MTP K_max |
-| 1024 | n×128 | tensor directory `{name_hash u64, kind u32, dtype u32, off128 u32, len u64, shape[4] u32, rows_pad u32, k_pad u32, flags u32}` |
-| 16 KB… | | payload sections |
+| Offset | Size  | Field                                                                                                                                               |
+| ------ | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0      | 8     | magic `Q4M4\0\x01\0\0`                                                                                                                              |
+| 8      | 4     | version = 1                                                                                                                                         |
+| 12     | 4     | flags (bit0 engram, bit1 MTP, bit2 turbo-profile)                                                                                                   |
+| 16     | 32    | config-compat SHA-256 (invalidates snapshots on mismatch)                                                                                           |
+| 48     | 4+4   | tensor count, section count                                                                                                                         |
+| 64     | 32    | payload SHA-256                                                                                                                                     |
+| 128    | 512   | `ModelConfig`: d_model, n_layers, **hybrid mask u64**, n_experts=256, top_k=8, GDN geometry, rope θ, vocab, engram geometry + hash salts, MTP K_max |
+| 1024   | n×128 | tensor directory `{name_hash u64, kind u32, dtype u32, off128 u32, len u64, shape[4] u32, rows_pad u32, k_pad u32, flags u32}`                      |
+| 16 KB… |       | payload sections                                                                                                                                    |
 
 Tensor addressing is **`base + (off128 << 7)`**: u32 offsets in 128-byte units cover 512 GB. One buffer binding serves all layers and all 256 experts. Per layer, two expert-offset tables (`gate_up`, `down`) of 256 × u32 live in a tiny `meta` section.
 
 ### 4.2 Quant types (all tiles are 128 B-multiples and stripe-major)
 
-Weights `W[N_out × K_in]` are padded (K to a multiple of 256, N to a multiple of 8 with zero-weight rows) and stored as **8-row × 256-K tiles**, ordered `[stripe = N/8][ktile = K/256]`. A simdgroup streaming one stripe reads *contiguous* memory.
+Weights `W[N_out × K_in]` are padded (K to a multiple of 256, N to a multiple of 8 with zero-weight rows) and stored as **8-row × 256-K tiles**, ordered `[stripe = N/8][ktile = K/256]`. A simdgroup streaming one stripe reads _contiguous_ memory.
 
-| Type | Per-tile layout (8×256 = 2048 weights) | Bytes | bpw | Use |
-|---|---|---:|---:|---|
-| `Q4A64` | nibble plane 1024 B + scale plane 128 B (8 rows × 4 groups × `half2{d,m}`) | 1152 (9 lines) | **4.5** | default bulk: routed + shared experts, QSA proj |
-| `Q4A32` | nibble plane 1024 B + scale plane 256 B (8 × 8 groups) | 1280 (10 lines) | 5.0 | sensitive: lm_head, MTP block |
-| `Q8A32` | 2048 B i8 + 128 B f16 scales | 2176 (17 lines) | 8.5 | GDN in/out proj if budget allows; KV cache |
-| `Q3A64` (turbo) | 2-bit plane 512 B + 1-bit plane 256 B + scale plane 128 B | 896 (7 lines) | **3.5** | routed experts in `turbo` profile |
-| `Q6A256` | row: 256×6 bit = 192 B + `half2{d,m}` | 196 B | 6.125 | Engram rows (not tiled) |
+| Type            | Per-tile layout (8×256 = 2048 weights)                                     |           Bytes |     bpw | Use                                             |
+| --------------- | -------------------------------------------------------------------------- | --------------: | ------: | ----------------------------------------------- |
+| `Q4A64`         | nibble plane 1024 B + scale plane 128 B (8 rows × 4 groups × `half2{d,m}`) |  1152 (9 lines) | **4.5** | default bulk: routed + shared experts, QSA proj |
+| `Q4A32`         | nibble plane 1024 B + scale plane 256 B (8 × 8 groups)                     | 1280 (10 lines) |     5.0 | sensitive: lm_head, MTP block                   |
+| `Q8A32`         | 2048 B i8 + 128 B f16 scales                                               | 2176 (17 lines) |     8.5 | GDN in/out proj if budget allows; KV cache      |
+| `Q3A64` (turbo) | 2-bit plane 512 B + 1-bit plane 256 B + scale plane 128 B                  |   896 (7 lines) | **3.5** | routed experts in `turbo` profile               |
+| `Q6A256`        | row: 256×6 bit = 192 B + `half2{d,m}`                                      |           196 B |   6.125 | Engram rows (not tiled)                         |
 
 Affine decode `w = d·q + m`; there is no separate zero-point tensor.
 
@@ -240,7 +240,7 @@ Engram is deliberately never wrapped (§3).
 
 ### 4.5 Precision budget solver
 
-19.5 GB is a hard constraint. Start every compute tensor at `Q4A64`; upgrade in priority order {router gates → f16, lm_head → `Q4A32`, GDN in/out proj → `Q8A32`, MTP block → `Q4A32`, shared expert, QSA proj} while budget remains. Each upgrade must pay for itself in held-out perplexity *and* tool-call validity on the eval harness. Emit the per-tensor dtype map into the directory. `turbo` additionally tries `Q3A64` on routed experts ranked by routing frequency (hot experts stay `Q4A64`).
+19.5 GB is a hard constraint. Start every compute tensor at `Q4A64`; upgrade in priority order {router gates → f16, lm_head → `Q4A32`, GDN in/out proj → `Q8A32`, MTP block → `Q4A32`, shared expert, QSA proj} while budget remains. Each upgrade must pay for itself in held-out perplexity _and_ tool-call validity on the eval harness. Emit the per-tensor dtype map into the directory. `turbo` additionally tries `Q3A64` on routed experts ranked by routing frequency (hot experts stay `Q4A64`).
 
 ---
 
@@ -248,9 +248,9 @@ Engram is deliberately never wrapped (§3).
 
 ### 5.1 Execution model: static ICB, no megakernel in v1
 
-One pre-encoded `MTLIndirectCommandBuffer` per *variant* (see §6) with baked pipelines/grids; ≈300 dispatches, **zero CPU encoding per token**. Dependent dispatches use barriers; independent work uses `concurrentDispatchThreadgroups`. Variable work (tree width W, expert union U) is handled by **maximum-size grids with early-exit predication** driven by the argument buffer, never by re-encoding. Inter-dispatch gap ≈2–4 µs → ~1 ms/iteration (~4 %); target ≤220 dispatches after fusion (M9).
+One pre-encoded `MTLIndirectCommandBuffer` per _variant_ (see §6) with baked pipelines/grids; ≈300 dispatches, **zero CPU encoding per token**. Dependent dispatches use barriers; independent work uses `concurrentDispatchThreadgroups`. Variable work (tree width W, expert union U) is handled by **maximum-size grids with early-exit predication** driven by the argument buffer, never by re-encoding. Inter-dispatch gap ≈2–4 µs → ~1 ms/iteration (~4 %); target ≤220 dispatches after fusion (M9).
 
-A persistent megakernel needs a grid-wide barrier, which Metal provides only through device atomics + spin and is safe *only if the whole grid is co-resident*. v1 does not take that risk; an occupancy-probed experimental path is a stretch milestone (§12).
+A persistent megakernel needs a grid-wide barrier, which Metal provides only through device atomics + spin and is safe _only if the whole grid is co-resident_. v1 does not take that risk; an occupancy-probed experimental path is a stretch milestone (§12).
 
 ### 5.2 Dense GEMV (workhorse) — `gemv_q4a64`
 
@@ -296,12 +296,12 @@ Rewriting `Σ(d·q+m)·x = d·Σq·x + m·Σx` takes the `m` term out of the inn
 
 Per MoE layer, four dispatches:
 
-| Kernel | Grid × TG | Work |
-|---|---|---|
-| `router_logits` | 32 × 128 | 256 expert dots per active node; router weights `f16`/`Q8`; x staged once per TG |
-| `route_select_sort` | 1 × 256 | per-node Top-8 (8 `simd_max` passes), normalized weights; **counting sort of (node, expert) pairs into expert-major lists**; compacts unique experts `U ≤ 9·W`; shared expert is always slot 8 (same dispatch, no extra launch) |
-| `moe_gate_up_silu` | `U_max·(I/4)/…` × 128 | TG ↔ (unique expert, 32-row stripe group). **The TG streams that expert's tiles once** and, for each assigned node (≤W), accumulates against that node's x chunk (K-chunked, 8 KB TG memory). Stripe layout (§4.2) gives `silu(g)·u` via one shuffle; intermediate written to scratch |
-| `moe_down` | `U_max·(d/32)` × 128 | same expert-major scheme; writes per-(node, expert) partials scaled by route weight |
+| Kernel              | Grid × TG             | Work                                                                                                                                                                                                                                                                                  |
+| ------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `router_logits`     | 32 × 128              | 256 expert dots per active node; router weights `f16`/`Q8`; x staged once per TG                                                                                                                                                                                                      |
+| `route_select_sort` | 1 × 256               | per-node Top-8 (8 `simd_max` passes), normalized weights; **counting sort of (node, expert) pairs into expert-major lists**; compacts unique experts `U ≤ 9·W`; shared expert is always slot 8 (same dispatch, no extra launch)                                                       |
+| `moe_gate_up_silu`  | `U_max·(I/4)/…` × 128 | TG ↔ (unique expert, 32-row stripe group). **The TG streams that expert's tiles once** and, for each assigned node (≤W), accumulates against that node's x chunk (K-chunked, 8 KB TG memory). Stripe layout (§4.2) gives `silu(g)·u` via one shuffle; intermediate written to scratch |
+| `moe_down`          | `U_max·(d/32)` × 128  | same expert-major scheme; writes per-(node, expert) partials scaled by route weight                                                                                                                                                                                                   |
 
 **Reduction is folded into the next kernel's prologue:** `x_next = residual + Σ partials(≤9 per node)` in fixed expert order (no float atomics, deterministic). The ≈72 KB/TG of partial reads hit L2.
 
@@ -309,47 +309,47 @@ Because grouping is by expert, an expert needed by 3 tree nodes is read **once**
 
 ### 5.4 GatedDeltaNet
 
-| Kernel | Notes |
-|---|---|
-| `gdn_inproj` | fused q,k,v,β,gate + short-conv state update in epilogue; norm-folded prologue |
+| Kernel           | Notes                                                                                                                                                                                                                                           |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gdn_inproj`     | fused q,k,v,β,gate + short-conv state update in epilogue; norm-folded prologue                                                                                                                                                                  |
 | `gdn_recurrence` | grid 64 × 128: **each TG owns a 128×64 f32 state slice in registers** (64 regs/thread). Reads state once, writes once per iteration (§8.3). Delta rule `S ← α·S + β·k⊗(v − Sᵀk)`. Per-node inputs (q,k,v,β,g) are emitted into the replay cache |
-| `gdn_outproj` | fused gating norm + out-proj + residual |
+| `gdn_outproj`    | fused gating norm + out-proj + residual                                                                                                                                                                                                         |
 
 For a branching tree, the second branch re-reads the post-replay state from L2 (2 MiB/layer fits in cache), not DRAM. If L2 residency fails on measurement, chain-only trees are the fallback (R4).
 
 ### 5.5 QSA (sparse attention) — `↩` design
 
-| Kernel | Notes |
-|---|---|
-| `qkv_rope_append` | writes Q8 KV into **staging** slots; commit is pointer-only |
-| `qsa_block_select` | q · mean-pooled-K per 64-token page (2048 scores at 128k), top-64 pages → 4096 tokens; caps KV traffic at ≈45 MB + ≈20 MB summaries per step regardless of context |
-| `flash_decode_sparse` | split-K over selected pages, online softmax, Q8 dequant inline, tree-attention mask for the window; partials `(m, l, acc[128])` |
-| `fd_reduce_oproj` | fixed-order combine + o_proj + residual |
+| Kernel                | Notes                                                                                                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `qkv_rope_append`     | writes Q8 KV into **staging** slots; commit is pointer-only                                                                                                        |
+| `qsa_block_select`    | q · mean-pooled-K per 64-token page (2048 scores at 128k), top-64 pages → 4096 tokens; caps KV traffic at ≈45 MB + ≈20 MB summaries per step regardless of context |
+| `flash_decode_sparse` | split-K over selected pages, online softmax, Q8 dequant inline, tree-attention mask for the window; partials `(m, l, acc[128])`                                    |
+| `fd_reduce_oproj`     | fixed-order combine + o_proj + residual                                                                                                                            |
 
 A dense-attention flag exists; sparse is default only above 32k context after the eval gate (R7).
 
 ### 5.6 Head, sampling, accept
 
-| Kernel | Notes |
-|---|---|
-| `lm_head_rows` | logits **only** for {tree candidate ids ∪ grammar allowed-set}; bitmask-driven; kilobytes instead of 190 MB |
-| `lm_head_full` | predicated; early-exits (≈5 µs) unless a full distribution is needed (free-text span or residual sampling at first rejection) |
-| `sample_mask` | fused bitmask AND + argmax/top-p in f32 |
+| Kernel          | Notes                                                                                                                                                                                                   |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lm_head_rows`  | logits **only** for {tree candidate ids ∪ grammar allowed-set}; bitmask-driven; kilobytes instead of 190 MB                                                                                             |
+| `lm_head_full`  | predicated; early-exits (≈5 µs) unless a full distribution is needed (free-text span or residual sampling at first rejection)                                                                           |
+| `sample_mask`   | fused bitmask AND + argmax/top-p in f32                                                                                                                                                                 |
 | `accept_commit` | walks the tree, computes accepted path `j`, appends KV block-table entries (GPU-side), records `pending_replay` for GDN (§8.3), writes the E2aSlot (§2.4), appends committed tokens to the n-gram index |
-| `tree_build` | merges n-gram and MTP branches (§7.3) into the next window |
+| `tree_build`    | merges n-gram and MTP branches (§7.3) into the next window                                                                                                                                              |
 
 **Opt-in lossy mode `hot_vocab`:** compute the head over a session-adaptive 32k-token subset (≈40 MB) with a periodic full-head audit every 64 steps measuring miss rate; auto-disabled if misses exceed a threshold. Off by default.
 
 ### 5.7 Per-iteration dispatch inventory
 
-| Block | Dispatches |
-|---|---:|
-| embed (tree nodes), `engram_fuse` | 3 |
-| 30 × GDN layer (3) + MoE (4) | 210 |
-| 10 × QSA layer (4) + MoE (4) | 80 |
-| head, sample, accept, tree_build, n-gram insert | 6 |
-| MTP draft ×d (each ≈ 6) | 0–18 |
-| **Total** | **≈300–320** (target ≤220 after prologue/epilogue fusion) |
+| Block                                           |                                                Dispatches |
+| ----------------------------------------------- | --------------------------------------------------------: |
+| embed (tree nodes), `engram_fuse`               |                                                         3 |
+| 30 × GDN layer (3) + MoE (4)                    |                                                       210 |
+| 10 × QSA layer (4) + MoE (4)                    |                                                        80 |
+| head, sample, accept, tree_build, n-gram insert |                                                         6 |
+| MTP draft ×d (each ≈ 6)                         |                                                      0–18 |
+| **Total**                                       | **≈300–320** (target ≤220 after prologue/epilogue fusion) |
 
 ---
 
@@ -379,33 +379,40 @@ Cancel/thermal/controller decisions are taken in the gap; the GPU never waits on
 
 Verifying `W` tokens costs `D + S + R·m(W)` bytes, not `D + S + R`: dense bytes are shared, but each additional token adds new routed experts. With independent routing (256 experts, Top-8), the expected expert-union multiplier is
 
-| W | 1 | 2 | 3 | 4 | 5 | 6 |
-|---|---|---|---|---|---|---|
+| W                                | 1   | 2    | 3    | 4    | 5    | 6    |
+| -------------------------------- | --- | ---- | ---- | ---- | ---- | ---- |
 | `m_ind(W) = 256·(1−(31/32)^W)/8` | 1.0 | 1.97 | 2.91 | 3.81 | 4.70 | 5.55 |
 
 Real routing is temporally correlated; define overlap `ρ ∈ [0,1]` and `m(W) = 1 + (m_ind(W)−1)(1−ρ)`. With the ↩ split (R is only ≈28 % of active bytes) speculation still pays handsomely, but **`ρ` is the number that decides the window size and must be measured on real traces by day 12** (§12).
 
 ### 7.2 Draft sources (all GPU-resident; CPU never in the loop)
 
-1. **GPU n-gram index (zero weight traffic).** An open-addressed table in a GPU buffer (2²² slots × 8 B: 32-bit key hash of the last 3 committed tokens → history position) over (a) Tier 0/1 content inserted by a bulk kernel at prefill, and (b) every committed token, inserted by `accept_commit`. `ngram_draft` looks up the last 3 (fallback: last 2) committed tokens **on the GPU, using tokens committed one dispatch earlier**, and copies up to 6 continuation tokens. This is exactly why it replaces the CPU matcher (E3). Coding agents re-emit repo-map symbols, tool-schema keys, and diff context at very high rates.
-2. **Native MTP chain (≈0.27 GB/step ↩).** `rmsnorm → mtp_block → shared lm_head rows (masked) → sample`, run at the end of CB_B from the hidden state at the accepted position, depth `d∈{0..3}`.
-3. **Grammar-forced tokens.** When the DFA has exactly one legal continuation (JSON punctuation, fixed keys), tokens are *forced* — `W` grows for free and acceptance is 1.0.
+1. **GPU n-gram & exact-copy index (zero weight traffic).** An open-addressed table in a GPU buffer (2²² slots × 8 B: 32-bit key hash of the last 3 or 4 committed tokens → history position) over (a) Tier 0/1 repo files and tool schemas inserted by a bulk kernel at prefill, and (b) every committed token, inserted by `accept_commit`.
+   - **Standard mode:** `ngram_draft` matches the last 3 (fallback: last 2) committed tokens on the GPU and copies up to 6 continuation tokens into the hybrid tree.
+   - **Long-span `ExactCopy` mode (`W_copy = 16`):** When a unique 4-gram match occurs inside an active Tier 1 file during an edit/diff span (and `α_ngram > 0.85`), `tree_build` emits a **linear 16-token chain** (no tree branching, `d_mtp = 0`) verified by a dedicated `W=16` ICB variant. Because MoE routing on verbatim copied code exhibits high temporal locality (`ρ ≥ 0.5`), verifying 16 tokens in one pass amortizes dense weights `D+S` by 16×.
+2. **Native MTP chain / block-parallel DFlash2-style draft (≈0.27–0.29 GB ↩).** `rmsnorm → mtp_block → shared lm_head rows (masked) → sample`, run at the end of CB_B from the hidden state at the accepted position:
+   - _Sequential fallback:_ runs `d ∈ {0..3}` passes (`d × 0.27 GB`).
+   - _Block-parallel mode (DFlash2-style, Day-1 `config.json` / `uzu` check):_ if Qwen4's MTP head exposes parallel mask-token slots, all `d=3` draft tokens are predicted in **one single `mtp_block` pass** (~0.29 GB total instead of 0.81 GB), cutting neural draft bandwidth by ~65%.
+3. **Grammar-forced tokens.** When the DFA has exactly one legal continuation (JSON punctuation, fixed keys), tokens are _forced_ — `W` grows for free and acceptance is 1.0.
 
-### 7.3 Tree
+### 7.3 Tree & linear exact-copy shapes
 
-`tree_build` merges sources into a ≤8-node trie (shared-prefix dedupe; n-gram branch + MTP chain + forced tokens; root = last committed token). Nodes carry parent index, depth, source tag, and DFA state id. The gap thread prunes grammar-invalid nodes via `node_active`.
+`tree_build` selects between two pre-encoded ICB topologies per iteration:
+
+- **Hybrid Tree (`W ≤ 8`):** Merges n-gram branch + MTP branch + forced tokens (shared-prefix dedupe; root = last committed token). Nodes carry parent index, depth, source tag, and DFA state id. The gap thread prunes grammar-invalid nodes via `node_active`.
+- **Linear Exact-Copy Chain (`W = 16`):** Triggered exclusively on high-confidence 4-gram Tier 1 file matches; linear causal mask, zero branching overhead.
 
 ### 7.4 Cost-aware window controller (gap thread, ≈1 µs)
 
-Per iteration pick `(W_cap, d_mtp)` among precompiled variants to maximize
+Per iteration pick `(mode, W_cap, d_mtp)` among precompiled ICB variants (`Tree W≤8`, `ExactCopy W=16`) to maximize
 
-```
-gain = E_committed(W, α_src) / ( (D + S + R·m_est(W) + d·0.27 GB) · 1.08 / BW )
+```text
+gain = E_committed(W, α_src) / ( (D + S + R·m_est(W) + B_draft) · 1.08 / BW )
 ```
 
 - `α` is an EMA per (draft source, position, grammar-span vs. free-text).
-- `m_est(W)` is an EMA of *observed* unique-expert counts from `route_select_sort` (written to a stats ring, per layer-group).
-- Compute roofline guard: `time = max(bytes/BW, FLOPs/2.5 TFLOPS)`; at W=6 FLOPs ≈33 G (≈13 ms) are still under the bandwidth time, but W>8 would flip compute-bound, so `W_max = 8`.
+- `m_est(W)` is an EMA of _observed_ unique-expert counts from `route_select_sort` (written to a stats ring, per layer-group).
+- Compute roofline guard: `time = max(bytes/BW, FLOPs/2.5 TFLOPS)`; at `W=8` tree or `W=16` exact-copy, FLOPs (≈44–88 G, ≈17–35 ms) remain balanced against bandwidth time (`~25–42 ms`).
 - **Cost-aware pruning:** prefer nodes whose parents were accepted often; drop leaf nodes whose expected expert-union contribution exceeds their expected accept value.
 
 ### 7.5 Verification and sampling
@@ -435,7 +442,7 @@ pub struct Snapshot {
 
 - **Create:** one GPU blit (≈64 MiB ≈1.3 ms) + page refcount bumps.
 - **Restore:** blit back + block-table copy → **<2 ms**.
-- **Tiers:** T0 (system + tool schemas, 4–8k tokens, pinned), T1 (repo map + open files, 16–32k, chained on T0, refreshed in the background when files change *without* re-prefilling T0), T2 (turn checkpoints + branches, LRU).
+- **Tiers:** T0 (system + tool schemas, 4–8k tokens, pinned), T1 (repo map + open files, 16–32k, chained on T0, refreshed in the background when files change _without_ re-prefilling T0), T2 (turn checkpoints + branches, LRU).
 - **Lossless snapshots only** (f32 states); lossy compression would break replay determinism.
 
 ### 8.3 GDN rollback by deferred-commit replay (fixes E2)
@@ -488,7 +495,7 @@ Then ping-pong. **State traffic per iteration is exactly one read + one write in
 
 Chunked (2048 tokens) `simdgroup_matrix` GEMM; dense causal flash attention for QSA; **GDN chunkwise delta rule** (intra-chunk matmuls + inter-chunk state carry); MoE prefill touches most of 256 experts per chunk, so weights amortize. Prefill is **compute-bound**: ≈6 GFLOP/token at ≈2.5 TFLOPS achieved → **≈350–450 tok/s**. A Metal-4 `tensor_ops` matmul path is kept behind a feature flag for hardware with GPU matrix units; on M4 it falls back to `simdgroup_matrix`.
 
-Numerics note: prefill (MMA) and decode (batch-invariant scalar-FMA) differ in float order. Determinism is defined *given the same chunk schedule*, and prefix snapshots always come from prefill; decode replay is bitwise stable.
+Numerics note: prefill (MMA) and decode (batch-invariant scalar-FMA) differ in float order. Determinism is defined _given the same chunk schedule_, and prefix snapshots always come from prefill; decode replay is bitwise stable.
 
 ### 10.2 Streaming prefill (hides tool latency)
 
@@ -510,30 +517,31 @@ While the harness thinks, the daemon: refreshes T1 when file hashes change, writ
 
 ### 11.2 Speculative decode, effective tok/s
 
-Free drafts (n-gram/forced) for structured and mixed; MTP drafts (0.27 GB each) for prose. `E = (1−α^W)/(1−α)`.
+Free drafts (n-gram / forced / `ExactCopy W=16`) for structured and file-edit spans; block-parallel or sequential MTP drafts for prose. `E = (1−α^W)/(1−α)`.
 
-| Regime | α | Window | Conservative `ρ=0` | **Expected `ρ=0.35`** | Optimistic `ρ=0.6` |
-|---|---|---|---:|---:|---:|
-| Raw (no spec) | — | 1 | 42 | **42** | 42 |
-| Prose / reasoning (MTP d=2) | 0.70 | 3 | 50 | **57** | 62 |
-| Mixed agent turn | 0.85 | 5 | 75 | **92** | 108 |
-| JSON tool calls / diffs | 0.90 | 6 | 85 | **106** | 128 |
+| Regime                                        | α    | Shape       | Conservative `ρ=0` | **Expected `ρ=0.35`** | Optimistic `ρ=0.6` |
+| --------------------------------------------- | ---- | ----------- | -----------------: | --------------------: | -----------------: |
+| Raw (no spec)                                 | —    | W=1         |                 42 |                **42** |                 42 |
+| Prose / reasoning (MTP d=3, parallel)         | 0.70 | Tree W=4    |                 58 |                **66** |                 72 |
+| Mixed agent turn                              | 0.85 | Tree W=6    |                 78 |                **96** |                112 |
+| JSON tool calls / structured diffs            | 0.90 | Tree W=8    |                 88 |               **110** |                132 |
+| Verbatim file / code-block copy (`ExactCopy`) | 0.94 | Linear W=16 |                112 |               **148** |               175+ |
 
-For a turn that is 60 % structured, 25 % mixed, 15 % prose, expected ≈ **85–90 tok/s** blended (conservative ≈70, optimistic ≈110). The controller's whole purpose is to hold the best column per phase.
+For a realistic coding-agent turn (50% structured/diffs, 20% exact-copy, 20% mixed, 10% prose), expected blended throughput is **~95–105 tok/s** (conservative ~80, optimistic ~120+).
 
 ### 11.3 Latency
 
-| Event | Time |
-|---|---|
-| Prefill throughput | ≈350–450 tok/s |
-| Cold T0 (8k) | ≈19 s — **once ever** (persisted, §8.5) |
-| Cold T1 (32k) | ≈75 s — once per repo state, refreshed incrementally |
-| Warm-turn restore | <2 ms |
-| 300-token suffix | ≈0.7 s; with streaming prefill, tail typically <0.3 s |
-| 2k-token tool result | ≈5 s serial → ≈1 s tail with streaming |
-| Engram cold miss | +0.2 ms in the gap, hidden under CB_A |
-| 128k context | ≈+5 % decode (sparse KV); dense would be +1.39 GB/step (≈+60 %) |
-| Cancel | ≤ one iteration (25–55 ms) |
+| Event                | Time                                                            |
+| -------------------- | --------------------------------------------------------------- |
+| Prefill throughput   | ≈350–450 tok/s                                                  |
+| Cold T0 (8k)         | ≈19 s — **once ever** (persisted, §8.5)                         |
+| Cold T1 (32k)        | ≈75 s — once per repo state, refreshed incrementally            |
+| Warm-turn restore    | <2 ms                                                           |
+| 300-token suffix     | ≈0.7 s; with streaming prefill, tail typically <0.3 s           |
+| 2k-token tool result | ≈5 s serial → ≈1 s tail with streaming                          |
+| Engram cold miss     | +0.2 ms in the gap, hidden under CB_A                           |
+| 128k context         | ≈+5 % decode (sparse KV); dense would be +1.39 GB/step (≈+60 %) |
+| Cancel               | ≤ one iteration (25–55 ms)                                      |
 
 ### 11.4 Memory and power
 
@@ -543,17 +551,17 @@ Daemon peak RSS ≈27.1 GB, wired ≈22.2 GB, swapouts = 0 by construction. Repo
 
 ## 12. 30-day plan with hard gates and kill criteria
 
-| Days | Deliverable | Exit gate |
-|---|---|---|
-| 1–3 | `kestrel-convert` + `.q4m4` + no-copy loader + residency set + `gemv_q4a64` (plane-split T8×256) | dequant bit-exact vs f64 ref; **GEMV ≥ 88 GB/s** on 4096²; if <75 GB/s, redesign tile before anything else |
-| 4–8 | GDN recurrence (+deferred replay, registers) + chunkwise prefill; QSA Q8 paged KV + sparse flash-decode; full forward; **record per-layer routing traces** | argmax match ≥99.9 % vs reference on 10k tokens, cosine >0.999 |
-| 9–12 | Expert-major MoE + static ICB + argument buffers + two-CB loop; **measure `ρ` and α-proxy on recorded agent traces** | raw decode **≥40 tok/s**; CPU encode ≤200 µs; **decision:** `ρ<0.2` → cap `W_max=4` and weight MTP more; `ρ≥0.35` → proceed as modeled |
-| 13–16 | Engram tier (`F_RDADVISE`, governor, `engram_fuse`) + IPC rings + daemon + SDK (Rust + C ABI); start 10 h soak on D16 night | gap-thread p99 <300 µs; ring publish p99 <50 µs; **soak: 0 swapouts, RSS ≤28 GB** |
-| 17–20 | GPU n-gram index + tree verify + cost-aware controller + MTP chain | **≥70 tok/s** on structured traces (conservative column); byte-identical record/replay; kill MTP if <0.4B-incremental assumption fails and ship n-gram-only |
-| 21–23 | Grammar DFA + mask cache + masked head + fused sampler + forced tokens | 100 % tool-call schema validity; visible overhead <0.1 ms |
-| 24–26 | 3-tier snapshots + `.kpfx` persistence + streaming prefill + rewind/fork + 15-min checkpoints | restore <2 ms; warm tail <0.5 s with streaming; crash-resume <10 s |
-| 27–28 | Tuning: sparse-QSA eval, `turbo` profile (`Q3A64`), `gdn_state=f16`, dispatch fusion toward ≤220 | each flag ships default-on only if quality gate passes and ≥3 % gain |
-| 29–30 | Head-to-head vs **oMLX** and **baseRT** on identical prompts; `powermetrics` tokens/J; final 10 h soak | ≥1.5× decode vs best baseline at equal quality, **or** written per-kernel gap analysis |
+| Days  | Deliverable                                                                                                                                                | Exit gate                                                                                                                                                       |
+| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1–3   | `kestrel-convert` + `.q4m4` + no-copy loader + residency set + `gemv_q4a64` (plane-split T8×256)                                                           | dequant bit-exact vs f64 ref; **GEMV ≥ 88 GB/s** on 4096²; if <75 GB/s, redesign tile before anything else                                                      |
+| 4–8   | GDN recurrence (+deferred replay, registers) + chunkwise prefill; QSA Q8 paged KV + sparse flash-decode; full forward; **record per-layer routing traces** | argmax match ≥99.9 % vs reference on 10k tokens, cosine >0.999                                                                                                  |
+| 9–12  | Expert-major MoE + static ICB + argument buffers + two-CB loop; **measure `ρ` and α-proxy on recorded agent traces**                                       | raw decode **≥40 tok/s**; CPU encode ≤200 µs; **decision:** `ρ<0.2` → cap `W_max=4` and weight MTP more; `ρ≥0.35` → proceed as modeled                          |
+| 13–16 | Engram tier (`F_RDADVISE`, governor, `engram_fuse`) + IPC rings + daemon + SDK (Rust + C ABI); start 10 h soak on D16 night                                | gap-thread p99 <300 µs; ring publish p99 <50 µs; **soak: 0 swapouts, RSS ≤28 GB**                                                                               |
+| 17–20 | GPU n-gram index + `ExactCopy W=16` linear variant + tree verify + cost-aware controller + block-parallel/sequential MTP chain                             | **≥80 tok/s** on structured/copy traces; byte-identical record/replay; kill neural MTP if <0.4B-incremental assumption fails and ship n-gram + `ExactCopy` only |
+| 21–23 | Grammar DFA + mask cache + masked head + fused sampler + forced tokens                                                                                     | 100 % tool-call schema validity; visible overhead <0.1 ms                                                                                                       |
+| 24–26 | 3-tier snapshots + `.kpfx` persistence + streaming prefill + rewind/fork + 15-min checkpoints                                                              | restore <2 ms; warm tail <0.5 s with streaming; crash-resume <10 s                                                                                              |
+| 27–28 | Tuning: sparse-QSA eval, `turbo` profile (`Q3A64`), `gdn_state=f16`, dispatch fusion toward ≤220                                                           | each flag ships default-on only if quality gate passes and ≥3 % gain                                                                                            |
+| 29–30 | Head-to-head vs **oMLX (with DFlash2 + prompt-copy enabled)** and **baseRT** on identical prompts (8k–64k ctx); `powermetrics` tokens/J; final 10 h soak   | **≥1.25× end-to-end agent turn speed** (decode + streaming tool prefill) vs latest oMLX at 32k–64k ctx with 0 swapouts, **or** written per-kernel gap analysis  |
 
 **Benchmark protocol:** three corpora (8k-prefix JSON turns, 64k retrieval, free prose); report tok/s, warm/cold TTFT, RSS curve, swapouts, J/token, acceptance by source, observed `ρ` and `m(W)`.
 
@@ -565,29 +573,29 @@ Daemon peak RSS ≈27.1 GB, wired ≈22.2 GB, swapouts = 0 by construction. Repo
 
 ### 13.1 Risks
 
-| # | Risk | Mitigation |
-|---|---|---|
-| R1 | **MTP head has ~2B *private* active params** (not ~0.4B incremental) → neural drafting loses to raw decode | Day-1 check from `config.json`; auto-disable MTP, run n-gram + forced tokens only |
-| R2 | **Expert overlap `ρ` low** | Controller shrinks `W`; `turbo` profile shrinks `R`; decision gate D12 |
-| R3 | **Wired limit** < 22.2 GB | `safe`/`turbo` profile; verify default `iogpu.wired_limit_mb` before advising `sysctl` |
-| R4 | GDN second-branch state re-read misses L2 | chain-only trees (no branching) |
-| R5 | ICB barrier semantics on `MTLIndirectComputeCommand` | verify `dispatchThreadgroups` barrier behavior; fallback: per-layer barrier flags / explicit event encodes |
-| R6 | Mid-CB GPU→CPU publication via epoch word is undocumented | completion-handler path is authoritative; fast path is optional |
-| R7 | Sparse-attention quality at >32k | dense A/B flag, eval-gated |
-| R8 | 32 KB TG-memory limit vs W×K staging and GDN register state | K-chunking (8 KB); fallback 128×32 state slices (2× grid) |
-| R9 | Real Engram/QSA/GDN geometry differs from `↩` | all geometry from `ModelConfig`; shaders specialized by function constants |
-| R10 | Cold-start disk speed on small SSD tiers | pre-fault, persist prefix cache, report in `Stats` |
+| #   | Risk                                                                                                       | Mitigation                                                                                                 |
+| --- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| R1  | **MTP head has ~2B _private_ active params** (not ~0.4B incremental) → neural drafting loses to raw decode | Day-1 check from `config.json`; auto-disable MTP, run n-gram + forced tokens only                          |
+| R2  | **Expert overlap `ρ` low**                                                                                 | Controller shrinks `W`; `turbo` profile shrinks `R`; decision gate D12                                     |
+| R3  | **Wired limit** < 22.2 GB                                                                                  | `safe`/`turbo` profile; verify default `iogpu.wired_limit_mb` before advising `sysctl`                     |
+| R4  | GDN second-branch state re-read misses L2                                                                  | chain-only trees (no branching)                                                                            |
+| R5  | ICB barrier semantics on `MTLIndirectComputeCommand`                                                       | verify `dispatchThreadgroups` barrier behavior; fallback: per-layer barrier flags / explicit event encodes |
+| R6  | Mid-CB GPU→CPU publication via epoch word is undocumented                                                  | completion-handler path is authoritative; fast path is optional                                            |
+| R7  | Sparse-attention quality at >32k                                                                           | dense A/B flag, eval-gated                                                                                 |
+| R8  | 32 KB TG-memory limit vs W×K staging and GDN register state                                                | K-chunking (8 KB); fallback 128×32 state slices (2× grid)                                                  |
+| R9  | Real Engram/QSA/GDN geometry differs from `↩`                                                              | all geometry from `ModelConfig`; shaders specialized by function constants                                 |
+| R10 | Cold-start disk speed on small SSD tiers                                                                   | pre-fault, persist prefix cache, report in `Stats`                                                         |
 
 ### 13.2 Repo extraction checklist (run against `baseRT`, `uzu`)
 
-| # | Extract | Grep targets | Updates |
-|---|---|---|---|
-| 1 | Quant block layout, scale/zero dtype, tile interleave, no-copy alignment | `rg "newBufferWithBytesNoCopy\|pageSize\|0x4000\|scale\|zero"` | §4 tiles, §5.2 |
-| 2 | MoE fusion, hidden-state staging, router→dispatch | `rg "top_k\|router\|expert\|simd_sum\|threadgroup"` | §5.3, megakernel viability |
-| 3 | ICB vs re-encode, shared events, ring slots | `rg "IndirectCommandBuffer\|MTLSharedEvent\|addCompletedHandler\|waitUntil"` | §5.1, §6, R5 |
-| 4 | Draft placement, verify batch shape, rollback | `rg "draft\|spec\|accept\|rollback\|verify\|dflash"` | §7, §8.3 |
-| 5 | KV paging/quant, recurrent state handling | `rg "page\|block_table\|kv.*q8\|fp8\|state"` | §3, §8 |
-| 6 | Sampling/mask location | `rg "sample\|mask\|grammar\|logit"` | §9 |
+| #   | Extract                                                                  | Grep targets                                                                 | Updates                    |
+| --- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------- | -------------------------- |
+| 1   | Quant block layout, scale/zero dtype, tile interleave, no-copy alignment | `rg "newBufferWithBytesNoCopy\|pageSize\|0x4000\|scale\|zero"`               | §4 tiles, §5.2             |
+| 2   | MoE fusion, hidden-state staging, router→dispatch                        | `rg "top_k\|router\|expert\|simd_sum\|threadgroup"`                          | §5.3, megakernel viability |
+| 3   | ICB vs re-encode, shared events, ring slots                              | `rg "IndirectCommandBuffer\|MTLSharedEvent\|addCompletedHandler\|waitUntil"` | §5.1, §6, R5               |
+| 4   | Draft placement, verify batch shape, rollback                            | `rg "draft\|spec\|accept\|rollback\|verify\|dflash"`                         | §7, §8.3                   |
+| 5   | KV paging/quant, recurrent state handling                                | `rg "page\|block_table\|kv.*q8\|fp8\|state"`                                 | §3, §8                     |
+| 6   | Sampling/mask location                                                   | `rg "sample\|mask\|grammar\|logit"`                                          | §9                         |
 
 Any finding that contradicts a choice here should update the cited section; none of the design depends on an unverified claim about those repositories.
 
