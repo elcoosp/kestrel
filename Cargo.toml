@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kestrel-core",
+    "crates/kestrel-metal",
+    "crates/kestrel-shm",
+    "crates/kestrel-grammar",
+    "crates/kestrel-tokenizer",
+    "crates/kestrel-sdk",
+    "crates/kestrel-convert",
+    "crates/kestreld",
+    "crates/kestrel-bench",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+warnings = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
