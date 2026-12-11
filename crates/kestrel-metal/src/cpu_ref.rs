@@ -1,0 +1,244 @@
+//! CPU reference implementations of every Metal kernel (§5).
+//! These are the correctness oracle: GPU shaders in `kernels.metal`
+//! must match them (within f32 reassociation), and they keep the
+//! engine correct on hosts without a Metal device.
+
+use kestrel_convert::{Dtype, gemv_tiled};
+
+/// Q4A64 GEMV over tiled quantized weights.
+#[must_use]
+pub fn gemv_q4a64_cpu(weights: &[u8], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
+    gemv_tiled(weights, rows, cols, Dtype::Q4A64, x)
+}
+
+/// `silu(gate·x) * (up·x)` per intermediate channel.
+#[must_use]
+pub fn moe_gate_up_silu_cpu(
+    gate: &[f32],
+    up: &[f32],
+    d: usize,
+    inter: usize,
+    x: &[f32],
+) -> Vec<f32> {
+    let dot = |w: &[f32], row: usize| -> f32 {
+        w[row * d..(row + 1) * d]
+            .iter()
+            .zip(x)
+            .map(|(a, b)| a * b)
+            .sum()
+    };
+    (0..inter)
+        .map(|i| {
+            let g = dot(gate, i);
+            let u = dot(up, i);
+            (g / (1.0 + (-g).exp())) * u
+        })
+        .collect()
+}
+
+/// `Σ_e w_e · (down_e · in_e)` with `down` laid out `[topk][d][inter]`.
+#[must_use]
+pub fn moe_down_cpu(
+    inputs: &[f32],
+    down: &[f32],
+    weights: &[f32],
+    d: usize,
+    inter: usize,
+    topk: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; d];
+    for e in 0..topk {
+        let expert_in = &inputs[e * inter..(e + 1) * inter];
+        for o in 0..d {
+            let row = &down[(e * d + o) * inter..(e * d + o + 1) * inter];
+            let dot: f32 = row.iter().zip(expert_in).map(|(a, b)| a * b).sum();
+            out[o] += weights[e] * dot;
+        }
+    }
+    out
+}
+
+/// Dense GEMV (router logits / LM-head rows over f32 weights).
+#[must_use]
+pub fn dense_gemv_cpu(w: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
+    (0..rows)
+        .map(|r| {
+            w[r * cols..(r + 1) * cols]
+                .iter()
+                .zip(x)
+                .map(|(a, b)| a * b)
+                .sum()
+        })
+        .collect()
+}
+
+/// GDN delta-rule step via the core reference (`kestrel_core::gdn`).
+#[must_use]
+pub fn gdn_recurrence_cpu(
+    state: &mut [f32],
+    geom: &kestrel_core::GdnGeom,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    beta: &[f32],
+    alpha: &[f32],
+) -> Vec<f32> {
+    let input = kestrel_core::GdnInput {
+        q: q.to_vec(),
+        k: k.to_vec(),
+        v: v.to_vec(),
+        beta: beta.to_vec(),
+        alpha: alpha.to_vec(),
+    };
+    kestrel_core::delta_rule_step(state, geom, &input)
+}
+
+/// Single-query softmax attention per head; K/V layout `[heads][seq][d]`.
+#[must_use]
+pub fn flash_decode_sparse_cpu(
+    q: &[f32],
+    k_all: &[f32],
+    v_all: &[f32],
+    heads: usize,
+    seq: usize,
+    d: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; heads * d];
+    if seq == 0 {
+        return out;
+    }
+    #[allow(clippy::cast_precision_loss)] // head dims are small (<= 128): exact
+    let scale = 1.0 / (d as f32).sqrt();
+    for h in 0..heads {
+        let qh = &q[h * d..(h + 1) * d];
+        let mut scores = vec![0.0f32; seq];
+        let mut max = f32::NEG_INFINITY;
+        for j in 0..seq {
+            let kj = &k_all[(h * seq + j) * d..(h * seq + j + 1) * d];
+            let s: f32 = qh.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
+            scores[j] = s;
+            max = max.max(s);
+        }
+        let mut denom = 0.0f32;
+        let mut acc = vec![0.0f32; d];
+        for j in 0..seq {
+            let w = (scores[j] - max).exp();
+            denom += w;
+            let vj = &v_all[(h * seq + j) * d..(h * seq + j + 1) * d];
+            for i in 0..d {
+                acc[i] += w * vj[i];
+            }
+        }
+        for i in 0..d {
+            out[h * d + i] = acc[i] / denom;
+        }
+    }
+    out
+}
+
+/// `x[i] += Σ_r table[hash_r % rows][i] · scale_r`.
+pub fn engram_fuse_cpu(
+    table: &[f32],
+    rows: usize,
+    d: usize,
+    hashes: &[u32],
+    scales: &[f32],
+    x: &mut [f32],
+) {
+    for i in 0..d {
+        let mut acc = 0.0f32;
+        for (r, &h) in hashes.iter().enumerate() {
+            let row = (h as usize) % rows;
+            acc += table[row * d + i] * scales[r];
+        }
+        x[i] += acc;
+    }
+}
+
+/// Residual add (MTP block output fuse).
+#[must_use]
+pub fn mtp_block_cpu(a: &[f32], b: &[f32]) -> Vec<f32> {
+    a.iter().zip(b).map(|(x, y)| x + y).collect()
+}
+
+/// Commit `src` into `dst` when `accepted` (ping-pong accept path).
+pub fn accept_commit_cpu(dst: &mut [f32], src: &[f32], accepted: bool) {
+    if accepted {
+        dst.copy_from_slice(src);
+    }
+}
+
+/// Zero out masked logits to `-inf` in place.
+pub fn sample_mask_cpu(logits: &mut [f32], mask: &[u8]) {
+    for (l, &m) in logits.iter_mut().zip(mask) {
+        if m == 0 {
+            *l = f32::NEG_INFINITY;
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::cast_precision_loss)]
+mod tests {
+    use super::*;
+    use kestrel_convert::quantize_matrix;
+
+    #[test]
+    fn gate_up_silu_math() {
+        // gate row [1,0]·x=2 → silu=2·σ(2); up row [0,1]·x=3 → 3.
+        let gate = vec![1.0, 0.0];
+        let up = vec![0.0, 1.0];
+        let out = moe_gate_up_silu_cpu(&gate, &up, 2, 1, &[2.0, 3.0]);
+        let expected = (2.0 / (1.0 + (-2.0f32).exp())) * 3.0;
+        assert!((out[0] - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn moe_down_combines_experts() {
+        // topk=2, d=1, inter=1: out = 0.5*(2*3) + 2.0*(5*7) = 3 + 70 = 73.
+        let out = moe_down_cpu(&[3.0, 7.0], &[2.0, 5.0], &[0.5, 2.0], 1, 1, 2);
+        assert_eq!(out, vec![73.0]);
+    }
+
+    #[test]
+    fn gemv_matches_dense_reference() {
+        let (rows, cols) = (8usize, 256usize);
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 97) as f32 - 48.0) / 31.0)
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|i| (i % 5) as f32 * 0.2).collect();
+        let q = quantize_matrix(&w, rows, cols, Dtype::Q4A64);
+        let yq = gemv_q4a64_cpu(&q, rows, cols, &x);
+        let yd = dense_gemv_cpu(&w, rows, cols, &x);
+        for (a, b) in yq.iter().zip(&yd) {
+            assert!((a - b).abs() < 1.0, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn flash_attention_uniform_over_equal_scores() {
+        // q=0 → uniform weights → mean of V.
+        let q = vec![0.0f32; 2];
+        let k = vec![1.0f32; 4]; // heads=1 seq=2 d=2
+        let v = vec![1.0, 3.0, 5.0, 7.0];
+        let out = flash_decode_sparse_cpu(&q, &k, &v, 1, 2, 2);
+        assert!((out[0] - 3.0).abs() < 1e-6 && (out[1] - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn engram_and_mask_and_commit() {
+        let mut x = vec![1.0f32, 1.0];
+        // rows=2,d=2; hash 3%2=1 → row1 [10,20] * 0.5 → +[5,10].
+        engram_fuse_cpu(&[0.0, 0.0, 10.0, 20.0], 2, 2, &[3], &[0.5], &mut x);
+        assert_eq!(x, vec![6.0, 11.0]);
+        let mut logits = vec![1.0f32, 2.0, 3.0];
+        sample_mask_cpu(&mut logits, &[1, 0, 1]);
+        assert_eq!(logits[1], f32::NEG_INFINITY);
+        let mut dst = vec![0.0f32; 2];
+        accept_commit_cpu(&mut dst, &[4.0, 5.0], false);
+        assert_eq!(dst, vec![0.0, 0.0]);
+        accept_commit_cpu(&mut dst, &[4.0, 5.0], true);
+        assert_eq!(dst, vec![4.0, 5.0]);
+        assert_eq!(mtp_block_cpu(&[1.0, 2.0], &[3.0, 4.0]), vec![4.0, 6.0]);
+    }
+}

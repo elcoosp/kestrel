@@ -2,16 +2,20 @@
 //! Main daemon entry point, SHM ring management, and RPC server for the kestrel runtime.
 
 //! # Daemon Entry Point
-//! 
+//!
 //! Provides the main entry point for the kestrel daemon, including SHM ring management and RPC server functionality.
 
 //! # SHM Ring Management
-//! 
+//!
 //! Manages shared memory ring buffers per §2.3 of the kestrel specification.
 
 //! # RPC Server
-//! 
+//!
 //! Handles the Unix domain socket handshake protocol for client communication.
+
+pub mod server;
+
+pub use server::{Daemon, DaemonConfigFile};
 
 /// Represents the kestrel daemon with SHM ring and RPC capabilities.
 pub struct KestrelDaemon {
@@ -23,6 +27,7 @@ pub struct KestrelDaemon {
 
 impl KestrelDaemon {
     /// Create a new kestrel daemon
+    #[must_use]
     pub fn new(page_size: usize) -> Self {
         KestrelDaemon {
             page_size,
@@ -30,32 +35,45 @@ impl KestrelDaemon {
         }
     }
 
-    /// Initialize the daemon
+    /// Mark the daemon initialized.
+    ///
+    /// NOTE: this only flips the flag (legacy smoke path). The real
+    /// serving daemon is [`Daemon`] in the `server` module.
+    ///
+    /// # Errors
+    /// Never fails currently; the `Result` is kept for the future setup steps.
     pub fn initialize(&mut self) -> Result<(), String> {
-        // In a full implementation, this would set up SHM rings, RPC server, etc.
         self.initialized = true;
         Ok(())
     }
 
     /// Check if the daemon is initialized
+    #[must_use]
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
 
     /// Get the page size
+    #[must_use]
     pub fn page_size(&self) -> usize {
         self.page_size
     }
 }
 
-/// Constants for SHM ring configuration per §2.3
+/// Constants for SHM ring configuration per §2.3.
+///
+/// The six names are *logical* subdivisions of the single mapping created
+/// by `kestrel_shm::transport::create_and_unlink`; there is one `mmap`, not
+/// six regions, and no fd passing yet.
 pub mod constants {
-    /// Total SHM bytes (6 regions)
-    pub const TOTAL_SHM_BYTES: usize = 27 * 1024 * 1024;
-    /// Number of SHM regions
+    /// Total SHM bytes. Re-exported from the single source of truth in
+    /// `kestrel-shm` (a restated copy here previously drifted by 1 MiB:
+    /// 27 MiB claimed vs 28 MiB actual).
+    pub const TOTAL_SHM_BYTES: usize = kestrel_shm::transport::TOTAL_SHM_BYTES;
+    /// Number of logical SHM sub-regions
     pub const NUM_SHM_REGIONS: usize = 6;
-    /// SHM region names per §2.3
-    pub const SHM_REGIONS: [&'static str; 6] = [
+    /// SHM sub-region names per §2.3
+    pub const SHM_REGIONS: [&str; 6] = [
         "a2e_ring",
         "e2a_ring",
         "blob",
@@ -78,6 +96,7 @@ pub enum HandshakeState {
 
 impl HandshakeState {
     /// Move to the next state in the handshake protocol
+    #[must_use]
     pub fn next(&self) -> Option<Self> {
         match self {
             HandshakeState::Hello => Some(HandshakeState::HelloAck),
@@ -117,7 +136,11 @@ mod tests {
 
     #[test]
     fn test_constants() {
-        assert_eq!(constants::TOTAL_SHM_BYTES, 27 * 1024 * 1024);
+        assert_eq!(
+            constants::TOTAL_SHM_BYTES,
+            kestrel_shm::transport::TOTAL_SHM_BYTES
+        );
+        assert_eq!(constants::TOTAL_SHM_BYTES, 28 * 1024 * 1024);
         assert_eq!(constants::NUM_SHM_REGIONS, 6);
         assert_eq!(constants::SHM_REGIONS.len(), 6);
         assert!(constants::SHM_REGIONS.contains(&"a2e_ring"));

@@ -1,0 +1,4 @@
+# Native code generation for the build host (e.g. ARM64 NEON on Apple
+# Silicon). Remove this file for portable/distribution builds.
+[build]
+rustflags = ["-C", "target-cpu=native"]

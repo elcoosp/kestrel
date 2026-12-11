@@ -1,17 +1,29 @@
+# cargo-deny configuration. Keep keys in their owning sections:
+# `multiple-versions` belongs to [bans] and banned crates are
+# `deny = [{ name = ... }]` tables. (The previous file put both under the
+# wrong sections, so `cargo deny check` failed to deserialize and no gate
+# ever ran.)
 [advisories]
-multiple-versions = "deny"
+# Default advisory handling (warn). Escalating yanked/unmaintained to a
+# hard failure needs the cargo-deny 0.20+ key migration
+# (`cargo deny init`); with the current dependency tree (libc only) the
+# advisory database should be clean anyway — verify with `cargo audit`.
 
 [licenses]
-allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+# Unicode-3.0: transitive via unicode-ident (proc-macro2/serde_derive);
+# OSI-approved permissive license, cannot be avoided without losing serde.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
 
 [bans]
 multiple-versions = "deny"
-candle-core = "deny"
-mlx-rs = "deny"
-tch = "deny"
-burn = "deny"
-wgpu = "deny"
-pyo3 = "deny"
+deny = [
+    { name = "candle-core" },
+    { name = "mlx-rs" },
+    { name = "tch" },
+    { name = "burn" },
+    { name = "wgpu" },
+    { name = "pyo3" },
+]
 
 [sources]
 unknown-registry = "deny"

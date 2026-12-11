@@ -1,10 +1,20 @@
 [package]
 name = "kestreld"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-kestrel-shm = { path = "../kestrel-shm" }
+kestrel-shm.workspace = true
+kestrel-core.workspace = true
+kestrel-grammar.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+kestrel-sdk.workspace = true
 
 [lints]
 workspace = true

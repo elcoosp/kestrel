@@ -1,7 +1,18 @@
 [package]
 name = "kestrel-metal"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kestrel-core.workspace = true
+kestrel-convert.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal.workspace = true
 
 [lints]
 workspace = true

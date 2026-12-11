@@ -16,6 +16,27 @@ members = [
 edition = "2024"
 version = "0.1.0"
 license = "Apache-2.0"
+# Edition 2024 floor; verified floor is refined by the CI MSRV job.
+rust-version = "1.85"
+
+[workspace.dependencies]
+# Single libc version across the workspace (objc2 depends on 0.2.x;
+# pinning the 1.0 alpha elsewhere would duplicate it). Latest 0.2.x.
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+kestrel-shm = { version = "0.1.0", path = "crates/kestrel-shm" }
+kestrel-core = { version = "0.1.0", path = "crates/kestrel-core" }
+kestrel-convert = { version = "0.1.0", path = "crates/kestrel-convert" }
+kestrel-grammar = { version = "0.1.0", path = "crates/kestrel-grammar" }
+kestrel-sdk = { version = "0.1.0", path = "crates/kestrel-sdk" }
+kestrel-tokenizer = { version = "0.1.0", path = "crates/kestrel-tokenizer" }
+kestrel-metal = { version = "0.1.0", path = "crates/kestrel-metal" }
+kestrel-bench = { version = "0.1.0", path = "crates/kestrel-bench" }
 
 [workspace.lints.rust]
 warnings = "deny"
@@ -23,3 +44,13 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
+
+# Maximum-performance release profile for the daemon: fat LTO across
+# crates, single codegen unit, stripped symbols. `panic` stays at the
+# default (unwind) so `cargo test --release` retains a working harness;
+# set it to "abort" only for deployment builds that never run tests.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+strip = true

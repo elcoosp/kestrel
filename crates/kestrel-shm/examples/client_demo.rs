@@ -1,53 +1,48 @@
-/// Client process: Connects to server via UDS, performs handshake,
-/// then accesses shared memory ring buffer.
-use std::io;
-use std::process;
+/// Client process: connects via UDS, performs the client handshake,
+/// then verifies the message-kind round-trip.
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use kestrel_shm::protocol::{UdsMessage, serialize_uds_message, deserialize_uds_message};
-use kestrel_shm::transport;
 use std::os::unix::net::UnixStream;
+
+use kestrel_shm::protocol::{UdsMessage, deserialize_uds_message, serialize_uds_message};
+use kestrel_shm::transport;
+
+const SOCKET_PATH: &str = "/tmp/kestrel-uds.sock";
 
 fn main() -> io::Result<()> {
     println!("=== kestrel-shm Client ===\n");
-    
-    // Detect page size (must match server)
+
     let ps = transport::detect_page_size();
-    println!("1. Page size: {} bytes (matching server)", ps);
-    
-    // Connect to server's Unix domain socket
+    println!("1. Page size: {ps} bytes (must match server)");
+
     println!("\n2. Connecting to server UDS socket...");
-    let mut socket = UnixStream::connect("/tmp/kestrel-uds.sock")?;
-    println!("   ✓ Connected to server");
-    
-    // Perform UDS handshake
-    println!("\n3. Performing UDS Hello/Ack handshake...");
-    if let Err(e) = transport::uds_hello_ack(socket.as_raw_fd()) {
-        println!("   ✗ Handshake failed: {}", e);
-        println!("   ✗ Is the server running?");
-        process::exit(1);
-    }
-    println!("   ✓ Hello/Ack handshake completed successfully");
-    
-    // Demo: serialize/deserialize UdsMessage
-    println!("\n4. UDS message serialization demo...");
-    let hello_bytes = serialize_uds_message(&UdsMessage::Hello);
-    println!("   ✓ Hello serialized: {} bytes", hello_bytes.len());
-    
+    let mut socket = UnixStream::connect(SOCKET_PATH)?;
+    println!("   Connected to server");
+
+    println!("\n3. Performing UDS Hello/Ack handshake (client side)...");
+    transport::uds_client_hello(socket.as_raw_fd()).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("handshake failed (is the server running?): {e}"),
+        )
+    })?;
+    println!("   Hello/Ack handshake completed successfully");
+
+    println!("\n4. UDS message serialization round-trip...");
     let ack_bytes = serialize_uds_message(&UdsMessage::HelloAck);
-    println!("   ✓ HelloAck serialized: {} bytes", ack_bytes.len());
-    
-    // Round-trip test
-    if let Ok(roundtripped) = deserialize_uds_message(&ack_bytes) {
-        println!("   ✓ Round-trip deserialized: {:?}", roundtripped);
-        if roundtripped == UdsMessage::HelloAck {
-            println!("   ✓ Verified: expected HelloAck");
+    match deserialize_uds_message(&ack_bytes) {
+        Ok(UdsMessage::HelloAck) => println!(
+            "   Verified HelloAck round-trip ({} bytes)",
+            ack_bytes.len()
+        ),
+        other => {
+            eprintln!("error: HelloAck round-trip failed: {other:?}");
+            std::process::exit(1);
         }
-    } else {
-        println!("   ✗ Deserialization failed");
     }
-    
-    println!("\n=== Client complete ===\n");
-    println!("UDS handshake and message protocol verified successfully!");
-    
+
+    // Tell the server to shut down (best-effort; server also exits on EOF).
+    let _ = socket.write_all(b"quit\n");
+    println!("\n=== Client complete ===");
     Ok(())
 }

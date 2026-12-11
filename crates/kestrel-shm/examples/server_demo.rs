@@ -1,93 +1,83 @@
-/// Server process: Sets up shared memory regions and waits for UDS handshake.
-use std::io::{self, Read};
-use std::str::from_utf8;
-use std::process;
+/// Server process: sets up shared memory and serves one UDS handshake,
+/// then reads lines from the accepted client until `quit` or EOF.
+use std::io::{self, BufRead, BufReader};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener};
-use kestrel_shm::transport::uds_hello_ack;
+use std::os::unix::net::UnixListener;
 
+const SOCKET_PATH: &str = "/tmp/kestrel-uds.sock";
+
+#[allow(clippy::cast_ptr_alignment)] // SHM mmap base is page-aligned (>=4096)
 fn main() -> io::Result<()> {
     println!("=== kestrel-shm Server ===\n");
-    
-    // Detect page size
+
     let ps = kestrel_shm::transport::detect_page_size();
-    println!("1. Page size: {} bytes", ps);
-    
-    // Create shared memory regions - use transport constants
-    let total_shm = kestrel_shm::transport::TOTAL_SHM_BYTES;
-    println!("\n2. Creating SHM regions ({} bytes total)...", total_shm);
+    println!("1. Page size: {ps} bytes");
+
+    println!(
+        "\n2. Creating shared memory ({} bytes in 1 mapping)...",
+        kestrel_shm::transport::TOTAL_SHM_BYTES
+    );
     let shm_set = kestrel_shm::transport::create_and_unlink()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("shm_create failed: {}", e)))?;
-    println!("   ✓ Mapped {} regions", ["a2e_ring", "e2a_ring", "blob", "logits", "mask", "engram_stage"]
-        .iter()
-        .count());
-    
-    // Set up ring buffer in shared memory
+        .map_err(|e| io::Error::new(e.kind(), format!("shm_create failed: {e}")))?;
+    println!("   Mapped {} bytes", shm_set.total_bytes());
+
+    // Ring header and slots inside the SAME mapping (previously slots came
+    // from a private heap buffer, so no other process could ever see them).
     let slot_count = 4096usize;
-    let slot_bytes = std::mem::size_of::<kestrel_shm::ring::A2eSlot>() as u32;
-    let ring_total_size = 512 + (slot_count as usize) * (slot_bytes as usize);
-    
-    let mut buf = vec![0u8; ring_total_size];
-    let header = unsafe { &mut *(shm_set.ptr as *mut kestrel_shm::ring::RingHeader) };
-    header.slot_count = slot_count as u32;
+    let slot_bytes = u32::try_from(std::mem::size_of::<kestrel_shm::ring::A2eSlot>()).unwrap();
+    let header = unsafe { &mut *shm_set.ptr().cast::<kestrel_shm::ring::RingHeader>() };
+    header.slot_count = u32::try_from(slot_count).unwrap();
     header.slot_bytes = slot_bytes;
-    
-    let mut slots: &mut [kestrel_shm::ring::A2eSlot] = unsafe {
+    let slots: &mut [kestrel_shm::ring::A2eSlot] = unsafe {
         std::slice::from_raw_parts_mut(
-            buf[512..].as_ptr() as *mut kestrel_shm::ring::A2eSlot,
-            slot_count as usize,
+            shm_set.ptr().add(512).cast::<kestrel_shm::ring::A2eSlot>(),
+            slot_count,
         )
     };
-    
-    let mut ring = kestrel_shm::SpscRing::new(header, &mut slots, slot_count as usize);
-    
-    // Pre-populate some data
-    let mut pushed = 0;
-    for i in 0..4095 {
-        if ring.try_push(kestrel_shm::ring::A2eSlot {
-            tag: 0, flags: 0, seq: i as u64, payload: [i as u64; 6],
-        }).is_ok() {
-            pushed += 1;
-        }
+    let mut ring = kestrel_shm::SpscRing::new_checked(header, slots, slot_count)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("ring setup: {e}")))?;
+
+    let mut pushed = 0u64;
+    for i in 0..3u64 {
+        ring.try_push(kestrel_shm::ring::A2eSlot {
+            tag: 0,
+            flags: 0,
+            seq: i,
+            payload: [i; 6],
+        })
+        .map_err(|_| io::Error::other("ring push failed"))?;
+        pushed += 1;
     }
-    println!("   ✓ Ring buffer initialized with {} items pushed", pushed);
-    
-    // Set up Unix domain socket for UDS handshake
-    println!("\n3. Waiting for UDS handshake on /tmp/kestrel-uds.sock...");
-    let listener = UnixListener::bind("/tmp/kestrel-uds.sock")?;
-    println!("   ✓ Listening");
-    
-    // Accept connection
-    let (mut socket, _) = listener.accept()?;
-    println!("   ✓ Client connected");
-    
-    // Perform UDS handshake
-    println!("\n4. Performing UDS Hello/Ack handshake...");
-    if let Err(e) = uds_hello_ack(socket.as_raw_fd()) {
-        println!("   ✗ Handshake failed: {}", e);
-        process::exit(1);
-    }
-    println!("   ✓ Hello/Ack handshake completed");
-    
-    println!("\n5. Server ready - ring buffer accessible via shared memory");
-    println!("   - Capacity: {} items (4096 slots)", slot_count - 1);
-    println!("   - Type 'quit' to exit");
-    
-    let mut buffer = [0u8; 1024];
+    println!("   Ring buffer initialized with {pushed} items pushed");
+
+    // Remove a stale socket from a previous run before binding.
+    let _ = std::fs::remove_file(SOCKET_PATH);
+    println!("\n3. Waiting for UDS handshake on {SOCKET_PATH}...");
+    let listener = UnixListener::bind(SOCKET_PATH)?;
+    let (socket, _) = listener.accept()?;
+    println!("   Client connected");
+
+    println!("\n4. Performing UDS Hello/Ack handshake (server side)...");
+    kestrel_shm::transport::uds_server_hello(socket.as_raw_fd())
+        .map_err(|e| io::Error::new(e.kind(), format!("handshake failed: {e}")))?;
+    println!("   Hello/Ack handshake completed");
+
+    println!("\n5. Ready - type 'quit' (client side) to exit");
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
     loop {
-        match listener.accept() {
-            Ok((_, _)) => println!("   New client connected"),
-            Err(_) => break,
-        }
-        if let Ok(bytes_read) = socket.read(&mut buffer) {
-            if bytes_read > 0 {
-                let text = String::from_utf8_lossy(&buffer[..bytes_read]);
-                if text.trim() == "quit" {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break, // EOF: client went away
+            Ok(_) => {
+                if line.trim() == "quit" {
                     break;
                 }
+                println!("   client> {}", line.trim());
             }
+            Err(e) => return Err(e),
         }
     }
-    
+    println!("Server shutting down");
     Ok(())
 }
