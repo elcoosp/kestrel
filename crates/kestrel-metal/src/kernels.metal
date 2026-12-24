@@ -216,42 +216,328 @@ kernel void gdn_recurrence(device float* state [[buffer(0)]],
 
 struct FlashParams { uint heads; uint seq; uint d; };
 
-// Single-query causal attention reference: softmax(q·K/√d)·V per head.
-// K/V layout [heads][seq][d]. The paged sparse variant selects pages
-// host-side and passes the gathered sequence here.
-kernel void flash_decode_sparse(device const float* q [[buffer(0)]],
-                                device const float* K [[buffer(1)]],
-                                device const float* V [[buffer(2)]],
-                                device float* out [[buffer(3)]],
-                                constant FlashParams& p [[buffer(4)]],
+// ---- §5.5 paged sparse decode (Days 9–12 hybrid slice) ----
+
+// QSA per-iteration window (the Frame's bytes 48..56, bound by the
+// static ICB command at two_cb::QsaParams::FRAME_OFFSET): the decode
+// window's rope position and committed KV length — per-iteration state
+// flows only through the argument buffer (§5.1), the ICB is never
+// re-encoded (§6.6).
+struct QsaFrame { uint pos; uint kv_len; };
+
+// Map a linear gather index to its (slot, is_self) source over the
+// selected pages in rank order — per page, committed slots ascending
+// then the self slot (the forward's gather order). Returns false past
+// the gather set.
+static inline bool qsa_gather_slot(uint t,
+                                   device const uint* sel_pages,
+                                   uint sel_count,
+                                   device const uint* page_counts,
+                                   uint self_page,
+                                   uint pt,
+                                   uint kv_len,
+                                   thread uint* slot,
+                                   thread bool* is_self) {
+    uint remaining = t;
+    for (uint s = 0u; s < sel_count; s++) {
+        const uint page = sel_pages[s];
+        if (page == 0xFFFFFFFFu) continue;
+        const uint committed = page_counts[page];
+        const uint sources = committed + ((page == self_page) ? 1u : 0u);
+        if (remaining < sources) {
+            *is_self = remaining >= committed;
+            *slot = *is_self ? kv_len : (page * pt + remaining);
+            return true;
+        }
+        remaining -= sources;
+    }
+    return false;
+}
+
+// §5.5 flash_decode_sparse (paged, Q8): one thread per q-head walks the
+// selected pages' committed slots (ascending) plus the self slot when
+// the page holds the query position, scoring q·K with inline Q8
+// dequant (byte × per-32-group scale), then a max-shifted softmax over
+// the gathered set in gather order and the weighted V sum — the exact
+// order cpu_ref::flash_decode_sparse_cpu runs (scores recomputed per
+// pass: the same fixed-order arithmetic, identical f32 values).
+struct QsaFlashParams { uint heads; uint kv_heads; uint head_dim; uint page_tokens; uint sel_pages; };
+
+kernel void flash_decode_sparse(device const float* q_rope [[buffer(0)]],
+                                device const uchar* k_q8 [[buffer(1)]],
+                                device const float* k_scales [[buffer(2)]],
+                                device const uchar* v_q8 [[buffer(3)]],
+                                device const float* v_scales [[buffer(4)]],
+                                device const uint* sel_pages [[buffer(5)]],
+                                device const uint* page_counts [[buffer(6)]],
+                                device float* attn_out [[buffer(7)]],
+                                constant QsaFrame& f [[buffer(8)]],
+                                constant QsaFlashParams& p [[buffer(9)]],
                                 uint h [[thread_position_in_grid]]) {
-    if (h >= p.heads || p.seq == 0) return;
-    float scale = 1.0f / sqrt(float(p.d));
+    if (h >= p.heads) return;
+    const uint dh = p.head_dim;
+    const uint half = p.kv_heads * dh;
+    const uint groups = half / 32u;
+    const uint group = p.heads / p.kv_heads;
+    const uint hv = h / group;
+    const uint pt = p.page_tokens;
+    const uint kv_len = f.kv_len;
+    const uint self_page = (kv_len == 0u) ? 0xFFFFFFFFu : kv_len / pt;
+    const float attn_scale = 1.0f / sqrt(float(dh));
+    // Zero this head's row first: the accumulation below must start
+    // from zero on every iteration (the buffer persists across them).
+    for (uint i = 0u; i < dh; i++) {
+        attn_out[h * dh + i] = 0.0f;
+    }
+    // Gather set size (the selection always carries ≥1 source: the
+    // self token's page scores with count ≥ 1).
+    uint total = 0u;
+    for (uint s = 0u; s < p.sel_pages; s++) {
+        const uint page = sel_pages[s];
+        if (page == 0xFFFFFFFFu) continue;
+        total += page_counts[page] + ((page == self_page) ? 1u : 0u);
+    }
+    if (total == 0u) return;
     float max_score = -INFINITY;
-    for (uint j = 0; j < p.seq; j++) {
-        float s = 0.0f;
-        for (uint i = 0; i < p.d; i++) {
-            s += q[h * p.d + i] * K[(h * p.seq + j) * p.d + i];
-        }
-        max_score = max(max_score, s * scale);
-    }
     float denom = 0.0f;
-    for (uint i = 0; i < p.d; i++) {
-        out[h * p.d + i] = 0.0f;
-    }
-    for (uint j = 0; j < p.seq; j++) {
-        float s = 0.0f;
-        for (uint i = 0; i < p.d; i++) {
-            s += q[h * p.d + i] * K[(h * p.seq + j) * p.d + i];
+    uint slot = 0u;
+    bool is_self = false;
+    // pass 0: max over the gathered scores.
+    for (uint t = 0u; t < total; t++) {
+        if (!qsa_gather_slot(t, sel_pages, p.sel_pages, page_counts, self_page, pt, kv_len, &slot, &is_self)) break;
+        const uint elem = hv * dh;
+        float sc = 0.0f;
+        for (uint i = 0u; i < dh; i++) {
+            const float k = float(as_type<int8_t>(k_q8[slot * half + elem + i])) * k_scales[slot * groups + (elem + i) / 32u];
+            sc += q_rope[h * dh + i] * k;
         }
-        float w = exp(s * scale - max_score);
-        denom += w;
-        for (uint i = 0; i < p.d; i++) {
-            out[h * p.d + i] += w * V[(h * p.seq + j) * p.d + i];
+        max_score = max(max_score, sc * attn_scale);
+    }
+    // pass 1: denominator (same fixed order).
+    for (uint t = 0u; t < total; t++) {
+        if (!qsa_gather_slot(t, sel_pages, p.sel_pages, page_counts, self_page, pt, kv_len, &slot, &is_self)) break;
+        const uint elem = hv * dh;
+        float sc = 0.0f;
+        for (uint i = 0u; i < dh; i++) {
+            const float k = float(as_type<int8_t>(k_q8[slot * half + elem + i])) * k_scales[slot * groups + (elem + i) / 32u];
+            sc += q_rope[h * dh + i] * k;
+        }
+        denom += exp(sc * attn_scale - max_score);
+    }
+    if (denom <= 0.0f) denom = 1.0f;
+    // pass 2: weighted V sum per source, per element (the forward's
+    // order: `out += w · v / denom` inside the source loop).
+    for (uint t = 0u; t < total; t++) {
+        if (!qsa_gather_slot(t, sel_pages, p.sel_pages, page_counts, self_page, pt, kv_len, &slot, &is_self)) break;
+        const uint elem = hv * dh;
+        float sc = 0.0f;
+        for (uint i = 0u; i < dh; i++) {
+            const float k = float(as_type<int8_t>(k_q8[slot * half + elem + i])) * k_scales[slot * groups + (elem + i) / 32u];
+            sc += q_rope[h * dh + i] * k;
+        }
+        const float w = exp(sc * attn_scale - max_score);
+        for (uint i = 0u; i < dh; i++) {
+            const float v = float(as_type<int8_t>(v_q8[slot * half + elem + i])) * v_scales[slot * groups + (elem + i) / 32u];
+            attn_out[h * dh + i] += w * v / denom;
         }
     }
-    for (uint i = 0; i < p.d; i++) {
-        out[h * p.d + i] /= denom;
+}
+
+// §5.5 qkv_rope_append (Days 9–12 hybrid slice): rope-rotate the raw q
+// and k projections at the Frame's rope position, then Q8A32-quantize
+// the rotated K and the raw V into the layer's KV staging slot at index
+// kv_len — "writes Q8 KV into staging slots; commit is pointer-only"
+// (the host commits the store). Quantization is per 32-element group
+// (scale = max|x|/127, round-half-away, clamp ±127) with one 32-lane
+// threadgroup per group — the exact bytes kestrel_core::quantize_q8a32
+// produces and cpu_ref::qkv_rope_append_cpu mirrors. The rope rotation
+// mirrors kestrel_core::forward::rope_rows exactly (pair index i:
+// lo = a·sin − b·cos, hi = b·sin + a·cos — the forward's sin_cos
+// binding). Grid: one 32-thread threadgroup per K group, per V group,
+// then the q elements.
+struct QsaAppendParams { uint q_total; uint kv_half; uint head_dim; float theta; };
+
+kernel void qkv_rope_append(device const float* q_raw [[buffer(0)]],
+                            device const float* k_raw [[buffer(1)]],
+                            device const float* v_raw [[buffer(2)]],
+                            device float* q_rope [[buffer(3)]],
+                            device uchar* k_q8 [[buffer(4)]],
+                            device float* k_scales [[buffer(5)]],
+                            device uchar* v_q8 [[buffer(6)]],
+                            device float* v_scales [[buffer(7)]],
+                            constant QsaFrame& f [[buffer(8)]],
+                            constant QsaAppendParams& ap [[buffer(9)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]]) {
+    const uint k_groups = ap.kv_half / 32u;
+    const uint q_groups = (ap.q_total + 31u) / 32u;
+    const uint half_dh = ap.head_dim / 2u;
+    float x;
+    uint elem;
+    if (tg < k_groups) {
+        // K group: rope, then quantize into the staged slot.
+        elem = tg * 32u + lane;
+        const uint row = elem / ap.head_dim;
+        const uint j = elem % ap.head_dim;
+        const uint pair = (j < half_dh) ? j : (j - half_dh);
+        const uint partner = (j < half_dh) ? (j + half_dh) : (j - half_dh);
+        const float freq = pow(ap.theta, -(2.0f * float(pair)) / float(ap.head_dim));
+        const float s = sin(float(f.pos) * freq);
+        const float c = cos(float(f.pos) * freq);
+        const float a = k_raw[row * ap.head_dim + j];
+        const float b = k_raw[row * ap.head_dim + partner];
+        x = (j < half_dh) ? (a * s - b * c) : (a * s + b * c);
+    } else if (tg < k_groups + k_groups) {
+        // V group: quantize the raw projection (no rope).
+        elem = (tg - k_groups) * 32u + lane;
+        x = v_raw[elem];
+    } else {
+        // q elements: rope only.
+        elem = (tg - k_groups - k_groups) * 32u + lane;
+        if (elem >= ap.q_total) return;
+        const uint row = elem / ap.head_dim;
+        const uint j = elem % ap.head_dim;
+        const uint pair = (j < half_dh) ? j : (j - half_dh);
+        const uint partner = (j < half_dh) ? (j + half_dh) : (j - half_dh);
+        const float freq = pow(ap.theta, -(2.0f * float(pair)) / float(ap.head_dim));
+        const float s = sin(float(f.pos) * freq);
+        const float c = cos(float(f.pos) * freq);
+        const float a = q_raw[row * ap.head_dim + j];
+        const float b = q_raw[row * ap.head_dim + partner];
+        q_rope[elem] = (j < half_dh) ? (a * s - b * c) : (a * s + b * c);
+        return;
+    }
+    // Per-32-group Q8A32 quantize (the simdgroup IS the group).
+    const float m = simd_max(fabs(x));
+    const float scale = (m > 0.0f) ? (m / 127.0f) : 0.0f;
+    const bool is_k = tg < k_groups;
+    const uint g = is_k ? tg : (tg - k_groups);
+    const uint slot = f.kv_len;
+    if (scale > 0.0f) {
+        // Two's-complement byte store (the store's i8 layout): the
+        // uchar cast of a negative float is undefined in MSL, so the
+        // clamped quantized value goes through int8_t's bit pattern.
+        const int8_t q = int8_t(clamp(round(x / scale), -127.0f, 127.0f));
+        if (is_k) {
+            k_q8[slot * ap.kv_half + elem] = as_type<uint8_t>(q);
+        } else {
+            v_q8[slot * ap.kv_half + elem] = as_type<uint8_t>(q);
+        }
+    } else if (is_k) {
+        k_q8[slot * ap.kv_half + elem] = 0u;
+    } else {
+        v_q8[slot * ap.kv_half + elem] = 0u;
+    }
+    if (lane == 0u) {
+        if (is_k) {
+            k_scales[slot * (ap.kv_half / 32u) + g] = scale;
+        } else {
+            v_scales[slot * (ap.kv_half / 32u) + g] = scale;
+        }
+    }
+}
+
+// §5.5 qsa_block_select (page scoring): one thread per logical page
+// scores `q · ΣK / count` — the committed slots' running K sum (host
+// staged, commit order) plus the self token's staged K on its own page
+// — with the forward's exact accumulation order (head-major, ascending
+// element). Pages without any source (no committed slot, not the self
+// page) score 0 and are skipped by the selection.
+struct QsaSelectParams { uint heads; uint kv_heads; uint head_dim; uint page_tokens; };
+
+kernel void qsa_block_select(device const float* q_rope [[buffer(0)]],
+                             device const float* page_k_sum [[buffer(1)]],
+                             device const uint* page_counts [[buffer(2)]],
+                             device const uchar* k_q8 [[buffer(3)]],
+                             device const float* k_scales [[buffer(4)]],
+                             device float* scores [[buffer(5)]],
+                             constant QsaFrame& f [[buffer(6)]],
+                             constant QsaSelectParams& p [[buffer(7)]],
+                             uint pg [[thread_position_in_grid]]) {
+    // The grid is dispatched with npages_max threads (pg < npages_max
+    // by construction); pages beyond the dynamic npages score 0.
+    const uint dh = p.head_dim;
+    const uint half = p.kv_heads * dh;
+    const uint groups = half / 32u;
+    const uint group = p.heads / p.kv_heads;
+    const uint pt = p.page_tokens;
+    const uint kv_len = f.kv_len;
+    const uint npages = (kv_len + pt) / pt;
+    const uint self_page = kv_len / pt;
+    if (pg >= npages) {
+        scores[pg] = 0.0f;
+        return;
+    }
+    const uint committed = page_counts[pg];
+    const uint count = committed + ((pg == self_page) ? 1u : 0u);
+    if (count == 0u) {
+        scores[pg] = 0.0f;
+        return;
+    }
+    float numer = 0.0f;
+    for (uint hh = 0u; hh < p.heads; hh++) {
+        const uint hv = hh / group;
+        for (uint i = 0u; i < dh; i++) {
+            const uint e = hv * dh + i;
+            numer += q_rope[hh * dh + i] * page_k_sum[pg * half + e];
+        }
+    }
+    if (pg == self_page) {
+        for (uint hh = 0u; hh < p.heads; hh++) {
+            const uint hv = hh / group;
+            for (uint i = 0u; i < dh; i++) {
+                const uint e = hv * dh + i;
+                const float k = float(as_type<int8_t>(k_q8[kv_len * half + e])) * k_scales[kv_len * groups + e / 32u];
+                numer += q_rope[hh * dh + i] * k;
+            }
+        }
+    }
+    scores[pg] = numer / float(count);
+}
+
+// §5.5 qsa_select_pages (top-k selection): one thread rescans the
+// scores and keeps the best `sel_pages` pages — ties quantized onto the
+// forward's tie-band grid (round-half-away at 1e-5) and broken by the
+// lower page id (the stable-sort semantics); untaken slots stay
+// u32::MAX. Runs behind a §5.1 barrier after the scoring dispatch.
+struct QsaSelArgs { uint sel_pages; uint npages_max; uint page_tokens; };
+
+kernel void qsa_select_pages(device const float* scores [[buffer(0)]],
+                             device const uint* page_counts [[buffer(1)]],
+                             device uint* sel_pages [[buffer(2)]],
+                             constant QsaFrame& f [[buffer(3)]],
+                             constant QsaSelArgs& p [[buffer(4)]],
+                             uint lane [[thread_index_in_threadgroup]]) {
+    if (lane != 0u) return;
+    const uint pt = p.page_tokens;
+    const uint kv_len = f.kv_len;
+    const uint npages = (kv_len + pt) / pt;
+    const uint self_page = kv_len / pt;
+    for (uint s = 0u; s < p.sel_pages; s++) {
+        sel_pages[s] = 0xFFFFFFFFu;
+    }
+    for (uint s = 0u; s < p.sel_pages; s++) {
+        float best = -INFINITY;
+        int best_page = -1;
+        for (uint pg = 0u; pg < npages; pg++) {
+            const uint count = page_counts[pg] + ((pg == self_page) ? 1u : 0u);
+            if (count == 0u) continue;
+            bool taken = false;
+            for (uint t = 0u; t < s; t++) {
+                if (sel_pages[t] == pg) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (taken) continue;
+            const float key = round(scores[pg] / 1e-5f) * 1e-5f;
+            if (best_page < 0 || key > best) {
+                best = key;
+                best_page = int(pg);
+            }
+        }
+        if (best_page < 0) return;
+        sel_pages[s] = uint(best_page);
     }
 }
 
@@ -309,6 +595,28 @@ kernel void residual_add(device float* x [[buffer(0)]],
                          uint i [[thread_position_in_grid]]) {
     if (i >= p.n) return;
     x[i] += y[i];
+}
+
+// §5.5 fd_reduce_oproj (Days 9–12 hybrid slice): the fixed-order
+// combine fused with the o_proj and the residual add — x[d] +=
+// wo[d]·attn_out, the row dot in ascending order (the forward's
+// matvec), added into the residual stream. Mode 1 (a QSA layer 0)
+// initializes the stream from the pristine embed row first
+// (x = embed + proj, the layer-0 residual primitive).
+struct FdReduceParams { uint q_total; uint d_model; uint mode; };
+
+kernel void fd_reduce_oproj(device const float* attn_out [[buffer(0)]],
+                            device const float* wo [[buffer(1)]],
+                            device float* x [[buffer(2)]],
+                            device const float* embed_out [[buffer(3)]],
+                            constant FdReduceParams& p [[buffer(4)]],
+                            uint d [[thread_position_in_grid]]) {
+    if (d >= p.d_model) return;
+    float acc = 0.0f;
+    for (uint j = 0u; j < p.q_total; j++) {
+        acc += wo[d * p.q_total + j] * attn_out[j];
+    }
+    x[d] = (p.mode == 1u ? embed_out[d] : x[d]) + acc;
 }
 
 kernel void mtp_block(device const float* a [[buffer(0)]],
