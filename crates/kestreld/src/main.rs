@@ -44,6 +44,30 @@ fn has_flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
 }
 
+/// Validate `model` (.q4m4) at startup through the real §4.1 container
+/// loader (magic, version, checksums, section alignment); when an
+/// expected hash is configured it must match the container's
+/// config-compat hash (§2.1).
+fn validate_model_file(file: &DaemonConfigFile) -> Result<(), String> {
+    let Some(model_path) = &file.model else {
+        return Ok(());
+    };
+    match kestrel_convert::loader::Q4m4Mapping::open(Path::new(model_path)) {
+        Ok(mapping) => {
+            if let Some(expected) = file.expected_hash()
+                && mapping.config_hash() != &expected
+            {
+                Err(format!(
+                    "error: model {model_path} config hash does not match expected_hash_hex"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err(format!("error: cannot load model {model_path}: {e}")),
+    }
+}
+
 fn serve(config_path: Option<String>, ctl_override: Option<String>) -> ExitCode {
     let file = match config_path {
         Some(path) => match DaemonConfigFile::load(Path::new(&path)) {
@@ -74,6 +98,10 @@ fn serve(config_path: Option<String>, ctl_override: Option<String>) -> ExitCode 
         }
         None => kestrel_core::ModelConfig::default(),
     };
+    if let Err(msg) = validate_model_file(&file) {
+        eprintln!("{msg}");
+        return ExitCode::FAILURE;
+    }
     let ctl_path: PathBuf = ctl_override
         .map(PathBuf::from)
         .or_else(|| file.ctl_sock.clone().map(PathBuf::from))
