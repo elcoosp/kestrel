@@ -144,12 +144,52 @@ impl EmbedParams {
     }
 }
 
+/// Per-iteration QSA geometry (§5.5 decode blocks), read by the three
+/// dynamic §5.5 kernels (`qkv_rope_append`, `qsa_block_select` /
+/// `qsa_select_pages`, `flash_decode_sparse`). Embedded inside
+/// [`IterationFrame`] at byte offset [`QsaParams::FRAME_OFFSET`] (the
+/// previously-reserved tail 48..56), so one static ICB command binds
+/// the argument buffer at that offset — the frame changes, the ICB
+/// never re-encodes (§5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct QsaParams {
+    /// The decode window's rope position (the committed token's
+    /// absolute position; the forward's `window_start`).
+    pub pos: u32,
+    /// Committed KV slots the QSA blocks attend over and append to
+    /// (the self slot index; the forward's `kv_len` at staging time).
+    pub kv_len: u32,
+}
+
+impl QsaParams {
+    /// Byte offset of `QsaParams` inside [`IterationFrame::as_bytes`].
+    pub const FRAME_OFFSET: usize = 48;
+
+    /// Decode the geometry from a 64-byte frame buffer.
+    ///
+    /// # Panics
+    /// Panics if `frame` is shorter than 56 bytes (the caller stages
+    /// whole 64-byte frames, like slice indexing).
+    #[must_use]
+    pub fn from_frame(frame: &[u8]) -> Self {
+        let read = |off: usize| -> u32 {
+            u32::from_le_bytes(frame[off..off + 4].try_into().expect("frame slice"))
+        };
+        Self {
+            pos: read(Self::FRAME_OFFSET),
+            kv_len: read(Self::FRAME_OFFSET + 4),
+        }
+    }
+}
+
 /// The §6.5 per-iteration `Frame{args, logits slot, event value}` —
 /// the entire dynamic state of one iteration. 64 B (four 16 B lines).
 ///
 /// The fields up to `sel_count` are also the kernel-visible
 /// `SortParams` window (offset 4..20); the tail 36..48 is the embed
-/// window ([`EmbedParams`]); 48..64 stays reserved.
+/// window ([`EmbedParams`]), 48..56 the QSA window ([`QsaParams`]);
+/// 56..64 stays reserved.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct IterationFrame {
@@ -179,8 +219,13 @@ pub struct IterationFrame {
     pub embed_vocab: u32,
     /// Embed window: embedding width `d_model`.
     pub embed_d_model: u32,
+    /// QSA window (offset 48..56): rope position + committed KV length
+    /// ([`QsaParams`]; zero unless the geometry dispatches QSA blocks).
+    pub qsa_pos: u32,
+    /// QSA window: committed KV slots (the self slot index).
+    pub qsa_kv_len: u32,
     /// Reserved for future per-iteration state (zeroed).
-    pub reserved: [u8; 16],
+    pub reserved: [u8; 8],
 }
 
 impl IterationFrame {
@@ -210,8 +255,18 @@ impl IterationFrame {
             node_count: embed.n_nodes,
             embed_vocab: embed.vocab,
             embed_d_model: embed.d_model,
-            reserved: [0; 16],
+            qsa_pos: 0,
+            qsa_kv_len: 0,
+            reserved: [0; 8],
         }
+    }
+
+    /// Set the QSA window (§5.5): the decode window's rope position and
+    /// committed KV length. Values beyond `u32::MAX` clamp (positions
+    /// fit u32 by config contract; the kernels early-exit instead).
+    pub fn set_qsa_window(&mut self, pos: u64, kv_len: u64) {
+        self.qsa_pos = u32::try_from(pos).unwrap_or(u32::MAX);
+        self.qsa_kv_len = u32::try_from(kv_len).unwrap_or(u32::MAX);
     }
 
     /// Little-endian 64-byte image (the exact bytes staged into the
@@ -229,12 +284,14 @@ impl IterationFrame {
             (36, self.node_count),
             (40, self.embed_vocab),
             (44, self.embed_d_model),
+            (48, self.qsa_pos),
+            (52, self.qsa_kv_len),
         ] {
             b[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
         b[24..32].copy_from_slice(&self.event_value.to_le_bytes());
         b[32..36].copy_from_slice(&self.logits_slot.to_le_bytes());
-        b[48..64].copy_from_slice(&self.reserved);
+        b[56..64].copy_from_slice(&self.reserved);
         b
     }
 
@@ -593,6 +650,24 @@ mod tests {
         let embed_back = EmbedParams::from_frame(&bytes);
         assert_eq!(embed_back, embed);
         assert_eq!(f.event_value(), 0x12_34_56_78_9a_bc_de_f0);
+        // QSA window: zeroed by from_params, set per hybrid iteration,
+        // and read back at its own offset without touching the others.
+        assert_eq!(
+            QsaParams::from_frame(&bytes),
+            QsaParams { pos: 0, kv_len: 0 }
+        );
+        let mut hybrid = f;
+        hybrid.set_qsa_window(70, 70);
+        let hb = hybrid.as_bytes();
+        assert_eq!(
+            QsaParams::from_frame(&hb),
+            QsaParams {
+                pos: 70,
+                kv_len: 70
+            }
+        );
+        assert_eq!(SortParams::from_frame(&hb), p);
+        assert_eq!(EmbedParams::from_frame(&hb), embed);
         // Line isolation: the Frame's u64 sits on its own 8-byte field
         // at offset 24 (the §2.2 line-isolated header pattern).
         assert_eq!(
