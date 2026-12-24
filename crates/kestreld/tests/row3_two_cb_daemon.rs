@@ -1,13 +1,19 @@
 //! Row 3 remaining-slice daemon tests (`docs/ARCHITECTURE.md` §12,
 //! Days 9–12): the generation loop drives the §6 two-CB iteration
-//! lifecycle per committed token — `CB_A` the layer-0 decode block
-//! (embed → GDN attention chain → router over the true post-attention
-//! input), `CB_B` the §5.3 expert-major block over the token's real
-//! routing selections — with the T1 gap thread signalling `E` (§6.2),
-//! every stage output verified against the CPU oracle (fail-open), and
-//! the GPU's unique-expert counts feeding the session's §7.4 `m_est`
-//! EMA. The committed tokens stay token-exact against the standalone
-//! CPU forward (Axiom 5), GPU attached or not.
+//! lifecycle per committed token — `CB_A` the decode-stack prologue
+//! (embed → full layer blocks 0..1 chained through the residual
+//! stream), `CB_B` the remaining layer blocks and the §5.6 head — with
+//! the T1 gap thread signalling `E` (§6.2), every stage output verified
+//! against the CPU oracle (fail-open), and the per-layer unique-expert
+//! counts feeding the session's §7.4 `m_est` EMA. The committed tokens
+//! stay token-exact against the standalone CPU forward (Axiom 5), GPU
+//! attached or not.
+//!
+//! The loop requires an all-GDN geometry (the in-ICB QSA blocks are the
+//! next slice): the stack tests run a GDN-only config, and a hybrid
+//! config must come out *detached* with zero GPU iterations and zero
+//! errors — the fail-open contract — while still committing the exact
+//! forward tokens.
 //!
 //! Without a Metal device (this sandbox, Ubuntu CI) the daemon serves
 //! the CPU forward path only (`gpu_attached() == false`, zero GPU
@@ -23,6 +29,18 @@ use kestrel_sdk::Client;
 use kestreld::{DEFAULT_WEIGHTS_SEED, Daemon};
 
 type JoinHandle = std::thread::JoinHandle<std::io::Result<bool>>;
+
+/// All-GDN stack geometry (`for_test` dims, no QSA layers): the config
+/// the decode-stack loop attaches for.
+fn stack_config() -> ModelConfig {
+    let mut config = ModelConfig::for_test();
+    config.n_layers = 2;
+    config.n_gdn_layers = 2;
+    config.n_qsa_layers = 0;
+    config.qsa_layer_mask = 0;
+    config.validate().expect("stack config");
+    config
+}
 
 /// Real daemon serving one connection on a socketpair, shared with the
 /// test through a mutex so post-shutdown state stays inspectable.
@@ -91,7 +109,7 @@ fn run_generate(config: &ModelConfig, prefix: &[u32], n: u32) -> (Vec<u32>, u64,
 /// nothing GPU-shaped is claimed.
 #[test]
 fn row3_daemon_two_cb_fail_open_matches_forward() {
-    let config = ModelConfig::for_test();
+    let config = stack_config();
     let prefix = [1u32, 2, 3, 4, 5];
     let n = 8;
     let expected = standalone_generate(&config, &prefix, usize::try_from(n).unwrap_or(0));
@@ -115,6 +133,33 @@ fn row3_daemon_two_cb_fail_open_matches_forward() {
         // unique-expert EMA moved off zero.
         assert!(m_est.unwrap_or(0.0) > 0.0, "m_est must observe real U");
     }
+}
+
+/// A hybrid geometry (QSA layers in the stack) must come out detached —
+/// the in-ICB QSA blocks are the next slice — with the fail-open
+/// contract intact: zero GPU iterations, zero errors, and the exact
+/// forward tokens.
+#[test]
+fn row3_daemon_hybrid_config_stays_detached_and_forward_exact() {
+    let config = ModelConfig::for_test(); // QSA layer at index 3
+    let prefix = [1u32, 2, 3, 4, 5];
+    let n = 8;
+    let expected = standalone_generate(&config, &prefix, usize::try_from(n).unwrap_or(0));
+    let (committed, gpu_iters, m_est, gpu_errors) = run_generate(&config, &prefix, n);
+    assert_eq!(
+        committed, expected,
+        "hybrid geometry: tokens must still match the standalone forward"
+    );
+    assert!(
+        !daemon_attached(&config),
+        "a QSA-bearing stack must not attach the decode-stack loop"
+    );
+    assert_eq!(
+        gpu_iters, 0,
+        "no GPU iterations for a partial-stack geometry"
+    );
+    assert_eq!(gpu_errors, 0, "detach is not an error");
+    assert_eq!(m_est, Some(0.0), "untouched m_est");
 }
 
 /// Off macOS the loop is trivially detached (no Metal device exists).
