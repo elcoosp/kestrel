@@ -1,11 +1,13 @@
-//! Row 3 slice-2 daemon tests (`docs/ARCHITECTURE.md` §12, Days 9–12):
-//! the generation loop drives the §6 two-CB iteration lifecycle per
-//! committed token — `CB_A` (router projection) + `CB_B` (§5.3
-//! `route_select_sort` over the token's real routing selections) with
-//! the T1 gap thread signalling `E` (§6.2) — and the GPU's
-//! unique-expert counts feed the session's §7.4 `m_est` EMA. The
-//! committed tokens stay token-exact against the standalone CPU
-//! forward (Axiom 5), GPU attached or not.
+//! Row 3 remaining-slice daemon tests (`docs/ARCHITECTURE.md` §12,
+//! Days 9–12): the generation loop drives the §6 two-CB iteration
+//! lifecycle per committed token — `CB_A` the layer-0 decode block
+//! (embed → GDN attention chain → router over the true post-attention
+//! input), `CB_B` the §5.3 expert-major block over the token's real
+//! routing selections — with the T1 gap thread signalling `E` (§6.2),
+//! every stage output verified against the CPU oracle (fail-open), and
+//! the GPU's unique-expert counts feeding the session's §7.4 `m_est`
+//! EMA. The committed tokens stay token-exact against the standalone
+//! CPU forward (Axiom 5), GPU attached or not.
 //!
 //! Without a Metal device (this sandbox, Ubuntu CI) the daemon serves
 //! the CPU forward path only (`gpu_attached() == false`, zero GPU
