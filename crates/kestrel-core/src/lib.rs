@@ -9,11 +9,21 @@
 //! instead of the ~1.3 ms amortized cost of eager replay.
 
 pub mod config;
+pub mod controller;
+pub mod forward;
 pub mod gdn;
 pub mod kv;
 pub mod persist;
 
 pub use config::{ConfigError, ModelConfig};
+pub use controller::{
+    ExpertMajorGroups, RhoReport, estimate_rho, expected_unique_experts, measure_trace,
+    route_select_sort, w_cap_decision,
+};
+pub use forward::{
+    AttnWeights, ForwardError, ForwardState, GdnLayerWeights, LayerWeights, Matrix, MoEWeights,
+    ModelWeights, QsaLayerWeights, RoutingEvent, RoutingTraceRecorder, rmsnorm,
+};
 pub use gdn::{DeferredGdn, GdnGeom, GdnInput, delta_rule_step, prefill_chunk};
 pub use kv::{PagedKv, dequantize_q8a32, quantize_q8a32};
 pub use persist::{PersistError, load_snapshot, save_snapshot, snapshot_key};
