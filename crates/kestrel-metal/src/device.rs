@@ -68,13 +68,16 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{IndirectCommand, KERNELS_METAL, MetalError};
+    // Defined at file scope (below); the no-copy section loader and the
+    // Q4m4 GPU-weights wrapper live in these impls.
+    use super::{Q4m4GpuWeights, SectionMapping};
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
     use objc2_foundation::NSString;
     use objc2_metal::{
         MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
-        MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
-        MTLResidencySet, MTLSize,
+        MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+        MTLIndirectComputeCommand, MTLLibrary, MTLResidencySet, MTLResource, MTLSize,
     };
     use std::collections::HashMap;
 
@@ -84,6 +87,14 @@ mod imp {
     fn ns_error_string(e: &Retained<objc2_foundation::NSError>) -> String {
         format!("{e}")
     }
+
+    /// One encoded §5.1 static indirect command buffer.
+    pub type Icb = Retained<ProtocolObject<dyn objc2_metal::MTLIndirectCommandBuffer>>;
+
+    /// Encoded ICB segments: one `Icb` per §5.1 barrier split, each
+    /// segment's command count, and the params buffers its slots
+    /// reference (the caller keeps them alive with the ICBs).
+    pub type IcbSegments = (Vec<Icb>, Vec<usize>, Vec<GpuBuffer>);
 
     pub struct MetalRuntime {
         device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -445,8 +456,9 @@ mod imp {
                     .computeCommandEncoder()
                     .ok_or_else(|| MetalError::Dispatch("no compute encoder".to_string()))?;
                 unsafe {
-                    encoder.executeCommandsInBuffer_withRange(&icb, NSRange::new(0, commands.len()))
-                };
+                    encoder
+                        .executeCommandsInBuffer_withRange(&icb, NSRange::new(0, commands.len()));
+                }
                 encoder.endEncoding();
             }
             cb.commit();
@@ -465,13 +477,7 @@ mod imp {
         pub fn encode_icb(
             &self,
             commands: &[IndirectCommand],
-        ) -> Result<
-            (
-                Retained<ProtocolObject<dyn objc2_metal::MTLIndirectCommandBuffer>>,
-                Vec<GpuBuffer>,
-            ),
-            MetalError,
-        > {
+        ) -> Result<(Icb, Vec<GpuBuffer>), MetalError> {
             use objc2_metal::{
                 MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
                 MTLIndirectCommandType,
@@ -494,7 +500,11 @@ mod imp {
                 slot.setComputePipelineState(&pipeline);
                 for (bi, b) in cmd.buffers.iter().enumerate() {
                     let proto: &ProtocolObject<dyn MTLBuffer> = b;
-                    unsafe { slot.setKernelBuffer_offset_atIndex(proto, 0, bi) };
+                    let offset = cmd.buffer_offsets.get(bi).copied().unwrap_or(0);
+                    // SAFETY: indices 0..buffers.len() are the kernel's
+                    // declared buffers; the offset is the caller's
+                    // declared binding window (0 unless specified).
+                    unsafe { slot.setKernelBuffer_offset_atIndex(proto, offset, bi) };
                 }
                 let params_buf = self.buffer_from_bytes(&cmd.params)?;
                 let params_proto: &ProtocolObject<dyn MTLBuffer> = &params_buf;
@@ -518,6 +528,44 @@ mod imp {
             Ok((icb, keepalive))
         }
 
+        /// Split `commands` into ICB segments at
+        /// [`IndirectCommand::barrier_before`] boundaries and encode one
+        /// `MTLIndirectCommandBuffer` per segment (§5.1 barriers via the
+        /// command encoder's segment ordering — the R5 fallback while
+        /// objc2-metal binds only the concurrent in-ICB dispatch, which
+        /// ignores ICB barriers). Returns the segments with their command
+        /// counts plus the params buffers the slots reference (the caller
+        /// must keep them alive as long as the ICBs live).
+        ///
+        /// # Errors
+        /// [`MetalError`] on ICB allocation or pipeline failure.
+        pub fn encode_icb_segments(
+            &self,
+            commands: &[IndirectCommand],
+        ) -> Result<IcbSegments, MetalError> {
+            let mut icbs = Vec::new();
+            let mut lens = Vec::new();
+            let mut keepalive = Vec::new();
+            let mut segment: Vec<IndirectCommand> = Vec::new();
+            for cmd in commands {
+                if cmd.barrier_before && !segment.is_empty() {
+                    let (icb, mut ka) = self.encode_icb(&segment)?;
+                    lens.push(segment.len());
+                    icbs.push(icb);
+                    keepalive.append(&mut ka);
+                    segment.clear();
+                }
+                segment.push(cmd.clone());
+            }
+            if !segment.is_empty() {
+                let (icb, mut ka) = self.encode_icb(&segment)?;
+                lens.push(segment.len());
+                icbs.push(icb);
+                keepalive.append(&mut ka);
+            }
+            Ok((icbs, lens, keepalive))
+        }
+
         /// The underlying device (shared-event / argument-encoder
         /// construction in the two-CB lifecycle, [`crate::two_cb`]).
         #[must_use]
@@ -532,10 +580,14 @@ mod imp {
         }
 
         /// Build the §5.1 argument-buffer encoder for one
-        /// [`crate::two_cb::IterationFrame`]: eight constant arguments
-        /// (six `UInt`, one `ULong`, one `UInt`) laid out in index
-        /// order, so `SortParams` sits contiguously at bytes 4..20 and
-        /// a static ICB command can bind the buffer at that offset.
+        /// [`crate::two_cb::IterationFrame`]: eleven constant arguments
+        /// covering the live Frame bytes 0..48 — six `UInt`, one `ULong`,
+        /// four `UInt` — laid out in index order, so `SortParams` sits
+        /// contiguously at bytes 4..20 and `EmbedParams` at bytes 36..48,
+        /// and a static ICB command binds the buffer at either offset as
+        /// its params. The reserved tail (48..64) is intentionally not
+        /// declared; [`crate::two_cb::TwoCbLoop::write_frame`] bounds
+        /// against the buffer allocation, not `encodedLength`.
         ///
         /// # Errors
         /// [`MetalError::Dispatch`] on encoder creation failure.
@@ -568,14 +620,18 @@ mod imp {
                 mk(5, MTLDataType::UInt),  // sel_count
                 mk(6, MTLDataType::ULong), // event_value
                 mk(7, MTLDataType::UInt),  // logits_slot
+                mk(8, MTLDataType::UInt),  // node_count    ─ EmbedParams
+                mk(9, MTLDataType::UInt),  // embed_vocab   ─ (bytes 36..48)
+                mk(10, MTLDataType::UInt), // embed_d_model ─
             ];
             let arr = NSArray::from_retained_slice(&descs);
             let encoder = self
                 .device
                 .newArgumentEncoderWithArguments(&arr)
                 .ok_or_else(|| MetalError::Dispatch("argument encoder failed".to_string()))?;
-            let len = usize::try_from(encoder.encodedLength())
-                .map_err(|_| MetalError::Dispatch("encoder length overflow".to_string()))?;
+            // NSUInteger == usize on every supported host; no
+            // conversion (and no overflow path) applies.
+            let len = encoder.encodedLength();
             Ok((encoder, len))
         }
 
@@ -600,10 +656,13 @@ mod imp {
         }
 
         /// Write host bytes into a shared-storage buffer (per-iteration
-        /// staging, §6.2). Panics if `bytes` exceeds the buffer length
-        /// (caller contract, like slice indexing).
+        /// staging, §6.2).
+        ///
+        /// # Panics
+        /// Panics if `bytes` exceeds the buffer length (caller contract,
+        /// like slice indexing).
         pub fn write_buffer_bytes(&self, buf: &GpuBuffer, bytes: &[u8]) {
-            let len = usize::try_from(buf.length()).unwrap_or(0);
+            let len = buf.length();
             assert!(
                 bytes.len() <= len,
                 "write {} B into {} B buffer",
@@ -613,10 +672,15 @@ mod imp {
             if bytes.is_empty() {
                 return;
             }
-            let dst = buf.contents().cast::<u8>();
             // SAFETY: contents() yields at least `bytes.len()` writable
             // bytes (checked above); the regions do not overlap.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_mut_ptr(), bytes.len()) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    buf.contents().cast::<u8>().as_ptr(),
+                    bytes.len(),
+                );
+            }
         }
 
         /// Copy `n` u32s out of a buffer.
@@ -635,16 +699,68 @@ mod imp {
 /// count. `group_threads` is the threadgroup width (§5.2's kernels use
 /// the 32-lane simdgroup default; §5.3's `route_select_sort` uses one
 /// threadgroup of `n_experts + 1` threads for its barrier reduction).
-#[derive(Debug)]
+///
+/// `buffer_offsets[i]` is the byte offset `buffers[i]` binds at — the
+/// argument-buffer commands bind it at their kernel-params window inside
+/// the §6.5 Frame ([`crate::two_cb::SortParams::FRAME_OFFSET`] = 4 for
+/// the sort, [`crate::two_cb::EmbedParams::FRAME_OFFSET`] = 36 for the
+/// embed; absent entries bind at 0). `barrier_before` marks the command
+/// dependent on its predecessor (§5.1 "dependent dispatches use
+/// barriers"): ICB encoding splits the list into segments there, so the
+/// command encoders order the segments — the R5 fallback while
+/// objc2-metal binds only the concurrent in-ICB dispatch.
+#[derive(Clone, Debug)]
 pub struct IndirectCommand {
     pub kernel: String,
     pub buffers: Vec<GpuBuffer>,
+    pub buffer_offsets: Vec<usize>,
     pub params: Vec<u8>,
     pub threads: usize,
     pub group_threads: usize,
+    pub barrier_before: bool,
 }
 
 impl IndirectCommand {
+    /// Command with all buffer bindings at offset 0 and no predecessor
+    /// dependency.
+    #[must_use]
+    pub fn new(
+        kernel: &str,
+        buffers: Vec<GpuBuffer>,
+        params: Vec<u8>,
+        threads: usize,
+        group_threads: usize,
+    ) -> Self {
+        Self {
+            kernel: kernel.to_string(),
+            buffer_offsets: Vec::new(),
+            params,
+            threads,
+            group_threads,
+            barrier_before: false,
+            buffers,
+        }
+    }
+
+    /// Command binding the argument buffer at `arg_offset` (its
+    /// kernel-params window inside the Frame) with a predecessor
+    /// dependency when `barrier_before`.
+    #[must_use]
+    pub fn with_arg_offset(
+        kernel: &str,
+        buffers: Vec<GpuBuffer>,
+        arg_offset: usize,
+        params: Vec<u8>,
+        threads: usize,
+        group_threads: usize,
+        barrier_before: bool,
+    ) -> Self {
+        let mut cmd = Self::new(kernel, buffers, params, threads, group_threads);
+        cmd.buffer_offsets = vec![arg_offset; cmd.buffers.len()];
+        cmd.barrier_before = barrier_before;
+        cmd
+    }
+
     /// Effective threadgroup width (0/absent → the 32-lane default).
     /// Only the macOS ICB encoder dispatches with it.
     #[cfg(target_os = "macos")]
@@ -697,6 +813,13 @@ impl Q4m4GpuWeights {
     #[must_use]
     pub fn section_count(&self) -> usize {
         self.buffers.len()
+    }
+
+    /// Number of live `mmap` section mappings (dropped strictly after
+    /// the buffers that view the same pages).
+    #[must_use]
+    pub fn mapping_count(&self) -> usize {
+        self.maps.len()
     }
 }
 
@@ -760,13 +883,13 @@ mod gpu_tests {
         params.extend_from_slice(&u32::try_from(rows).unwrap().to_le_bytes());
         params.extend_from_slice(&u32::try_from(cols).unwrap().to_le_bytes());
         params.extend_from_slice(&u32::try_from(cols).unwrap().to_le_bytes());
-        rt.execute_indirect(&[IndirectCommand {
-            kernel: "gemv_q4a64".to_string(),
-            buffers: vec![w_buf, x_buf, y_buf.clone()],
+        rt.execute_indirect(&[IndirectCommand::new(
+            "gemv_q4a64",
+            vec![w_buf, x_buf, y_buf.clone()],
             params,
-            threads: rows,
-            group_threads: 32,
-        }])
+            rows,
+            32,
+        )])
         .unwrap();
         let gpu = rt.read_f32s(&y_buf, rows);
         let cpu = cpu_ref::gemv_q4a64_cpu(&q, rows, cols, &x);
