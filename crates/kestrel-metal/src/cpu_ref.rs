@@ -243,6 +243,71 @@ pub fn sample_mask_cpu(logits: &mut [f32], mask: &[u8]) {
     }
 }
 
+/// CPU oracle of the §5.3 `route_select_sort` kernel: counting sort of
+/// the staged `(node, expert)` pairs into expert-major rows so every
+/// expert appears exactly once as a group (errata E6), members in node
+/// order, and the shared expert always in the extra slot `n_experts`
+/// (`u32::MAX` params.shared leaves that slot empty). Layout matches
+/// the kernel's buffers exactly: `rows` is `(n_experts + 1) × w`
+/// member slots (per-expert fixed capacity `w`), `counts` has
+/// `n_experts + 1` entries, `unique` receives the routed-expert union
+/// `U` (the §7.1 quantity the controller's `m_est` consumes).
+///
+/// # Panics
+/// Panics if `rows`/`counts` do not match `(n_experts + 1) × w` /
+/// `n_experts + 1` (caller contract, like slice indexing).
+pub fn route_select_sort_cpu(
+    sels: &[crate::two_cb::RouteSel],
+    params: &crate::two_cb::SortParams,
+    rows: &mut [crate::two_cb::RouteMember],
+    counts: &mut [u32],
+    unique: &mut u32,
+) {
+    use crate::two_cb::RouteMember;
+    let w = params.w as usize;
+    let n_experts = params.n_experts as usize;
+    assert_eq!(rows.len(), (n_experts + 1) * w, "rows capacity");
+    assert_eq!(counts.len(), n_experts + 1, "counts capacity");
+    // Every expert slot scans the staged selections in node order —
+    // the same fixed order the kernel thread `e` walks — so members
+    // land in identical positions on both sides.
+    for e in 0..n_experts {
+        let mut c = 0usize;
+        for n in 0..w {
+            for k in 0..params.topk as usize {
+                let sel = sels[n * params.topk as usize + k];
+                if sel.expert as usize == e {
+                    rows[e * w + c] = RouteMember {
+                        node: sel.node,
+                        weight: sel.weight,
+                    };
+                    c += 1;
+                }
+            }
+        }
+        counts[e] = u32::try_from(c).unwrap_or(u32::MAX);
+    }
+    // Shared expert: always last ("same dispatch, no extra launch").
+    if params.shared == u32::MAX {
+        counts[n_experts] = 0;
+    } else {
+        for n in 0..w {
+            rows[n_experts * w + n] = RouteMember {
+                node: u32::try_from(n).unwrap_or(u32::MAX),
+                weight: 1.0,
+            };
+        }
+        counts[n_experts] = params.w;
+    }
+    *unique = counts
+        .iter()
+        .take(n_experts)
+        .filter(|&&c| c > 0)
+        .count()
+        .try_into()
+        .unwrap_or(u32::MAX);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
