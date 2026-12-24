@@ -835,9 +835,15 @@ pub mod client {
             };
             let header: &RingHeader = unsafe { &*header_ptr.cast::<RingHeader>() };
             let mut ring = SpscRing::new(header, slots, count);
+            // A Generate round ends at the `finish` slot, not at
+            // `max_out`: bursts of 8 mean a round ending on a full burst
+            // is followed by an empty `finish` terminator, and stopping
+            // early would leave it for the next round (which would then
+            // return 0 tokens). The daemon commits exactly `max_out` per
+            // round, so popping to `finish` never overshoots.
             let mut out: Vec<u32> = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(10);
-            while u32::try_from(out.len()).unwrap_or(u32::MAX) < max_out {
+            loop {
                 match ring.try_pop() {
                     Ok(Some(slot)) => {
                         let n = (slot.n_tokens as usize).min(8);
