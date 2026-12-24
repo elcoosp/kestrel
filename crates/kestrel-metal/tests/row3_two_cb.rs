@@ -375,13 +375,19 @@ mod gpu {
 
         // CB_A (prologue): the model graph's first dispatch chain — the
         // §5.7 embed of the staged token (params window = Frame offset
-        // 36), then the DEPENDENT layer-0 router projection (§5.1
-        // barrier; the segment split orders the dispatches, R5). No
-        // event wait (§6.1: CB_A starts without CPU involvement).
+        // 36: data buffers bind at 0, the argument buffer last), then
+        // the DEPENDENT layer-0 router projection (§5.1 barrier; the
+        // segment split orders the dispatches, R5). No event wait
+        // (§6.1: CB_A starts without CPU involvement).
         let prologue = vec![
             IndirectCommand::with_arg_offset(
                 "embed",
-                vec![embed_buf.clone(), token_buf.clone(), hidden_buf.clone()],
+                vec![
+                    embed_buf.clone(),
+                    token_buf.clone(),
+                    hidden_buf.clone(),
+                    arg_buf.clone(),
+                ],
                 EmbedParams::FRAME_OFFSET,
                 Vec::new(),
                 d,
