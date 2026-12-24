@@ -1,10 +1,14 @@
 //! Runnable demo of the §12 Days 9–12 two-CB seam (§6 lifecycle): the
 //! daemon's generation loop drives the static-ICB + argument-buffer +
-//! `MTLSharedEvent` iteration per committed token — `CB_A` the layer-0
-//! router projection, `CB_B` the §5.3 expert-major `route_select_sort`
+//! `MTLSharedEvent` iteration per committed token — `CB_A` the model
+//! graph's first dispatch chain (the §5.7 `embed` of the committed
+//! token, then the §5.1-barriered layer-0 router projection over the
+//! GPU embed output), `CB_B` the §5.3 expert-major `route_select_sort`
 //! over the token's real routing selections — and the GPU's
 //! unique-expert counts feed the session's §7.4 `m_est` EMA. The
-//! committed tokens are verified against the standalone CPU forward.
+//! committed tokens are verified against the standalone CPU forward,
+//! and the GPU embed/logit/sort outputs are verified against the CPU
+//! oracles (fail-open on any mismatch).
 //!
 //! ```sh
 //! cargo run -p kestreld --example two_cb_loop
