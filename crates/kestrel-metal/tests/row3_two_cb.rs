@@ -13,7 +13,9 @@
 //! when none exists (the CI `macos` job executes them on real hardware).
 
 use kestrel_metal::cpu_ref;
-use kestrel_metal::two_cb::{IterationFrame, RouteMember, RouteSel, SortParams, TwoCbLoop};
+use kestrel_metal::two_cb::{
+    EmbedParams, IterationFrame, RouteMember, RouteSel, SortParams, TwoCbLoop,
+};
 use kestrel_metal::{MetalError, MetalRuntime};
 
 use kestrel_core::controller::route_select_sort as core_sort;
@@ -151,7 +153,10 @@ fn row3_frame_layout_embeds_sort_params() {
         sel_count: 2,
         event_value: 0xab_cd_ef_01,
         logits_slot: 0,
-        reserved: [0; 28],
+        node_count: 1,
+        embed_vocab: 512,
+        embed_d_model: 64,
+        reserved: [0; 16],
     };
     let bytes = frame.as_bytes();
     assert_eq!(bytes.len(), 64, "frame is 64 B (four 16 B lines)");
@@ -161,6 +166,77 @@ fn row3_frame_layout_embeds_sort_params() {
     assert_eq!(p.n_experts, 8);
     assert_eq!(p.shared, 8);
     assert_eq!(frame.event_value(), 0xab_cd_ef_01);
+}
+
+/// §6 `CB_A` prologue geometry ("**`CB_A(i+1)`** (embed + layers 0–1) …
+/// consumes the next window's tokens **from a GPU buffer**"): the embed
+/// dispatch's params (`n_nodes × vocab × d_model`) live in the Frame at
+/// byte offset 36 — the argument-buffer window a static ICB `embed`
+/// command binds — while the sort window stays at offset 4, and one
+/// 64-byte frame image carries both (§5.1: dynamic state flows only
+/// through the argument buffer, never by re-encoding).
+#[test]
+fn row3_frame_layout_embeds_embed_params() {
+    let frame = IterationFrame::from_params(
+        3,
+        0,
+        &SortParams {
+            w: 1,
+            topk: 2,
+            n_experts: 8,
+            shared: 8,
+        },
+        2,
+        4,
+        &EmbedParams {
+            n_nodes: 1,
+            vocab: 512,
+            d_model: 64,
+        },
+    );
+    let bytes = frame.as_bytes();
+    assert_eq!(bytes.len(), 64, "frame is 64 B (four 16 B lines)");
+    // The embed window decodes at offset 36; the sort window at 4 —
+    // both out of the SAME frame image.
+    let embed = EmbedParams::from_frame(&bytes);
+    assert_eq!(embed.n_nodes, 1);
+    assert_eq!(embed.vocab, 512);
+    assert_eq!(embed.d_model, 64);
+    let sort = SortParams::from_frame(&bytes);
+    assert_eq!(sort.w, 1);
+    assert_eq!(sort.topk, 2);
+    assert_eq!(sort.n_experts, 8);
+    assert_eq!(sort.shared, 8);
+    assert_eq!(frame.event_value(), 4);
+    // The embed window sits inside the previously-reserved tail, so the
+    // sort side of the frame keeps its bytes (offset 4..20) untouched.
+    assert_eq!(
+        u64::from_le_bytes(bytes[24..32].try_into().expect("frame")),
+        4,
+        "event_value stays at offset 24"
+    );
+}
+
+/// CPU oracle of the §5.7 embed dispatch ("embed (tree nodes)"): the
+/// `embed` shader copies each active node's `vocab × d_model` table row
+/// into the hidden buffer, in node order, zero rows for out-of-range
+/// ids (the kernel's predicate; callers validate tokens first). This is
+/// the oracle the macOS GPU test and the daemon's fail-open check
+/// compare against.
+#[test]
+fn row3_embed_oracle_matches_table_rows() {
+    let d = 4usize;
+    let vocab = 3usize;
+    let table: Vec<f32> = (0..vocab * d).map(|i| (i as f32) * 1.5 - 3.0).collect();
+    // Two active nodes: node 0 stages token 2, node 1 stages token 0.
+    let out = cpu_ref::embed_cpu(&table, &[2, 0], vocab, d);
+    assert_eq!(out.len(), 2 * d);
+    assert_eq!(&out[..d], &table[2 * d..3 * d], "node 0 row (token 2)");
+    assert_eq!(&out[d..], &table[..d], "node 1 row (token 0)");
+    // Out-of-range id (never produced by the daemon — it validates via
+    // the forward — but the kernel must not read out of the table).
+    let out = cpu_ref::embed_cpu(&table, &[vocab as u32 + 7], vocab, d);
+    assert_eq!(out, vec![0.0; d]);
 }
 
 /// The two-CB loop type surface exists on every host; without a Metal
@@ -186,7 +262,7 @@ fn row3_two_cb_loop_requires_a_device() {
     }
 }
 
-/// §6 ordering + argument-buffer proof (macOS + device): CB_B(i) must
+/// §6 ordering + argument-buffer proof (macOS + device): `CB_B`(i) must
 /// not execute before the gap thread signals `E` — an unsignaled
 /// iteration times out, the signal then lets the same iteration
 /// complete, and the loop's outputs match the CPU oracle for two
@@ -196,6 +272,7 @@ fn row3_two_cb_loop_requires_a_device() {
 mod gpu {
     use super::*;
     use kestrel_metal::IndirectCommand;
+    use kestrel_metal::two_cb::EventSignal;
 
     fn runtime_or_skip() -> Option<MetalRuntime> {
         match MetalRuntime::new() {
@@ -231,7 +308,9 @@ mod gpu {
         n: usize,
     ) -> Vec<RouteMember> {
         rt.read_u32s(buf, n * 2)
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| RouteMember {
                 node: c[0],
                 weight: f32::from_bits(c[1]),
@@ -239,14 +318,32 @@ mod gpu {
             .collect()
     }
 
-    #[test]
-    fn row3_two_cb_loop_drives_static_icbs_end_to_end() {
-        let Some(rt) = runtime_or_skip() else { return };
+    /// Geometry + buffers + encoded loop of the §6 proof graph.
+    struct Graph {
+        loop_: TwoCbLoop,
+        signal: EventSignal,
+        sel_buf: kestrel_metal::GpuBuffer,
+        token_buf: kestrel_metal::GpuBuffer,
+        hidden_buf: kestrel_metal::GpuBuffer,
+        logits_buf: kestrel_metal::GpuBuffer,
+        counts_buf: kestrel_metal::GpuBuffer,
+        rows_buf: kestrel_metal::GpuBuffer,
+        summary_buf: kestrel_metal::GpuBuffer,
+        n_experts: usize,
+        topk: usize,
+        d: usize,
+        router: Vec<f32>,
+        embed: Vec<f32>,
+    }
+
+    /// Build the §6 proof graph: `CB_A` = embed → (§5.1 barrier) → layer-0
+    /// router, `CB_B` = the §5.3 sort. Every buffer/dim the assertions
+    /// need rides on [`Graph`].
+    fn build_two_cb_graph(rt: &MetalRuntime) -> Graph {
         let (n_experts, topk) = (8usize, 2usize);
         let d = 16usize;
-        let shared = u32::MAX; // no shared expert in this graph (sort slot stays empty)
+        let vocab = 2usize;
 
-        // Argument buffer (§6 Frame) + staging buffers.
         let (arg_buf, arg_len) = rt.new_frame_argument_buffer().expect("arg buffer");
         assert!(arg_len >= core::mem::size_of::<IterationFrame>());
         let router: Vec<f32> = (0..n_experts * d)
@@ -255,6 +352,12 @@ mod gpu {
         let router_buf = rt
             .buffer_from_bytes(&to_f32_bytes(&router))
             .expect("router");
+        // §5.7 embed table (vocab × d_model) + the §6 GPU tokens buffer.
+        let embed: Vec<f32> = (0..vocab * d)
+            .map(|i| ((i % 11) as f32 - 5.0) / 4.0)
+            .collect();
+        let embed_buf = rt.buffer_from_bytes(&to_f32_bytes(&embed)).expect("embed");
+        let token_buf = rt.buffer_zeroed(4).expect("tokens");
         let hidden_buf = rt.buffer_zeroed(d * 4).expect("hidden");
         let logits_buf = rt.buffer_zeroed(n_experts * 4).expect("logits");
         let sel_buf = rt
@@ -270,37 +373,82 @@ mod gpu {
         mat_params.extend_from_slice(&u32::try_from(n_experts).unwrap().to_le_bytes());
         mat_params.extend_from_slice(&u32::try_from(d).unwrap().to_le_bytes());
 
-        // CB_A (prologue): the router projection — real GEMV, no event
-        // wait (§6.1: CB_A starts without CPU involvement).
-        let prologue = vec![IndirectCommand {
-            kernel: "dense_gemv".to_string(),
-            buffers: vec![router_buf.clone(), hidden_buf.clone(), logits_buf.clone()],
-            params: mat_params,
-            threads: n_experts,
-            group_threads: 32,
-        }];
+        // CB_A (prologue): the model graph's first dispatch chain — the
+        // §5.7 embed of the staged token (params window = Frame offset
+        // 36), then the DEPENDENT layer-0 router projection (§5.1
+        // barrier; the segment split orders the dispatches, R5). No
+        // event wait (§6.1: CB_A starts without CPU involvement).
+        let prologue = vec![
+            IndirectCommand::with_arg_offset(
+                "embed",
+                vec![embed_buf.clone(), token_buf.clone(), hidden_buf.clone()],
+                EmbedParams::FRAME_OFFSET,
+                Vec::new(),
+                d,
+                32,
+                false,
+            ),
+            {
+                let mut cmd = IndirectCommand::new(
+                    "dense_gemv",
+                    vec![router_buf.clone(), hidden_buf.clone(), logits_buf.clone()],
+                    mat_params,
+                    n_experts,
+                    32,
+                );
+                cmd.barrier_before = true;
+                cmd
+            },
+        ];
         // CB_B (layers + head): the expert-major sort, params bound at
         // argument-buffer offset 4 (§5.1 — no re-encoding).
-        let layers = vec![IndirectCommand {
-            kernel: "route_select_sort".to_string(),
-            buffers: vec![
+        let layers = vec![IndirectCommand::with_arg_offset(
+            "route_select_sort",
+            vec![
                 sel_buf.clone(),
                 rows_buf.clone(),
                 counts_buf.clone(),
                 summary_buf.clone(),
                 arg_buf.clone(),
             ],
-            params: Vec::new(),
-            threads: n_experts + 1,
-            group_threads: n_experts + 1,
-        }];
+            SortParams::FRAME_OFFSET,
+            Vec::new(),
+            n_experts + 1,
+            n_experts + 1,
+            false,
+        )];
 
         let (loop_, signal) =
-            TwoCbLoop::new(&rt, &prologue, &layers, &arg_buf).expect("two-cb loop");
-        assert_eq!(loop_.prologue_len(), 1);
+            TwoCbLoop::new(rt, &prologue, &layers, &arg_buf).expect("two-cb loop");
+        assert_eq!(loop_.prologue_len(), 2);
         assert_eq!(loop_.layers_len(), 1);
+        Graph {
+            loop_,
+            signal,
+            sel_buf,
+            token_buf,
+            hidden_buf,
+            logits_buf,
+            counts_buf,
+            rows_buf,
+            summary_buf,
+            n_experts,
+            topk,
+            d,
+            router,
+            embed,
+        }
+    }
 
-        // Iteration 0 (value 1): one node, two selections.
+    /// §6 ordering proof (macOS + device): `CB_B`(i) must not execute
+    /// before the gap thread signals `E` — an unsignaled iteration times
+    /// out, the signal then lets the same iteration complete, and `CB_A`'s
+    /// embed→router chain plus `CB_B`'s sort outputs match the CPU
+    /// oracles.
+    #[test]
+    fn row3_two_cb_loop_gates_on_the_gap_signal() {
+        let Some(rt) = runtime_or_skip() else { return };
+        let g = build_two_cb_graph(&rt);
         let sels0 = vec![
             RouteSel {
                 expert: 3,
@@ -313,8 +461,91 @@ mod gpu {
                 weight: 0.25,
             },
         ];
-        // Iteration 1 (value 2): two nodes — the SAME static ICBs, a
-        // different frame only.
+        let p0 = SortParams {
+            w: 1,
+            topk: u32::try_from(g.topk).unwrap(),
+            n_experts: u32::try_from(g.n_experts).unwrap(),
+            shared: u32::MAX,
+        };
+        let embed_params = EmbedParams {
+            n_nodes: 1,
+            vocab: u32::try_from(g.embed.len() / g.d).unwrap(),
+            d_model: u32::try_from(g.d).unwrap(),
+        };
+        let frame0 = IterationFrame::from_params(0, 0, &p0, sels0.len(), 1, &embed_params);
+
+        // Stage iteration 0 and drive the loop — but do NOT signal E
+        // yet. The submit must not complete: CB_B waits on E(1) (§6.3).
+        write_sels(&rt, &g.sel_buf, &sels0);
+        rt.write_buffer_bytes(&g.token_buf, &1u32.to_le_bytes());
+        g.loop_.write_frame(&frame0).expect("frame 0");
+        g.loop_.submit_iteration(1).expect("submit 0");
+        assert!(
+            !g.loop_.wait_iteration(1, 300),
+            "CB_B must not complete before the gap thread signals E"
+        );
+        // Now the gap thread signals E(1) — the same iteration completes
+        // and its outputs land.
+        g.signal.signal(1);
+        assert!(
+            g.loop_.wait_iteration(1, 5_000),
+            "iteration 0 completes after signal"
+        );
+
+        // Sort outputs match the CPU oracle.
+        let counts = read_u32(&rt, &g.counts_buf, g.n_experts + 1);
+        let unique = read_u32(&rt, &g.summary_buf, 1)[0];
+        let mut rows = vec![
+            RouteMember {
+                node: 0,
+                weight: 0.0
+            };
+            g.n_experts + 1
+        ];
+        let mut cpu_counts = vec![0u32; g.n_experts + 1];
+        let mut cpu_unique = 0u32;
+        cpu_ref::route_select_sort_cpu(&sels0, &p0, &mut rows, &mut cpu_counts, &mut cpu_unique);
+        assert_eq!(unique, cpu_unique, "GPU unique U == CPU oracle");
+        assert_eq!(counts, cpu_counts, "GPU counts == CPU oracle");
+        let gpu_rows = read_members(&rt, &g.rows_buf, g.n_experts + 1);
+        for (i, c) in rows.iter().enumerate() {
+            let m = gpu_rows[i];
+            assert_eq!(m.node, c.node, "row {i} node");
+            assert!((m.weight - c.weight).abs() < 1e-6, "row {i} weight");
+        }
+
+        // CB_A ran too: the embed output is the token-1 table row
+        // (bitwise — a pure copy), and the router logits are the dense
+        // GEMV over that row (CPU check within f32 reassociation).
+        let gpu_embed = rt.read_f32s(&g.hidden_buf, g.d);
+        for (i, &v) in gpu_embed.iter().enumerate() {
+            assert_eq!(
+                v.to_bits(),
+                g.embed[g.d + i].to_bits(),
+                "CB_A embed dim {i} bitwise"
+            );
+        }
+        let logits = rt.read_f32s(&g.logits_buf, g.n_experts);
+        for (e, logit) in logits.iter().enumerate() {
+            let want: f32 = (0..g.d).map(|k| g.router[e * g.d + k] * gpu_embed[k]).sum();
+            assert!(
+                (*logit - want).abs() < 1e-3,
+                "CB_A router logit {e}: gpu {logit} vs cpu {want}"
+            );
+        }
+    }
+
+    /// Same static ICBs, second window: the argument-buffer-driven
+    /// `w = 2` takes effect without any re-encoding (§5.1), and the
+    /// embed dispatch re-runs with the new token from the same Frame
+    /// image. This also pins the params binding — the sort window comes
+    /// from Frame byte 4 (`window_w`), not byte 0 (`frame_index` = 1 here
+    /// would stage one node and sort them wrong).
+    #[test]
+    fn row3_two_cb_second_iteration_needs_no_reencode() {
+        let Some(rt) = runtime_or_skip() else { return };
+        let g = build_two_cb_graph(&rt);
+        // Two nodes — the SAME static ICBs, a different frame only.
         let sels1 = vec![
             RouteSel {
                 expert: 3,
@@ -337,96 +568,53 @@ mod gpu {
                 weight: 0.2,
             },
         ];
-
-        let p0 = SortParams {
-            w: 1,
-            topk: topk as u32,
-            n_experts: n_experts as u32,
-            shared,
+        let p1 = SortParams {
+            w: 2,
+            ..(SortParams {
+                w: 0,
+                topk: u32::try_from(g.topk).unwrap(),
+                n_experts: u32::try_from(g.n_experts).unwrap(),
+                shared: u32::MAX,
+            })
         };
-        let frame0 = IterationFrame::from_params(0, 0, &p0, sels0.len(), 1);
-        let p1 = SortParams { w: 2, ..p0 };
-        let frame1 = IterationFrame::from_params(1, 0, &p1, sels1.len(), 2);
+        let embed_params = EmbedParams {
+            n_nodes: 1,
+            vocab: u32::try_from(g.embed.len() / g.d).unwrap(),
+            d_model: u32::try_from(g.d).unwrap(),
+        };
+        let frame1 = IterationFrame::from_params(1, 0, &p1, sels1.len(), 2, &embed_params);
+        write_sels(&rt, &g.sel_buf, &sels1);
+        rt.write_buffer_bytes(&g.token_buf, &0u32.to_le_bytes());
+        g.loop_.write_frame(&frame1).expect("frame 1");
+        g.signal.signal(2);
+        g.loop_.submit_iteration(2).expect("submit 1");
+        assert!(g.loop_.wait_iteration(2, 5_000), "iteration 1 completes");
 
-        // Stage iteration 0 and drive the loop — but do NOT signal E
-        // yet. The submit must not complete: CB_B waits on E(1) (§6.3).
-        write_sels(&rt, &sel_buf, &sels0);
-        let hidden0: Vec<f32> = (0..d).map(|i| (i as f32) * 0.25).collect();
-        rt.write_buffer_bytes(&hidden_buf, &to_f32_bytes(&hidden0));
-        loop_.write_frame(&frame0).expect("frame 0");
-        loop_.submit_iteration(1).expect("submit 0");
-        assert!(
-            !loop_.wait_iteration(1, 300),
-            "CB_B must not complete before the gap thread signals E"
-        );
-        // Now the gap thread signals E(1) — the same iteration completes
-        // and its outputs land.
-        signal.signal(1);
-        assert!(
-            loop_.wait_iteration(1, 5_000),
-            "iteration 0 completes after signal"
-        );
-
-        // Outputs match the CPU oracle.
-        let counts = read_u32(&rt, &counts_buf, n_experts + 1);
-        let unique = read_u32(&rt, &summary_buf, 1)[0];
-        let mut rows = vec![
-            RouteMember {
-                node: 0,
-                weight: 0.0
-            };
-            n_experts + 1
-        ];
-        let mut cpu_counts = vec![0u32; n_experts + 1];
-        let mut cpu_unique = 0u32;
-        cpu_ref::route_select_sort_cpu(&sels0, &p0, &mut rows, &mut cpu_counts, &mut cpu_unique);
-        assert_eq!(
-            unique, cpu_unique,
-            "GPU unique U == CPU oracle (iteration 0)"
-        );
-        assert_eq!(counts, cpu_counts, "GPU counts == CPU oracle (iteration 0)");
-        let gpu_rows = read_members(&rt, &rows_buf, n_experts + 1);
-        for (i, c) in rows.iter().enumerate() {
-            let g = gpu_rows[i];
-            assert_eq!(g.node, c.node, "row {i} node");
-            assert!((g.weight - c.weight).abs() < 1e-6, "row {i} weight");
-        }
-        // CB_A ran too: the router logits over hidden0 are the real
-        // dense GEMV (CPU check within f32 reassociation).
-        let logits = rt.read_f32s(&logits_buf, n_experts);
-        for (e, logit) in logits.iter().enumerate() {
-            let want: f32 = (0..d).map(|k| router[e * d + k] * hidden0[k]).sum();
-            assert!(
-                (*logit - want).abs() < 1e-3,
-                "CB_A router logit {e}: gpu {logit} vs cpu {want}"
-            );
-        }
-
-        // Iteration 1: same static ICBs, new frame + staging only.
-        write_sels(&rt, &sel_buf, &sels1);
-        loop_.write_frame(&frame1).expect("frame 1");
-        signal.signal(2);
-        loop_.submit_iteration(2).expect("submit 1");
-        assert!(loop_.wait_iteration(2, 5_000), "iteration 1 completes");
-        let counts1 = read_u32(&rt, &counts_buf, n_experts + 1);
-        let unique1 = read_u32(&rt, &summary_buf, 1)[0];
+        let counts1 = read_u32(&rt, &g.counts_buf, g.n_experts + 1);
+        let unique1 = read_u32(&rt, &g.summary_buf, 1)[0];
         let mut rows1 = vec![
             RouteMember {
                 node: 0,
                 weight: 0.0
             };
-            (n_experts + 1) * 2
+            (g.n_experts + 1) * 2
         ];
-        let mut cpu_counts1 = vec![0u32; n_experts + 1];
+        let mut cpu_counts1 = vec![0u32; g.n_experts + 1];
         let mut cpu_unique1 = 0u32;
         cpu_ref::route_select_sort_cpu(&sels1, &p1, &mut rows1, &mut cpu_counts1, &mut cpu_unique1);
         assert_eq!(unique1, cpu_unique1);
         assert_eq!(counts1, cpu_counts1);
         // Expert 3's group carries both nodes in node order — the
-        // argument-buffer-driven `w = 2` took effect without any
+        // argument-buffer-driven `w = 2` took effect WITHOUT any
         // re-encoding (§5.1).
         assert_eq!(counts1[3], 2, "expert 3 selected by both nodes");
         assert_eq!(rows1[3 * 2].node, 0);
         assert_eq!(rows1[3 * 2 + 1].node, 1);
+        // The embed window of the SAME frame re-ran with token 0 — the
+        // embed dispatch is argument-buffer-driven too (no re-encode).
+        let gpu_embed1 = rt.read_f32s(&g.hidden_buf, g.d);
+        for (i, &v) in gpu_embed1.iter().enumerate() {
+            assert_eq!(v.to_bits(), g.embed[i].to_bits(), "embed token 0 dim {i}");
+        }
     }
 }
