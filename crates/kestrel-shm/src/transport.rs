@@ -523,7 +523,9 @@ pub fn create_and_unlink_named_with_fd(
         libc::shm_open(
             name.as_ptr(),
             libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-            libc::S_IRUSR | libc::S_IWUSR,
+            // `mode_t` is u16 on Darwin; variadic calls there reject it
+            // outright (E0617), so promote to c_uint on every host.
+            libc::c_uint::from(libc::S_IRUSR | libc::S_IWUSR),
         )
     };
     if shm_fd < 0 {
