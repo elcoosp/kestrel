@@ -19,11 +19,16 @@ scope limits instead of silent stubs:
   two-CB iteration lifecycle is implemented on the real Metal API
   (static ICBs executed via `executeCommandsInBuffer`, argument
   buffers, `MTLSharedEvent` wait/signal) and the daemon drives one
-  iteration per committed token: CB_A the layer-0 router projection,
-  CB_B the §5.3 expert-major `route_select_sort` over the token's real
-  routing selections, whose unique-expert counts feed the §7.4 `m_est`
-  EMA. The full GPU model-graph decode (embed/QSA kernels inside the
-  ICBs) is the remaining slice of that row; the committed tokens stay
+  iteration per committed token: `CB_A` the model graph's first
+  dispatch chain — the §5.7 `embed` of the committed token staged into
+  the §6 GPU tokens buffer, then the layer-0 router projection over the
+  GPU embed output (§5.1 barrier via ICB segments, the plan's R5
+  fallback) — `CB_B` the §5.3 expert-major `route_select_sort` over the
+  token's real routing selections, whose unique-expert counts feed the
+  §7.4 `m_est` EMA. The GPU embed/logit/sort outputs are verified
+  against the CPU oracles per iteration (fail-open). The remaining
+  slice of the row is the rest of the GPU model-graph decode (QSA +
+  GDN layer-stack kernels inside the ICBs); the committed tokens stay
   CPU-forward-exact either way.
 - `kestrel-convert` completes SafeTensors + `.q4m4`; ONNX/TensorFlow inputs
   return `Err(UnsupportedFormat)`.
@@ -42,9 +47,9 @@ scope limits instead of silent stubs:
 | `kestrel-tokenizer` | Lexical tokenizer + BPE (`vocab.json`/`merges.txt` loader, u32 ids) | Implemented |
 | `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v2 persistence, dense+sparse rollback | Implemented |
 | `kestrel-sdk` | Client API (open/append/generate/grammar/pin/fork/rewind/checkpoint) + C ABI | Implemented |
-| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (plane-split T8×256 `gemv_q4a64` + §5.3 `route_select_sort`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle (`two_cb`: static ICB variants, argument buffers, `MTLSharedEvent` wait/signal), CPU references incl. the GEMV lane model | Implemented |
+| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, plane-split T8×256 `gemv_q4a64` + §5.3 `route_select_sort`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle (`two_cb`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows for sort + embed params, `MTLSharedEvent` wait/signal), CPU references incl. the GEMV lane model | Implemented |
 | `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
-| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads, real hybrid forward generation, §6 two-CB decode loop per committed token (macOS; fail-open to CPU elsewhere) | Implemented |
+| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads, real hybrid forward generation, §6 two-CB decode loop per committed token with CB_A = embed → (barrier) → layer-0 router (macOS; fail-open to CPU elsewhere) | Implemented |
 | `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s CPU + real-Metal GPU GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT) | Implemented |
 
 ## Build and test
