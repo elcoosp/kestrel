@@ -22,6 +22,10 @@ use kestrel_metal::graph::GraphGeom;
 #[cfg(not(target_os = "macos"))]
 use kestrel_metal::graph::Layer0Buffers;
 #[cfg(not(target_os = "macos"))]
+use kestrel_metal::graph::StackBuffers;
+#[cfg(not(target_os = "macos"))]
+use kestrel_metal::graph::StackGeom;
+#[cfg(not(target_os = "macos"))]
 use kestrel_metal::two_cb::{EmbedParams, SortParams};
 
 /// Deterministic single-layer config: layer 0 is a GDN layer, so the
@@ -290,23 +294,342 @@ fn row3_layer0_oracle_rejects_bad_inputs() {
     );
 }
 
-/// §6 layer-0 graph on real hardware (macOS + device): the daemon-shaped
-/// loop encodes the full layer-0 decode block into the static ICBs once,
-/// then per committed token stages the window (token id, the real
-/// forward's layer-0 routing selections, the pre-step GDN state, the
-/// selected experts' gathered weights), signals `E` through the gap
-/// contract, and submits `CB_A`/`CB_B`. Every stage output must match
-/// [`kestrel_metal::cpu_ref::layer0_forward_cpu`] — bitwise the real
-/// forward's layer-0 computation — across two consecutive iterations
-/// (the second stages the first iteration's committed state, mirroring
-/// the daemon's per-iteration staging). Skips gracefully without a
-/// device; CI's macos job executes it on Apple Silicon.
+/// Deterministic all-GDN config with `n_layers` GDN layers and no QSA
+/// layers: the stack slice's decode geometry — every layer is the §5.4
+/// GDN block, so the real forward's `decode_step` is exactly the stack
+/// the GPU graph implements.
+fn gdn_only_config(n_layers: usize) -> ModelConfig {
+    let mut config = ModelConfig::for_test();
+    config.n_layers = n_layers;
+    config.n_gdn_layers = n_layers;
+    config.n_qsa_layers = 0;
+    config.qsa_layer_mask = 0;
+    config.validate().expect("gdn-only config");
+    config
+}
+
+/// The layer-0 command sequence the §5.4 attention chain encodes (the
+/// shared shape of every GDN layer block in the stack).
+#[cfg(not(target_os = "macos"))]
+fn attn_block_kernels(first_layer: bool) -> Vec<&'static str> {
+    let mut k = vec![
+        "rmsnorm",        // norm_attn over the stream
+        "dense_gemv",     // wq
+        "dense_gemv",     // wk
+        "dense_gemv",     // wv
+        "dense_gemv",     // w_beta
+        "dense_gemv",     // w_alpha
+        "sigmoid",        // β (in place)
+        "sigmoid",        // α (in place)
+        "gdn_recurrence", // §5.4 delta rule over the staged state
+        "dense_gemv",     // wo out-projection
+    ];
+    k.push(if first_layer {
+        "mtp_block"
+    } else {
+        "residual_add"
+    });
+    k.extend(["rmsnorm", "dense_gemv"]); // norm_moe → router
+    k
+}
+
+/// The §5.3 expert-major block command sequence.
+#[cfg(not(target_os = "macos"))]
+fn expert_block_kernels(top_k: usize) -> Vec<&'static str> {
+    let mut k = vec!["route_select_sort"];
+    k.extend(std::iter::repeat_n("moe_gate_up_silu", top_k));
+    k.extend(["moe_down", "residual_add"]);
+    k
+}
+
+/// The §6 decode-stack split over a 2-layer GDN config: `CB_A` carries
+/// the embed plus the **full** layer-0 and layer-1 blocks (§6 diagram
+/// "embed · L0–L1") and `CB_B` the head (final `RMSNorm` + `lm_head`,
+/// §5.6) — the layers 2..N + head list is empty because the fixture has
+/// no layers past the `CB_A` boundary. Every stage chains through the one
+/// residual stream `x`; layer 1's attention consumes layer 0's post-MoE
+/// stream (the barrier segments order the chain, §5.1).
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn row3_stack_graph_pins_the_day9_split() {
+    let config = gdn_only_config(2);
+    let geom = StackGeom::from_config(&config).expect("stack geometry");
+    assert_eq!(geom.n_layers, 2);
+    assert_eq!(geom.cb_a_layers(), 2, "§6: CB_A carries embed + layers 0–1");
+    let bufs = StackBuffers::placeholder(&geom);
+    let (prologue, layers) = kestrel_metal::graph::build_decode_stack_graph(&geom, &bufs);
+
+    // ---- CB_A: embed + layer-0 block + layer-1 block (§6.1).
+    let top_k = geom.graph.top_k;
+    let mut want = vec!["embed"];
+    want.extend(attn_block_kernels(true));
+    want.extend(expert_block_kernels(top_k));
+    want.extend(attn_block_kernels(false));
+    want.extend(expert_block_kernels(top_k));
+    let kernels: Vec<&str> = prologue.iter().map(|c| c.kernel.as_str()).collect();
+    assert_eq!(kernels, want, "CB_A command chain (embed + L0 + L1)");
+
+    // ---- CB_B: final RMSNorm + lm_head (§5.6 head; layers 2..N empty).
+    let head_kernels: Vec<&str> = layers.iter().map(|c| c.kernel.as_str()).collect();
+    assert_eq!(
+        head_kernels,
+        vec!["rmsnorm", "dense_gemv"],
+        "CB_B head chain"
+    );
+
+    // §5.1 barriers: the embed starts CB_A; each dependent dispatch
+    // starts a new segment; the five in-projections and the two
+    // sigmoids keep the layer-0 segments; the sort lands after the
+    // router projection; the head's norm and GEMV chain.
+    let barrier: Vec<bool> = prologue.iter().map(|c| c.barrier_before).collect();
+    let attn_barrier = [
+        true, true, true, true, true, true, true, false, true, true, true, true, true,
+    ];
+    let expert_barrier = {
+        let mut b = vec![true, true];
+        b.extend(std::iter::repeat_n(false, top_k - 1));
+        b.extend([true, true]);
+        b
+    };
+    let mut want_barrier = vec![false];
+    for _ in 0..2 {
+        want_barrier.extend(attn_barrier);
+        want_barrier.extend(expert_barrier.clone());
+    }
+    assert_eq!(barrier, want_barrier, "CB_A §5.1 barrier segments");
+    assert_eq!(
+        layers.iter().map(|c| c.barrier_before).collect::<Vec<_>>(),
+        vec![true, true],
+        "CB_B head barriers"
+    );
+
+    // Argument-buffer windows: the embed binds the Frame's embed window
+    // (36); every per-layer sort binds the sort window (4).
+    assert_eq!(
+        prologue[0].buffer_offsets,
+        vec![0, 0, 0, EmbedParams::FRAME_OFFSET]
+    );
+    let sort_idx = 1 + attn_block_kernels(true).len();
+    assert_eq!(
+        prologue[sort_idx].buffer_offsets,
+        vec![0, 0, 0, 0, SortParams::FRAME_OFFSET],
+        "layer-0 sort window"
+    );
+    let l1_sort_idx = 1 + 2 * (attn_block_kernels(true).len() + expert_block_kernels(top_k).len())
+        - expert_block_kernels(top_k).len();
+    assert_eq!(
+        prologue[l1_sort_idx].buffer_offsets,
+        vec![0, 0, 0, 0, SortParams::FRAME_OFFSET],
+        "layer-1 sort window"
+    );
+
+    // Static per-model params: the head GEMV is vocab rows over d_model
+    // into the logits buffer; the final norm carries VecParams{d_model}.
+    let d = geom.graph.d_model;
+    let head_gemv = &layers[1];
+    assert_eq!(
+        le_u32(&head_gemv.params, 0),
+        u32v(config.vocab),
+        "lm_head rows"
+    );
+    assert_eq!(le_u32(&head_gemv.params, 4), u32v(d), "lm_head cols");
+    assert_eq!(head_gemv.threads, config.vocab, "one thread per logits row");
+    assert_eq!(le_u32(&layers[0].params, 0), u32v(d));
+    // The recurrence of layer 1 stages through its own state buffer
+    // (per-layer GDN state, §5.4): same GdnParams geometry as layer 0.
+    let l1_attn_start = 1 + attn_block_kernels(true).len() + expert_block_kernels(top_k).len();
+    let l1_rec = &prologue[l1_attn_start + 8];
+    assert_eq!(l1_rec.kernel, "gdn_recurrence");
+    assert_eq!(le_u32(&l1_rec.params, 0), u32v(geom.graph.gdn.v_heads));
+}
+
+/// The §6 split beyond the fixture: a 4-layer GDN config moves layers
+/// 2..N into `CB_B` (§6 diagram "L2…L39 · head"), each as a full block
+/// chained through the stream, with the head closing `CB_B`.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn row3_stack_graph_splits_layers_two_plus_into_cb_b() {
+    let config = gdn_only_config(4);
+    let geom = StackGeom::from_config(&config).expect("stack geometry");
+    assert_eq!(geom.cb_a_layers(), 2, "§6: CB_A boundary after layer 1");
+    let bufs = StackBuffers::placeholder(&geom);
+    let (prologue, layers) = kestrel_metal::graph::build_decode_stack_graph(&geom, &bufs);
+    let top_k = geom.graph.top_k;
+
+    let mut want = vec!["embed"];
+    for first in [true, false] {
+        want.extend(attn_block_kernels(first));
+        want.extend(expert_block_kernels(top_k));
+    }
+    let kernels: Vec<&str> = prologue.iter().map(|c| c.kernel.as_str()).collect();
+    assert_eq!(kernels, want, "CB_A = embed + layers 0–1");
+
+    let mut want_b: Vec<&str> = Vec::new();
+    for _ in 0..2 {
+        want_b.extend(attn_block_kernels(false));
+        want_b.extend(expert_block_kernels(top_k));
+    }
+    want_b.extend(["rmsnorm", "dense_gemv"]);
+    let kernels_b: Vec<&str> = layers.iter().map(|c| c.kernel.as_str()).collect();
+    assert_eq!(kernels_b, want_b, "CB_B = layers 2–3 + head");
+
+    // The CB_B layer blocks chain behind the E wait (§6.3): the first
+    // command of CB_B depends on CB_A's stream (new segment).
+    assert!(layers.first().is_some_and(|c| c.barrier_before));
+}
+
+/// The stack CPU oracle is the real forward: for a GDN-only config,
+/// `decode_stack_cpu` must reproduce the full decode — per-layer
+/// committed GDN state, post-stack hidden, and the head logits —
+/// bitwise across two consecutive tokens (the second stages non-zero
+/// pre-states and per-layer routing selections).
+#[test]
+fn row3_stack_oracle_is_bitwise_the_real_forward() {
+    let config = gdn_only_config(2);
+    let weights = ModelWeights::for_config(&config, 0x6b_65_73_74_72_65_6c);
+    weights.validate(&config).expect("weights match config");
+    let geom = GdnGeom::from_config(&config);
+    let mut fs = ForwardState::new(&config);
+    let mut pre_states: Vec<Vec<f32>> = (0..config.n_gdn_layers)
+        .map(|_| vec![0.0f32; geom.state_elems()])
+        .collect();
+    for token in [41u32, 97] {
+        let mut trace = RoutingTraceRecorder::new();
+        let hidden = fs
+            .decode_step(&weights, token, Some(&mut trace))
+            .expect("decode step");
+        let want_logits = fs.logits(&weights, &hidden).expect("real head logits");
+        let selections: Vec<Vec<(u32, f32)>> = (0..config.n_layers)
+            .map(|l| {
+                trace
+                    .events()
+                    .iter()
+                    .find(|ev| ev.layer == l)
+                    .unwrap_or_else(|| panic!("layer-{l} routing trace"))
+                    .selections
+                    .clone()
+            })
+            .collect();
+        let oracle = kestrel_metal::cpu_ref::decode_stack_cpu(
+            &config,
+            &weights,
+            token,
+            &pre_states,
+            &selections,
+        )
+        .expect("stack mirror");
+        assert_eq!(
+            oracle.logits, want_logits,
+            "head logits bitwise (token {token})"
+        );
+        for (l, oracle_layer) in oracle.layers.iter().take(config.n_gdn_layers).enumerate() {
+            assert_eq!(
+                oracle_layer.post_state,
+                fs.gdn_state(l).expect("committed state"),
+                "layer-{l} committed state bitwise (token {token})"
+            );
+        }
+        assert_eq!(
+            oracle.layers.last().expect("stack layers").post_moe,
+            hidden,
+            "post-stack hidden bitwise (token {token})"
+        );
+        pre_states = (0..config.n_gdn_layers)
+            .map(|l| fs.gdn_state(l).expect("state").to_vec())
+            .collect();
+    }
+}
+
+/// Oracle edges: a QSA-bearing config (layers 1..N incl. QSA is the
+/// next slice), wrong state/selection counts, and a token out of vocab
+/// are rejected with descriptive errors, not panics.
+#[test]
+fn row3_stack_oracle_rejects_bad_inputs() {
+    let config = gdn_only_config(2);
+    let weights = ModelWeights::for_config(&config, 7);
+    let geom = GdnGeom::from_config(&config);
+    let zero = vec![0.0f32; geom.state_elems()];
+    // QSA layer anywhere in the stack: the mirror refuses (slice 2).
+    let hybrid = ModelConfig::for_test();
+    hybrid.validate().expect("for_test config");
+    let hybrid_weights = ModelWeights::for_config(&hybrid, 7);
+    let hybrid_states: Vec<Vec<f32>> = (0..hybrid.n_gdn_layers)
+        .map(|_| vec![0.0f32; GdnGeom::from_config(&hybrid).state_elems()])
+        .collect();
+    let hybrid_sels: Vec<Vec<(u32, f32)>> = vec![Vec::new(); hybrid.n_layers];
+    assert!(
+        kestrel_metal::cpu_ref::decode_stack_cpu(
+            &hybrid,
+            &hybrid_weights,
+            1,
+            &hybrid_states,
+            &hybrid_sels
+        )
+        .is_err(),
+        "a QSA layer in the stack must be refused"
+    );
+    // Wrong per-layer state count (one slice for a two-layer stack).
+    let sels_empty: Vec<Vec<(u32, f32)>> = vec![Vec::new(); config.n_layers];
+    assert!(
+        kestrel_metal::cpu_ref::decode_stack_cpu(
+            &config,
+            &weights,
+            1,
+            std::slice::from_ref(&zero),
+            &sels_empty
+        )
+        .is_err()
+    );
+    // Wrong per-layer selection count (one set for a two-layer stack).
+    let states = vec![zero.clone(), zero.clone()];
+    let sels_one = vec![vec![(0u32, 1.0f32)]];
+    assert!(
+        kestrel_metal::cpu_ref::decode_stack_cpu(&config, &weights, 1, &states, &sels_one).is_err()
+    );
+    // An empty selection list per layer is valid: the expert block
+    // contributes exactly zero (the staged u32::MAX padding, §6).
+    let sels_empty: Vec<Vec<(u32, f32)>> = vec![Vec::new(); config.n_layers];
+    let zero_moe =
+        kestrel_metal::cpu_ref::decode_stack_cpu(&config, &weights, 1, &states, &sels_empty)
+            .expect("empty selections are a zero-MoE layer");
+    assert!(
+        zero_moe
+            .layers
+            .iter()
+            .all(|l| l.moe_out.iter().all(|&m| m == 0.0))
+    );
+    // Token out of vocab.
+    let sels = vec![vec![(0u32, 1.0f32)]; config.n_layers];
+    assert!(
+        kestrel_metal::cpu_ref::decode_stack_cpu(
+            &config,
+            &weights,
+            u32::try_from(config.vocab).expect("vocab fits"),
+            &states,
+            &sels
+        )
+        .is_err()
+    );
+}
+
+/// §6 decode-stack graph on real hardware (macOS + device): the
+/// daemon-shaped loop encodes the full GDN stack + head into the static
+/// ICBs once, then per committed token stages the window (token id, the
+/// real forward's per-layer routing selections, the per-layer pre-step
+/// GDN states, the gathered expert weights), signals `E` (§6.2), and
+/// submits `CB_A`/`CB_B`. Every stage output must match
+/// [`kestrel_metal::cpu_ref::decode_stack_cpu`] — bitwise the real
+/// forward — across two consecutive iterations. Skips gracefully
+/// without a device; CI's macos job executes it on Apple Silicon.
 #[cfg(target_os = "macos")]
 mod gpu {
     use super::*;
     use kestrel_core::forward::AttnWeights;
     use kestrel_metal::MetalRuntime;
-    use kestrel_metal::graph::{build_layer0_graph, layer0_sizes};
+    use kestrel_metal::graph::{
+        StackGeom, alloc_stack_buffers, build_decode_stack_graph, build_layer0_graph, layer0_sizes,
+        stage_stack_iteration, verify_stack_outputs,
+    };
     use kestrel_metal::two_cb::{EmbedParams, IterationFrame, SortParams, TwoCbLoop};
 
     fn runtime_or_skip() -> Option<MetalRuntime> {
@@ -408,7 +731,7 @@ mod gpu {
     }
 
     /// Stage one committed token the way the daemon does: token id, the
-    /// forward's real layer-0 selections (u32::MAX padding for surplus
+    /// forward's real layer-0 selections (`u32::MAX` padding for surplus
     /// slots), the pre-step state, the gathered expert weights — then
     /// signal `E` (§6.2) and submit.
     fn stage_and_run(
@@ -423,17 +746,14 @@ mod gpu {
         rt.write_buffer_bytes(&loop_.bufs.token, &token.to_le_bytes());
         let mut sel_bytes = Vec::with_capacity(geom.top_k * 12);
         for k in 0..geom.top_k {
-            match selections.get(k) {
-                Some(&(expert, weight)) => {
-                    sel_bytes.extend_from_slice(&expert.to_le_bytes());
-                    sel_bytes.extend_from_slice(&0u32.to_le_bytes());
-                    sel_bytes.extend_from_slice(&weight.to_le_bytes());
-                }
-                None => {
-                    sel_bytes.extend_from_slice(&u32::MAX.to_le_bytes());
-                    sel_bytes.extend_from_slice(&0u32.to_le_bytes());
-                    sel_bytes.extend_from_slice(&0.0f32.to_le_bytes());
-                }
+            if let Some(&(expert, weight)) = selections.get(k) {
+                sel_bytes.extend_from_slice(&expert.to_le_bytes());
+                sel_bytes.extend_from_slice(&0u32.to_le_bytes());
+                sel_bytes.extend_from_slice(&weight.to_le_bytes());
+            } else {
+                sel_bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+                sel_bytes.extend_from_slice(&0u32.to_le_bytes());
+                sel_bytes.extend_from_slice(&0.0f32.to_le_bytes());
             }
         }
         rt.write_buffer_bytes(&loop_.bufs.sel, &sel_bytes);
@@ -523,7 +843,6 @@ mod gpu {
             let unique = kestrel_metal::graph::verify_layer0_outputs(
                 &rt,
                 &loop_.bufs,
-                &geom,
                 &config,
                 &weights,
                 token,
@@ -542,5 +861,106 @@ mod gpu {
         // The committed tokens themselves stay forward-exact (Axiom 5):
         // the daemon's CPU path produced them; the GPU mirrored the
         // layer-0 block verifiably.
+    }
+
+    /// §6 decode-stack graph on real hardware: the daemon-shaped loop
+    /// encodes the full GDN stack + head (`CB_A` = embed + layers 0–1
+    /// full blocks, `CB_B` = head) into the static ICBs once, then per
+    /// committed token stages the window through
+    /// [`stage_stack_iteration`] (token id, per-layer routing
+    /// selections, per-layer pre-step GDN states, gathered expert
+    /// weights), signals `E`, and submits `CB_A`/`CB_B`. Every stage
+    /// output must match [`verify_stack_outputs`]' CPU oracle — bitwise
+    /// the real forward — across two consecutive iterations (the second
+    /// stages the first iteration's committed per-layer states).
+    #[test]
+    fn row3_stack_graph_matches_the_real_forward_on_device() {
+        let Some(rt) = runtime_or_skip() else {
+            return;
+        };
+        let config = gdn_only_config(2);
+        let weights = ModelWeights::for_config(&config, 0x6b_65_73_74_72_65_6c);
+        weights.validate(&config).expect("weights match config");
+        let geom = StackGeom::from_config(&config).expect("stack geometry");
+        let bufs = alloc_stack_buffers(&rt, &geom, &weights).expect("stack buffers");
+        let (prologue, layers) = build_decode_stack_graph(&geom, &bufs);
+        let (two_cb, signal) =
+            TwoCbLoop::new(&rt, &prologue, &layers, &bufs.arg).expect("two-cb loop");
+        let top_k = geom.graph.top_k;
+        assert_eq!(
+            two_cb.prologue_len(),
+            1 + 2 * (13 + 3 + top_k),
+            "CB_A command count (embed + two full layer blocks)"
+        );
+        assert_eq!(two_cb.layers_len(), 2, "CB_B head command count");
+
+        let mut fs = ForwardState::new(&config);
+        let mut pre_states: Vec<Vec<f32>> = (0..config.n_gdn_layers)
+            .map(|_| vec![0.0f32; geom.graph.gdn.state_elems()])
+            .collect();
+        for (value, token) in (1u64..).zip([41u32, 97]) {
+            let mut trace = RoutingTraceRecorder::new();
+            let _ = fs
+                .decode_step(&weights, token, Some(&mut trace))
+                .expect("decode step");
+            let selections: Vec<Vec<(u32, f32)>> = (0..config.n_layers)
+                .map(|l| {
+                    trace
+                        .events()
+                        .iter()
+                        .find(|ev| ev.layer == l)
+                        .expect("layer routing trace")
+                        .selections
+                        .clone()
+                })
+                .collect();
+            stage_stack_iteration(&rt, &bufs, &geom, &weights, token, &pre_states, &selections)
+                .expect("decode-window staging");
+            let params = SortParams {
+                w: geom.graph.nodes as u32,
+                topk: top_k as u32,
+                n_experts: geom.graph.n_experts as u32,
+                shared: u32::MAX,
+            };
+            let embed = EmbedParams {
+                n_nodes: geom.graph.nodes as u32,
+                vocab: geom.graph.vocab as u32,
+                d_model: geom.graph.d_model as u32,
+            };
+            let frame =
+                IterationFrame::from_params((value - 1) as u32, 0, &params, top_k, value, &embed);
+            two_cb.write_frame(&frame).expect("frame");
+            signal.signal(value);
+            two_cb.submit_iteration(value).expect("submit");
+            assert!(
+                two_cb.wait_iteration(value, 5_000),
+                "stack iteration {value} must complete"
+            );
+            let uniques = verify_stack_outputs(
+                &rt,
+                &bufs,
+                &config,
+                &weights,
+                token,
+                &pre_states,
+                &selections,
+            )
+            .expect("every decode-stack stage matches the CPU oracle");
+            assert_eq!(uniques.len(), config.n_layers, "per-layer U");
+            for u in &uniques {
+                assert!(
+                    usize::try_from(*u).unwrap_or(usize::MAX) <= geom.graph.n_experts,
+                    "verified unique-expert union U in range"
+                );
+            }
+            // The next iteration stages the states this token committed
+            // (§8.3 committed state through the previous token).
+            pre_states = (0..config.n_gdn_layers)
+                .map(|l| fs.gdn_state(l).expect("committed state").to_vec())
+                .collect();
+        }
+        // The committed tokens themselves stay forward-exact (Axiom 5):
+        // the daemon's CPU path produced them; the GPU mirrored the
+        // full GDN stack + head verifiably.
     }
 }
