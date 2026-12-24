@@ -160,48 +160,6 @@ pub fn gdn_recurrence_cpu(
     kestrel_core::delta_rule_step(state, geom, &input)
 }
 
-/// Single-query softmax attention per head; K/V layout `[heads][seq][d]`.
-#[must_use]
-pub fn flash_decode_sparse_cpu(
-    q: &[f32],
-    k_all: &[f32],
-    v_all: &[f32],
-    heads: usize,
-    seq: usize,
-    d: usize,
-) -> Vec<f32> {
-    let mut out = vec![0.0f32; heads * d];
-    if seq == 0 {
-        return out;
-    }
-    let scale = 1.0 / (d as f32).sqrt();
-    for h in 0..heads {
-        let qh = &q[h * d..(h + 1) * d];
-        let mut scores = vec![0.0f32; seq];
-        let mut max = f32::NEG_INFINITY;
-        for j in 0..seq {
-            let kj = &k_all[(h * seq + j) * d..(h * seq + j + 1) * d];
-            let s: f32 = qh.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
-            scores[j] = s;
-            max = max.max(s);
-        }
-        let mut denom = 0.0f32;
-        let mut acc = vec![0.0f32; d];
-        for j in 0..seq {
-            let w = (scores[j] - max).exp();
-            denom += w;
-            let vj = &v_all[(h * seq + j) * d..(h * seq + j + 1) * d];
-            for i in 0..d {
-                acc[i] += w * vj[i];
-            }
-        }
-        for i in 0..d {
-            out[h * d + i] = acc[i] / denom;
-        }
-    }
-    out
-}
-
 /// `x[i] += Σ_r table[hash_r % rows][i] · scale_r`.
 pub fn engram_fuse_cpu(
     table: &[f32],
@@ -529,6 +487,478 @@ pub fn layer0_forward_cpu(
     })
 }
 
+/// Committed KV views of every QSA layer (§5.5 decode-graph staging),
+/// in QSA-ordinal order — the exact [`kestrel_core::QsaLayerKv`] views
+/// `ForwardState::qsa_kv` builds and the daemon stages into the GPU KV
+/// buffers before each iteration. GDN-only geometries carry an empty
+/// `layers`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DecodeKv {
+    /// One committed KV view per QSA layer (ordinal order).
+    pub layers: Vec<kestrel_core::QsaLayerKv>,
+}
+
+/// Output of the §5.5 `qkv_rope_append` mirror: the rope'd query (the
+/// `qsa_block_select` / `flash_decode_sparse` input) and the new
+/// token's Q8 K/V staging slot (`kv_half` bytes + per-32-group scales),
+/// exactly what the kernel writes into the layer's KV buffers at slot
+/// `kv_len`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RopeAppendOutput {
+    /// `RoPE`'d query, `heads × head_dim` (position = `pos`).
+    pub q_rope: Vec<f32>,
+    /// Quantized K of the staged slot.
+    pub k_q8: Vec<i8>,
+    /// Per-32-group scales of [`Self::k_q8`].
+    pub k_scales: Vec<f32>,
+    /// Quantized V of the staged slot.
+    pub v_q8: Vec<i8>,
+    /// Per-32-group scales of [`Self::v_q8`].
+    pub v_scales: Vec<f32>,
+}
+
+/// Mirror of the §5.5 `qkv_rope_append` kernel (§12 Days 9–12 hybrid
+/// slice): rope-rotate the raw q and k projections at `pos`, then
+/// Q8A32-quantize the rotated K and the raw V with the store's exact
+/// semantics ([`kestrel_core::quantize_q8a32`] — per-32-group
+/// `scale = max|x|/127`, round-half-away, clamp ±127). The staged slot
+/// bytes are the bytes the paged store commits for the token
+/// (`quantize` of the round-tripped values is idempotent), so the GPU
+/// staging slot and the committed store agree bitwise.
+#[must_use]
+pub fn qkv_rope_append_cpu(
+    q_raw: &[f32],
+    k_raw: &[f32],
+    v_raw: &[f32],
+    head_dim: usize,
+    pos: u32,
+    theta: f32,
+) -> RopeAppendOutput {
+    let q_rope = kestrel_core::forward::rope_rows(q_raw, head_dim, pos, theta);
+    let k_rope = kestrel_core::forward::rope_rows(k_raw, head_dim, pos, theta);
+    let mut k_q8 = vec![0i8; k_rope.len()];
+    let mut k_scales = vec![0.0f32; k_rope.len().div_ceil(32)];
+    kestrel_core::quantize_q8a32(&k_rope, &mut k_q8, &mut k_scales);
+    let mut v_q8 = vec![0i8; v_raw.len()];
+    let mut v_scales = vec![0.0f32; v_raw.len().div_ceil(32)];
+    kestrel_core::quantize_q8a32(v_raw, &mut v_q8, &mut v_scales);
+    RopeAppendOutput {
+        q_rope,
+        k_q8,
+        k_scales,
+        v_q8,
+        v_scales,
+    }
+}
+
+/// Output of the §5.5 `qsa_block_select` mirror: every scored page's
+/// `q · meanK` score (scored-page order, ascending page id) and the
+/// selected page ids in rank order (`u32::MAX`-padded to
+/// `select_pages`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockSelectOutput {
+    /// Score per scored page (ascending page id among scored pages).
+    pub scores: Vec<f32>,
+    /// Selected page ids, best first, `u32::MAX` when fewer pages
+    /// scored than the selection width.
+    pub selected: Vec<u32>,
+}
+
+/// Selection tie-band ([`kestrel_core::forward`] routing/page rankings
+/// quantize onto this grid so float reassociation between execution
+/// paths cannot flip the selected set — Axiom 5). Mirrors the forward's
+/// private `tie_key` exactly.
+fn tie_key(v: f32) -> f32 {
+    const TIE_EPS: f32 = 1e-5;
+    (v / TIE_EPS).round() * TIE_EPS
+}
+
+/// Mirror of the §5.5 `qsa_block_select` + `qsa_select_pages` kernels
+/// (the graph splits the block-select across a §5.1 barrier: scores,
+/// then the single-thread selection). Per page `p < npages` (npages =
+/// committed pages ∪ the self token's page): score
+/// `(q·ΣK_committed + q·k_self·𝟙[p = self page]) / (committed + self)`,
+/// quantize onto the tie-band, and keep the best `select_pages` pages —
+/// ties ranked by page id (the forward's stable sort semantics).
+///
+/// Every input is the decode window's staged state: the committed KV
+/// view (per-page K sums + counts), and the self slot's Q8 K the
+/// `qkv_rope_append` dispatch wrote (dequantized for scoring — the
+/// same values the forward's stashed round-tripped K carries).
+#[must_use]
+pub fn qsa_block_select_cpu(
+    q_rope: &[f32],
+    committed: &kestrel_core::QsaLayerKv,
+    k_self: &[i8],
+    k_self_scales: &[f32],
+    heads: usize,
+    select_pages: usize,
+) -> BlockSelectOutput {
+    let dh = committed.head_dim;
+    let half = committed.kv_half();
+    let group = heads / committed.kv_heads.max(1);
+    let pt = committed.page_tokens.max(1);
+    let kv_len = committed.kv_len as usize;
+    let pos = kv_len; // decode window: the query token's position == kv_len
+    let npages = (pos + 1).div_ceil(pt);
+    let self_page = pos / pt;
+    let k_self_deq = kestrel_core::dequantize_q8a32(k_self, k_self_scales);
+    let mut page_scores: Vec<(f32, usize)> = Vec::with_capacity(npages);
+    for p in 0..npages {
+        let committed_count =
+            usize::try_from(committed.page_counts.get(p).copied().unwrap_or(0)).unwrap_or(0);
+        let count = committed_count + usize::from(p == self_page);
+        if count == 0 {
+            continue;
+        }
+        // q · ΣK over the page's committed slots (head-major, ascending
+        // element — the forward's exact accumulation order).
+        let mut numer = 0.0f32;
+        let sum = &committed.page_k_sum[p * half..(p + 1) * half];
+        for hh in 0..heads {
+            let hv = hh / group;
+            for (i, qv) in q_rope[hh * dh..(hh + 1) * dh].iter().enumerate() {
+                numer += qv * sum[hv * dh + i];
+            }
+        }
+        // The self token's K on its own page.
+        if p == self_page {
+            for hh in 0..heads {
+                let hv = hh / group;
+                for (i, qv) in q_rope[hh * dh..(hh + 1) * dh].iter().enumerate() {
+                    numer += qv * k_self_deq[hv * dh + i];
+                }
+            }
+        }
+        page_scores.push((numer / count as f32, p));
+    }
+    // Stable rank by tie-banded score (ties keep ascending page id) —
+    // the forward's exact sort expression.
+    page_scores.sort_by(|a, b| tie_key(b.0).total_cmp(&tie_key(a.0)));
+    let take = page_scores.len().min(select_pages);
+    let mut selected = vec![u32::MAX; select_pages];
+    for (slot, &(_, p)) in page_scores[..take].iter().enumerate() {
+        selected[slot] = u32::try_from(p).unwrap_or(u32::MAX);
+    }
+    BlockSelectOutput {
+        scores: page_scores[..take].iter().map(|&(s, _)| s).collect(),
+        selected,
+    }
+}
+
+/// The staged inputs of the §5.5 `flash_decode_sparse` mirror: the
+/// `RoPE`'d query, the committed KV view, the staged self slot's Q8
+/// bytes/scales, and the rank-ordered page selection (`u32::MAX` =
+/// empty slot).
+pub struct FlashSparseInputs<'a> {
+    /// `RoPE`'d query, `heads × head_dim`.
+    pub q_rope: &'a [f32],
+    /// The layer's committed KV view (raw Q8 slots + page state).
+    pub committed: &'a kestrel_core::QsaLayerKv,
+    /// The staged self slot's Q8 K bytes (slot `kv_len`).
+    pub k_self: &'a [i8],
+    /// Scales of [`Self::k_self`].
+    pub k_self_scales: &'a [f32],
+    /// The staged self slot's Q8 V bytes.
+    pub v_self: &'a [i8],
+    /// Scales of [`Self::v_self`].
+    pub v_self_scales: &'a [f32],
+    /// Selected page ids, rank order, `u32::MAX`-padded.
+    pub sel: &'a [u32],
+}
+
+/// Mirror of the §5.5 `flash_decode_sparse` kernel (paged Q8): per
+/// head, walk the selected pages' committed slots (ascending) plus the
+/// self slot when the page holds the query position, score
+/// `q·K·scale` with inline Q8 dequant, then a max-shifted softmax over
+/// the gathered set in gather order and the weighted V sum (dequant
+/// inline).
+#[must_use]
+pub fn flash_decode_sparse_cpu(inputs: &FlashSparseInputs<'_>, heads: usize) -> Vec<f32> {
+    let FlashSparseInputs {
+        q_rope,
+        committed,
+        k_self,
+        k_self_scales,
+        v_self,
+        v_self_scales,
+        sel,
+    } = *inputs;
+    let dh = committed.head_dim;
+    let group = heads / committed.kv_heads.max(1);
+    let pt = committed.page_tokens.max(1);
+    let kv_len = committed.kv_len as usize;
+    let self_page = if kv_len == 0 { usize::MAX } else { kv_len / pt };
+    let scale = 1.0 / (dh as f32).sqrt();
+    let k_self_deq = kestrel_core::dequantize_q8a32(k_self, k_self_scales);
+    let v_self_deq = kestrel_core::dequantize_q8a32(v_self, v_self_scales);
+    let mut out = vec![0.0f32; heads * dh];
+    for h in 0..heads {
+        let hv = h / group;
+        let q = &q_rope[h * dh..(h + 1) * dh];
+        // Gather pass: (source score, source V) in gather order.
+        let mut scores = Vec::new();
+        let mut vs = Vec::new();
+        for &p in sel {
+            if p == u32::MAX {
+                continue;
+            }
+            let page = p as usize;
+            let p_start = page * pt;
+            let committed_count =
+                usize::try_from(committed.page_counts.get(page).copied().unwrap_or(0)).unwrap_or(0);
+            for slot in p_start..p_start + committed_count {
+                let k = committed.k_dequant(slot);
+                let mut sc = 0.0f32;
+                for (qv, kv_v) in q.iter().zip(&k[hv * dh..(hv + 1) * dh]) {
+                    sc += qv * kv_v;
+                }
+                scores.push(sc * scale);
+                vs.push(committed.v_dequant(slot)[hv * dh..(hv + 1) * dh].to_vec());
+            }
+            if page == self_page {
+                let mut sc = 0.0f32;
+                for (qv, kv_v) in q.iter().zip(&k_self_deq[hv * dh..(hv + 1) * dh]) {
+                    sc += qv * kv_v;
+                }
+                scores.push(sc * scale);
+                vs.push(v_self_deq[hv * dh..(hv + 1) * dh].to_vec());
+            }
+        }
+        if scores.is_empty() {
+            continue;
+        }
+        // Max-shifted softmax over the gathered set (fixed order), then
+        // the weighted V sum per element (the forward's exact order:
+        // per source, per element, divided by the final denominator).
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut denom = 0.0f32;
+        let ws: Vec<f32> = scores
+            .iter()
+            .map(|&s| {
+                let w = (s - max).exp();
+                denom += w;
+                w
+            })
+            .collect();
+        let denom = if denom <= 0.0 { 1.0 } else { denom };
+        let acc = &mut out[h * dh..(h + 1) * dh];
+        for (w, v) in ws.iter().zip(&vs) {
+            for (o, vv) in acc.iter_mut().zip(v) {
+                *o += w * vv / denom;
+            }
+        }
+    }
+    out
+}
+
+/// Mirror of the §5.5 `fd_reduce_oproj` kernel: the fixed-order combine
+/// (`o_proj` GEMV over the concatenated heads) fused with the residual
+/// add into the stream — `x += wo · attn_out` in the forward's exact
+/// order (complete row dot, then the add).
+pub fn fd_reduce_oproj_cpu(attn_out: &[f32], wo: &kestrel_core::Matrix, x: &mut [f32]) {
+    let proj = wo.matvec(attn_out);
+    for (xi, p) in x.iter_mut().zip(&proj) {
+        *xi += *p;
+    }
+}
+
+/// The §5.5 QSA block stages of one layer (the mirror of everything
+/// the hybrid graph's QSA dispatches compute, in execution order).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QsaLayerOracle {
+    /// The committed KV length the step decoded at (the staged self
+    /// slot index; == the rope position).
+    pub kv_len: u32,
+    /// `RoPE`'d query (`heads × head_dim`) at the decode position.
+    pub q_rope: Vec<f32>,
+    /// The staged slot's Q8 K bytes (the `qkv_rope_append` target).
+    pub k_q8: Vec<i8>,
+    /// Per-32-group scales of [`Self::k_q8`].
+    pub k_scales: Vec<f32>,
+    /// The staged slot's Q8 V bytes.
+    pub v_q8: Vec<i8>,
+    /// Per-32-group scales of [`Self::v_q8`].
+    pub v_scales: Vec<f32>,
+    /// Block-select scores, best first (ranked order).
+    pub page_scores: Vec<f32>,
+    /// Selected page ids, rank order, `u32::MAX`-padded.
+    pub selected_pages: Vec<u32>,
+    /// Gathered softmax attention output (`heads × head_dim`).
+    pub attn_out: Vec<f32>,
+    /// `o_proj` output (pre-residual; the `fd_reduce_oproj` GEMV).
+    pub proj: Vec<f32>,
+    /// The router/`MoE` input `rmsnorm(post_attention, norm_moe)`.
+    pub router_input: Vec<f32>,
+    /// This layer's router logits over [`Self::router_input`].
+    pub router_logits: Vec<f32>,
+    /// `silu(gate·h)·(up·h)` per staged slot (router-rank order).
+    pub gate_up: Vec<Vec<f32>>,
+    /// Weighted expert-major `MoE` output.
+    pub moe_out: Vec<f32>,
+    /// The residual stream after this layer — layer `l+1`'s attention
+    /// input, and the final layer's is the head input.
+    pub post_moe: Vec<f32>,
+}
+
+/// Validate one QSA layer's committed KV view against the config and
+/// its own slot data (the caller's staging contract).
+fn validate_qsa_kv(
+    config: &kestrel_core::ModelConfig,
+    kv: &kestrel_core::QsaLayerKv,
+    l: usize,
+) -> Result<(), String> {
+    if kv.kv_heads != config.qsa_kv_heads || kv.head_dim != config.qsa_head_dim {
+        return Err(format!(
+            "stack mirror: layer {l} KV view geometry {}×{} != config {}×{}",
+            kv.kv_heads, kv.head_dim, config.qsa_kv_heads, config.qsa_head_dim
+        ));
+    }
+    if kv.page_tokens != config.page_tokens {
+        return Err(format!(
+            "stack mirror: layer {l} KV view page_tokens {} != config {}",
+            kv.page_tokens, config.page_tokens
+        ));
+    }
+    let half = kv.kv_half();
+    let groups = kv.k_groups();
+    let kv_len = kv.kv_len as usize;
+    if kv.k_data.len() != kv_len * half
+        || kv.k_scales.len() != kv_len * groups
+        || kv.v_data.len() != kv_len * half
+        || kv.v_scales.len() != kv_len * groups
+    {
+        return Err(format!(
+            "stack mirror: layer {l} KV view holds kv_len {kv_len} but its slot \
+             data/scales disagree with the {}×{} geometry",
+            kv.kv_heads, kv.head_dim
+        ));
+    }
+    Ok(())
+}
+
+/// The §5.5 QSA attention stages of one decode step (projections →
+/// `qkv_rope_append` → `qsa_block_select` → `flash_decode_sparse`), bitwise the
+/// real forward's `qsa_pass` at window width 1. `x` is untouched (the
+/// caller owns the residual); the stages are returned for the per-stage
+/// GPU verification.
+fn qsa_attention_stages(
+    config: &kestrel_core::ModelConfig,
+    qw: &kestrel_core::forward::QsaLayerWeights,
+    norm_attn: &[f32],
+    x: &[f32],
+    kv: &kestrel_core::QsaLayerKv,
+) -> Result<QsaStages, String> {
+    let dh = config.qsa_head_dim;
+    let heads = config.qsa_heads;
+    let select_pages = kestrel_core::forward::SELECT_PAGES;
+    let h = kestrel_core::forward::rmsnorm(x, norm_attn).map_err(|e| e.to_string())?;
+    let q_raw = qw.wq.matvec(&h);
+    let k_raw = qw.wk.matvec(&h);
+    let v_raw = qw.wv.matvec(&h);
+    let pos = u32::try_from(kv.kv_len as usize).unwrap_or(u32::MAX);
+    let rope = qkv_rope_append_cpu(&q_raw, &k_raw, &v_raw, dh, pos, config.rope_theta);
+    let sel = qsa_block_select_cpu(
+        &rope.q_rope,
+        kv,
+        &rope.k_q8,
+        &rope.k_scales,
+        heads,
+        select_pages,
+    );
+    let attn_out = flash_decode_sparse_cpu(
+        &FlashSparseInputs {
+            q_rope: &rope.q_rope,
+            committed: kv,
+            k_self: &rope.k_q8,
+            k_self_scales: &rope.k_scales,
+            v_self: &rope.v_q8,
+            v_self_scales: &rope.v_scales,
+            sel: &sel.selected,
+        },
+        heads,
+    );
+    Ok(QsaStages {
+        rope,
+        page_scores: sel.scores,
+        selected_pages: sel.selected,
+        attn_out,
+    })
+}
+
+/// The §5.5 QSA attention stages of one layer (the pre-residual part of
+/// [`QsaLayerOracle`]).
+struct QsaStages {
+    rope: RopeAppendOutput,
+    page_scores: Vec<f32>,
+    selected_pages: Vec<u32>,
+    attn_out: Vec<f32>,
+}
+
+/// One QSA layer's mirror of the decode-stack graph (§5.5 block + §5.3
+/// expert block) — bitwise the real forward's QSA decode path
+/// (`ForwardState::qsa_pass` at window width 1), pinned by the
+/// `row3_hybrid_stack` tests.
+///
+/// `x` is the incoming residual stream (updated in place through the
+/// attention and `MoE` residual adds, exactly like
+/// [`stack_layer_cpu`]'s `GDN` flow); `kv` is the layer's committed KV
+/// view (the staged GPU buffers' content); `selections` are the
+/// layer's routing selections.
+///
+/// # Errors
+/// A view that disagrees with the config geometry, slot data that
+/// disagrees with `kv_len`, a selection expert outside `n_experts`, or
+/// a norm shape mismatch.
+fn stack_qsa_layer_cpu(
+    config: &kestrel_core::ModelConfig,
+    lw: &kestrel_core::forward::LayerWeights,
+    l: usize,
+    x: &mut [f32],
+    kv: &kestrel_core::QsaLayerKv,
+    selections: &[(u32, f32)],
+) -> Result<QsaLayerOracle, String> {
+    use kestrel_core::forward::AttnWeights;
+    let qw = match &lw.attn {
+        AttnWeights::Qsa(q) => q,
+        AttnWeights::Gdn(_) => {
+            return Err(format!("stack mirror: layer {l} is a GDN layer"));
+        }
+    };
+    validate_qsa_kv(config, kv, l)?;
+    let stages = qsa_attention_stages(config, qw, &lw.norm_attn, x, kv)
+        .map_err(|e| format!("stack mirror: layer {l}: {e}"))?;
+    // §5.5 fd_reduce_oproj: fused o_proj + residual into the stream.
+    fd_reduce_oproj_cpu(&stages.attn_out, &qw.wo, x);
+    let proj = qw.wo.matvec(&stages.attn_out);
+    // §5.3 expert block over the true post-attention input.
+    let router_input = kestrel_core::forward::rmsnorm(x, &lw.norm_moe)
+        .map_err(|e| format!("stack mirror: layer {l}: {e}"))?;
+    let router_logits = lw.moe.router.matvec(&router_input);
+    let (gate_up, moe_out) = moe_expert_compute_cpu(config, &lw.moe, &router_input, selections)
+        .map_err(|e| format!("stack mirror: layer {l}: {e}"))?;
+    for (x_v, m) in x.iter_mut().zip(&moe_out) {
+        *x_v += *m;
+    }
+    Ok(QsaLayerOracle {
+        kv_len: kv.kv_len,
+        q_rope: stages.rope.q_rope,
+        k_q8: stages.rope.k_q8,
+        k_scales: stages.rope.k_scales,
+        v_q8: stages.rope.v_q8,
+        v_scales: stages.rope.v_scales,
+        page_scores: stages.page_scores,
+        selected_pages: stages.selected_pages,
+        attn_out: stages.attn_out,
+        proj,
+        router_input,
+        router_logits,
+        gate_up,
+        moe_out,
+        post_moe: x.to_vec(),
+    })
+}
+
 /// Per-layer mirror of the decode stack: one GDN layer block (§5.4
 /// attention chain + §5.3 expert block) exactly as the real forward's
 /// `decode_step` runs it.
@@ -563,29 +993,61 @@ pub struct StackLayerOracle {
     pub post_moe: Vec<f32>,
 }
 
+/// One stack layer's mirror: a GDN block ([`StackLayerOracle`], §5.4 +
+/// §5.3) or a QSA block ([`QsaLayerOracle`], §5.5 + §5.3) — the decode
+/// stack dispatches per layer kind over the hybrid mask.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StackLayerMirror {
+    /// `GatedDeltaNet` layer block (§5.4).
+    Gdn(StackLayerOracle),
+    /// Sparse-attention layer block (§5.5).
+    Qsa(QsaLayerOracle),
+}
+
+impl StackLayerMirror {
+    /// The residual stream after this layer (the next layer's attention
+    /// input; the last layer's feeds the head).
+    #[must_use]
+    pub fn post_moe(&self) -> &Vec<f32> {
+        match self {
+            Self::Gdn(g) => &g.post_moe,
+            Self::Qsa(q) => &q.post_moe,
+        }
+    }
+
+    /// The layer's weighted expert-major `MoE` output.
+    #[must_use]
+    pub fn moe_out(&self) -> &Vec<f32> {
+        match self {
+            Self::Gdn(g) => &g.moe_out,
+            Self::Qsa(q) => &q.moe_out,
+        }
+    }
+}
+
 /// Full decode-stack mirror for one committed token (§5.7 "30 × GDN
-/// layer + `MoE`" + §5.6 head): the embed row, every layer's GDN block
-/// chained through the residual stream, and the final
-/// `rmsnorm(final_norm)` + `lm_head` logits — bitwise
-/// [`kestrel_core::forward::ForwardState::decode_step`] +
-/// [`kestrel_core::forward::ForwardState::logits`] for GDN-only
-/// geometries (pinned by the `row3_layer_stack` tests). This is the
-/// verification target for the §6 stack graph's GPU stages (fail-open,
-/// Axiom 5).
+/// layer + `MoE`" + §5.6 head): the embed row, every layer's block
+/// (§5.4 GDN or §5.5 QSA per the hybrid mask) chained through the
+/// residual stream, and the final `rmsnorm(final_norm)` + `lm_head`
+/// logits — bitwise [`kestrel_core::forward::ForwardState::decode_step`]
+/// and [`kestrel_core::forward::ForwardState::logits`], pinned by the
+/// `row3_layer_stack` `GDN` tests and the `row3_hybrid_stack` hybrid
+/// tests. This is the verification target for the §6 stack graph's GPU
+/// stages (fail-open, Axiom 5).
 ///
 /// # Errors
-/// A QSA layer anywhere in the stack (the in-ICB QSA blocks are the
-/// next slice), a token outside the config vocab, per-layer state or
-/// selection counts that disagree with the config, a pre-state slice
-/// with the wrong element count, a selection expert outside
-/// `n_experts`, or weights that disagree with `config`.
+/// A token outside the config vocab, per-layer GDN-state counts or
+/// selection counts that disagree with the config, a QSA-layer KV view
+/// that disagrees with the config geometry or its own slot data, a
+/// pre-state slice with the wrong element count, a selection expert
+/// outside `n_experts`, or weights that disagree with `config`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackOracle {
     /// The committed token's embedding row (the embed dispatch's
     /// bitwise target).
     pub embed_row: Vec<f32>,
     /// One mirror per model layer, in stack order.
-    pub layers: Vec<StackLayerOracle>,
+    pub layers: Vec<StackLayerMirror>,
     /// The §5.6 head output `lm_head · rmsnorm(final_norm, hidden)`.
     pub logits: Vec<f32>,
 }
@@ -676,7 +1138,8 @@ fn stack_layer_cpu(
 }
 
 /// Compute the [`StackOracle`] mirror for one committed token over the
-/// whole layer stack.
+/// whole layer stack (hybrid geometries included: every QSA layer's
+/// committed KV view rides in `kv`).
 ///
 /// # Errors
 /// See the struct docs.
@@ -686,14 +1149,8 @@ pub fn decode_stack_cpu(
     token: u32,
     pre_states: &[Vec<f32>],
     selections: &[Vec<(u32, f32)>],
+    kv: &DecodeKv,
 ) -> Result<StackOracle, String> {
-    if config.n_qsa_layers != 0 {
-        return Err(format!(
-            "stack mirror: config holds {} QSA layers; the in-ICB QSA \
-             blocks are the next layer-stack slice",
-            config.n_qsa_layers
-        ));
-    }
     weights
         .validate(config)
         .map_err(|e| format!("stack mirror: {e}"))?;
@@ -715,15 +1172,43 @@ pub fn decode_stack_cpu(
             config.n_layers
         ));
     }
+    if kv.layers.len() != config.n_qsa_layers {
+        return Err(format!(
+            "stack mirror: {} KV views for {} QSA layers",
+            kv.layers.len(),
+            config.n_qsa_layers
+        ));
+    }
     let embed_row = weights
         .embed
         .row(usize::try_from(token).unwrap_or(usize::MAX))
         .to_vec();
     let mut x = embed_row.clone();
     let mut layers = Vec::with_capacity(config.n_layers);
+    let mut gdn_ordinal = 0usize;
+    let mut qsa_ordinal = 0usize;
     for (l, lw) in weights.layers.iter().enumerate() {
-        let layer = stack_layer_cpu(config, lw, l, &x, &pre_states[l], &selections[l])?;
-        x.clone_from(&layer.post_moe);
+        let layer = if config.is_qsa_layer(l) {
+            let view = kv
+                .layers
+                .get(qsa_ordinal)
+                .ok_or_else(|| format!("stack mirror: layer {l} has no KV view"))?;
+            qsa_ordinal += 1;
+            StackLayerMirror::Qsa(stack_qsa_layer_cpu(
+                config,
+                lw,
+                l,
+                &mut x,
+                view,
+                &selections[l],
+            )?)
+        } else {
+            let layer =
+                stack_layer_cpu(config, lw, l, &x, &pre_states[gdn_ordinal], &selections[l])?;
+            gdn_ordinal += 1;
+            StackLayerMirror::Gdn(layer)
+        };
+        x.clone_from(layer.post_moe());
         layers.push(layer);
     }
     // §5.6 head: the same final norm + `lm_head` the real forward's
@@ -795,12 +1280,36 @@ mod tests {
 
     #[test]
     fn flash_attention_uniform_over_equal_scores() {
-        // q=0 → uniform weights → mean of V.
+        // q=0 → uniform weights → mean of the gathered V (the selected
+        // page's committed slots plus the zero self slot).
+        let view = kestrel_core::QsaLayerKv {
+            kv_heads: 1,
+            head_dim: 2,
+            page_tokens: 4,
+            k_data: vec![1, 1, 1, 1],
+            k_scales: vec![1.0, 1.0],
+            v_data: vec![1, 3, 5, 7],
+            v_scales: vec![1.0, 1.0],
+            page_k_sum: vec![2.0, 2.0],
+            page_counts: vec![2],
+            kv_len: 2,
+        };
         let q = vec![0.0f32; 2];
-        let k = vec![1.0f32; 4]; // heads=1 seq=2 d=2
-        let v = vec![1.0, 3.0, 5.0, 7.0];
-        let out = flash_decode_sparse_cpu(&q, &k, &v, 1, 2, 2);
-        assert!((out[0] - 3.0).abs() < 1e-6 && (out[1] - 5.0).abs() < 1e-6);
+        let out = flash_decode_sparse_cpu(
+            &FlashSparseInputs {
+                q_rope: &q,
+                committed: &view,
+                k_self: &[0, 0],
+                k_self_scales: &[0.0],
+                v_self: &[0, 0],
+                v_self_scales: &[0.0],
+                sel: &[0],
+            },
+            1,
+        );
+        // gathered V = [1,3] (slot 0) + [5,7] (slot 1) + [0,0] (self):
+        // mean = [2.0, 10/3].
+        assert!((out[0] - 2.0).abs() < 1e-6 && (out[1] - 10.0 / 3.0).abs() < 1e-6);
     }
 
     #[test]
