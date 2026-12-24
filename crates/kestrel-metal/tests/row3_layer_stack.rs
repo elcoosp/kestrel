@@ -516,6 +516,7 @@ fn row3_stack_oracle_is_bitwise_the_real_forward() {
             token,
             &pre_states,
             &selections,
+            &no_qsa_kv(),
         )
         .expect("stack mirror");
         assert_eq!(
@@ -523,15 +524,18 @@ fn row3_stack_oracle_is_bitwise_the_real_forward() {
             "head logits bitwise (token {token})"
         );
         for (l, oracle_layer) in oracle.layers.iter().take(config.n_gdn_layers).enumerate() {
+            let kestrel_metal::cpu_ref::StackLayerMirror::Gdn(gdn) = oracle_layer else {
+                panic!("GDN-only stack must mirror GDN layers");
+            };
             assert_eq!(
-                oracle_layer.post_state,
+                gdn.post_state,
                 fs.gdn_state(l).expect("committed state"),
                 "layer-{l} committed state bitwise (token {token})"
             );
         }
         assert_eq!(
-            oracle.layers.last().expect("stack layers").post_moe,
-            hidden,
+            oracle.layers.last().expect("stack layers").post_moe(),
+            &hidden,
             "post-stack hidden bitwise (token {token})"
         );
         pre_states = (0..config.n_gdn_layers)
@@ -549,7 +553,34 @@ fn row3_stack_oracle_rejects_bad_inputs() {
     let weights = ModelWeights::for_config(&config, 7);
     let geom = GdnGeom::from_config(&config);
     let zero = vec![0.0f32; geom.state_elems()];
-    // QSA layer anywhere in the stack: the mirror refuses (slice 2).
+    // Wrong per-layer state count (one slice for a two-layer stack).
+    let sels_empty: Vec<Vec<(u32, f32)>> = vec![Vec::new(); config.n_layers];
+    assert!(
+        kestrel_metal::cpu_ref::decode_stack_cpu(
+            &config,
+            &weights,
+            1,
+            std::slice::from_ref(&zero),
+            &sels_empty,
+            &no_qsa_kv(),
+        )
+        .is_err()
+    );
+    // Wrong per-layer selection count (one set for a two-layer stack).
+    let states = vec![zero.clone(), zero.clone()];
+    let sels_one = vec![vec![(0u32, 1.0f32)]];
+    assert!(
+        kestrel_metal::cpu_ref::decode_stack_cpu(
+            &config,
+            &weights,
+            1,
+            &states,
+            &sels_one,
+            &no_qsa_kv(),
+        )
+        .is_err()
+    );
+    // A hybrid stack without a KV view for its QSA layer is refused.
     let hybrid = ModelConfig::for_test();
     hybrid.validate().expect("for_test config");
     let hybrid_weights = ModelWeights::for_config(&hybrid, 7);
@@ -563,40 +594,29 @@ fn row3_stack_oracle_rejects_bad_inputs() {
             &hybrid_weights,
             1,
             &hybrid_states,
-            &hybrid_sels
+            &hybrid_sels,
+            &no_qsa_kv(),
         )
         .is_err(),
-        "a QSA layer in the stack must be refused"
-    );
-    // Wrong per-layer state count (one slice for a two-layer stack).
-    let sels_empty: Vec<Vec<(u32, f32)>> = vec![Vec::new(); config.n_layers];
-    assert!(
-        kestrel_metal::cpu_ref::decode_stack_cpu(
-            &config,
-            &weights,
-            1,
-            std::slice::from_ref(&zero),
-            &sels_empty
-        )
-        .is_err()
-    );
-    // Wrong per-layer selection count (one set for a two-layer stack).
-    let states = vec![zero.clone(), zero.clone()];
-    let sels_one = vec![vec![(0u32, 1.0f32)]];
-    assert!(
-        kestrel_metal::cpu_ref::decode_stack_cpu(&config, &weights, 1, &states, &sels_one).is_err()
+        "a hybrid stack needs one KV view per QSA layer"
     );
     // An empty selection list per layer is valid: the expert block
     // contributes exactly zero (the staged u32::MAX padding, §6).
     let sels_empty: Vec<Vec<(u32, f32)>> = vec![Vec::new(); config.n_layers];
-    let zero_moe =
-        kestrel_metal::cpu_ref::decode_stack_cpu(&config, &weights, 1, &states, &sels_empty)
-            .expect("empty selections are a zero-MoE layer");
+    let zero_moe = kestrel_metal::cpu_ref::decode_stack_cpu(
+        &config,
+        &weights,
+        1,
+        &states,
+        &sels_empty,
+        &no_qsa_kv(),
+    )
+    .expect("empty selections are a zero-MoE layer");
     assert!(
         zero_moe
             .layers
             .iter()
-            .all(|l| l.moe_out.iter().all(|&m| m == 0.0))
+            .all(|l| l.moe_out().iter().all(|&m| m == 0.0))
     );
     // Token out of vocab.
     let sels = vec![vec![(0u32, 1.0f32)]; config.n_layers];
@@ -606,10 +626,17 @@ fn row3_stack_oracle_rejects_bad_inputs() {
             &weights,
             u32::try_from(config.vocab).expect("vocab fits"),
             &states,
-            &sels
+            &sels,
+            &no_qsa_kv(),
         )
         .is_err()
     );
+}
+
+/// No QSA layers in a GDN-only stack: the mirror takes an empty KV
+/// view set.
+fn no_qsa_kv() -> kestrel_metal::cpu_ref::DecodeKv {
+    kestrel_metal::cpu_ref::DecodeKv { layers: Vec::new() }
 }
 
 /// §6 decode-stack graph on real hardware (macOS + device): the
@@ -914,8 +941,17 @@ mod gpu {
                         .clone()
                 })
                 .collect();
-            stage_stack_iteration(&rt, &bufs, &geom, &weights, token, &pre_states, &selections)
-                .expect("decode-window staging");
+            stage_stack_iteration(
+                &rt,
+                &bufs,
+                &geom,
+                &weights,
+                token,
+                &pre_states,
+                &selections,
+                &no_qsa_kv(),
+            )
+            .expect("decode-window staging");
             let params = SortParams {
                 w: geom.graph.nodes as u32,
                 topk: top_k as u32,
@@ -944,6 +980,7 @@ mod gpu {
                 token,
                 &pre_states,
                 &selections,
+                &no_qsa_kv(),
             )
             .expect("every decode-stack stage matches the CPU oracle");
             assert_eq!(uniques.len(), config.n_layers, "per-layer U");
