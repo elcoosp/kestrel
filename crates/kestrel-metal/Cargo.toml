@@ -17,3 +17,7 @@ objc2-metal.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "two_cb_encode"
+harness = false
