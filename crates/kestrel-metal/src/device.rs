@@ -742,9 +742,23 @@ impl IndirectCommand {
         }
     }
 
-    /// Command binding the argument buffer at `arg_offset` (its
-    /// kernel-params window inside the Frame) with a predecessor
-    /// dependency when `barrier_before`.
+    /// Command for an argument-buffer-driven kernel (§5.1 "dynamic
+    /// state flows only through the argument buffer"): the LAST entry
+    /// of `buffers` is the §5.1 argument buffer, bound at `arg_offset`
+    /// (the kernel's params window inside the Frame — e.g.
+    /// [`crate::two_cb::EmbedParams::FRAME_OFFSET`] for the embed);
+    /// every data buffer binds at offset 0. The command has no
+    /// predecessor dependency unless `barrier_before`.
+    ///
+    /// Data buffers must bind at 0: a kernel indexes its own buffers
+    /// from their start, so shifting a data binding by the params
+    /// window offset misreads the whole dispatch (the previous
+    /// all-offsets behavior did exactly that on device — fixed here;
+    /// the `row3_layer_stack` tests pin the per-binding offsets).
+    ///
+    /// # Panics
+    /// Panics when `buffers` is empty (an argument-buffer command binds
+    /// at least the argument buffer, like slice indexing).
     #[must_use]
     pub fn with_arg_offset(
         kernel: &str,
@@ -755,10 +769,46 @@ impl IndirectCommand {
         group_threads: usize,
         barrier_before: bool,
     ) -> Self {
+        assert!(
+            !buffers.is_empty(),
+            "argument-buffer commands bind at least the argument buffer"
+        );
         let mut cmd = Self::new(kernel, buffers, params, threads, group_threads);
-        cmd.buffer_offsets = vec![arg_offset; cmd.buffers.len()];
+        cmd.buffer_offsets = vec![0; cmd.buffers.len()];
+        if let Some(last) = cmd.buffer_offsets.last_mut() {
+            *last = arg_offset;
+        }
         cmd.barrier_before = barrier_before;
         cmd
+    }
+
+    /// Command with per-binding byte offsets (`bindings[i].1` is the
+    /// offset `bindings[i].0` binds at) and no predecessor dependency.
+    /// Used when one command's outputs land at per-slot windows inside
+    /// a shared buffer (the §5.3 expert-compute intermediate).
+    ///
+    /// # Panics
+    /// Panics when `bindings` is empty (a command binds at least one
+    /// buffer, like slice indexing).
+    #[must_use]
+    pub fn with_bindings(
+        kernel: &str,
+        bindings: Vec<(GpuBuffer, usize)>,
+        params: Vec<u8>,
+        threads: usize,
+        group_threads: usize,
+    ) -> Self {
+        assert!(!bindings.is_empty(), "a command binds at least one buffer");
+        let (buffers, offsets): (Vec<GpuBuffer>, Vec<usize>) = bindings.into_iter().unzip();
+        Self {
+            kernel: kernel.to_string(),
+            buffer_offsets: offsets,
+            params,
+            threads,
+            group_threads,
+            barrier_before: false,
+            buffers,
+        }
     }
 
     /// Effective threadgroup width (0/absent → the 32-lane default).
