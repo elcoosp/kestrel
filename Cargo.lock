@@ -169,6 +169,7 @@ dependencies = [
  "kestrel-convert",
  "kestrel-core",
  "kestrel-grammar",
+ "kestrel-metal",
  "kestrel-sdk",
  "kestrel-shm",
  "libc",
