@@ -9,6 +9,7 @@ rust-version.workspace = true
 kestrel-shm.workspace = true
 kestrel-core.workspace = true
 kestrel-grammar.workspace = true
+kestrel-convert.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
@@ -19,6 +20,10 @@ kestrel-bench.workspace = true
 
 [[bench]]
 name = "row1_gemv"
+harness = false
+
+[[bench]]
+name = "row3_daemon_forward"
 harness = false
 
 [lints]
