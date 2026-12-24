@@ -1,9 +1,13 @@
 //! kestreld server: control-socket listener, frame dispatch (§2.5/§10.2),
-//! worker threads (§1: T1 gap/mask, T2 engram gather, T4 heartbeat,
-//! T5 persistence) and a deterministic CPU reference model (GDN delta
-//! rule + paged KV + engram fuse + grammar masking) driving generation.
-//! T0 (submission) is the serve loop and T3 (executor) the inline
-//! generation steps; on GPU hosts the same steps dispatch to Metal.
+//! worker threads (§1: T1 gap/mask, T4 heartbeat, T5 persistence) and a
+//! generation loop driving the real hybrid forward
+//! (`kestrel_core::forward`: chunked GDN prefill §10.1, sparse QSA
+//! attention §5.5, top-k `MoE` with per-layer routing traces, `lm_head`
+//! logits with grammar masking §9). T0 (submission) is the serve loop
+//! and T3 (executor) the inline generation steps; on GPU hosts the same
+//! steps dispatch to Metal (§12 Days 9–12 iteration lifecycle).
+//! The T2 engram-gather thread returns with the §4.3 Engram tier; the
+//! retired synthetic gather fed hash scores, not the forward.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -14,8 +18,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use kestrel_core::{
-    GdnGeom, GdnInput, ModelConfig, PageId, PagedKv, Snapshot, Tier, delta_rule_step,
-    load_snapshot, save_snapshot, snapshot_key,
+    ForwardState, LoadedSnapshot, ModelConfig, ModelWeights, PageId, RoutingTraceRecorder,
+    Snapshot, Tier, load_snapshot, save_snapshot, snapshot_key,
 };
 use kestrel_grammar::{MaskCache, TokenDfa};
 use kestrel_shm::protocol::{
@@ -36,7 +40,9 @@ use kestrel_shm::transport::{
 pub struct DaemonConfigFile {
     /// Path to the model's `config.json` (merged over spec defaults).
     pub model_config: Option<String>,
-    /// Path to the `.q4m4` weight file (loaded for validation/hash).
+    /// Path to the `.q4m4` weight file: validated at startup through the
+    /// §4.1 container loader (`Q4m4Mapping::open`), optionally pinned to
+    /// `expected_hash_hex` via the container's config-compat hash.
     pub model: Option<String>,
     /// Control socket path (default `~/.kestrel/run/ctl.sock`).
     pub ctl_sock: Option<String>,
@@ -80,47 +86,37 @@ fn splitmix64(mut x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Deterministic pseudo-embedding from (token, dim, salt) in [-0.1, 0.1].
-fn embedding(token: u32, dim: usize, salt: u64) -> Vec<f32> {
-    (0..dim)
-        .map(|i| {
-            let h = splitmix64(
-                u64::from(token)
-                    ^ salt.wrapping_mul(0x2545_f491_4f6c_dd1d)
-                    ^ ((i as u64) * 0x9e37_79b9),
-            );
-            let u = (h >> 40) as f32 / 16_777_216.0;
-            (u * 2.0 - 1.0) * 0.1
-        })
-        .collect()
-}
+/// Seed for the deterministic synthetic `ModelWeights::for_config`
+/// parameterization the daemon serves (no trained weights ship in the
+/// repo; the same seed reproduces the same weights across restarts, so
+/// `.kpfx` replay stays exact).
+pub const DEFAULT_WEIGHTS_SEED: u64 = 0x6b_65_73_74_72_65_6c;
 
-/// One client session: token history, per-layer GDN state, KV block
-/// table into the daemon pool, grammar cursor, RNG.
+/// One client session: token history, the real hybrid forward state
+/// (GDN layers + paged Q8 KV + routing traces), grammar cursor, RNG.
 #[derive(Debug)]
 struct Session {
     tokens: Vec<u32>,
-    gdn_states: Vec<Vec<f32>>,
-    table: Vec<u32>,
-    kv_len: u32,
+    fs: ForwardState,
+    /// Per-layer `MoE` routing traces (§12 Days 4–8), one event per
+    /// (layer, committed token); the Days 9–12 ρ measurement input.
+    trace: RoutingTraceRecorder,
     dfa_state: u32,
     grammar_id: u32,
+    /// Post-stack hidden of the last committed token (the `lm_head`
+    /// input for the next step).
     last_hidden: Vec<f32>,
 }
 
 impl Session {
     fn new(config: &ModelConfig) -> Self {
-        let gdn_states = (0..config.n_gdn_layers)
-            .map(|_| vec![0.0f32; config.gdn_elems_per_layer()])
-            .collect();
         Self {
             tokens: Vec::new(),
-            gdn_states,
-            table: Vec::new(),
-            kv_len: 0,
+            fs: ForwardState::new(config),
+            trace: RoutingTraceRecorder::new(),
             dfa_state: 0,
             grammar_id: 0,
-            last_hidden: vec![0.0; config.gdn_v_heads * config.gdn_head_dim],
+            last_hidden: vec![0.0; config.d_model],
         }
     }
 
@@ -134,16 +130,15 @@ impl Session {
     }
 }
 
-// Worker threads (§1): T1 gap (mask rows via LRU cache), T2 engram
-// gather, T4 heartbeat, T5 persistence. Each owns its channel receiver
-// and exits when the sender is dropped or shutdown is set.
+// Worker threads (§1): T1 gap (mask rows via LRU cache), T4 heartbeat,
+// T5 persistence. Each owns its channel receiver and exits when the
+// sender is dropped or shutdown is set. (T2 engram gather joins the
+// worker set with the §4.3 Engram tier — see the module docs.)
 type GapRequest = (Arc<TokenDfa>, u32, mpsc::Sender<Vec<u64>>);
-type EngramRequest = (Vec<u32>, Vec<f32>, usize, mpsc::Sender<Vec<f32>>);
 type PersistRequest = (String, Snapshot, Vec<u32>, mpsc::Sender<Result<(), String>>);
 
 struct DaemonThreads {
     gap_tx: Option<mpsc::Sender<GapRequest>>,
-    engram_tx: Option<mpsc::Sender<EngramRequest>>,
     persist_tx: Option<mpsc::Sender<PersistRequest>>,
     shutdown: Arc<AtomicBool>,
     heartbeat: Arc<AtomicU64>,
@@ -155,7 +150,6 @@ impl DaemonThreads {
         let shutdown = Arc::new(AtomicBool::new(false));
         let heartbeat = Arc::new(AtomicU64::new(0));
         let (gap_tx, gap_rx) = mpsc::channel::<GapRequest>();
-        let (engram_tx, engram_rx) = mpsc::channel::<EngramRequest>();
         let (persist_tx, persist_rx) = mpsc::channel::<PersistRequest>();
         let mut joins = Vec::new();
         {
@@ -176,36 +170,6 @@ impl DaemonThreads {
                         }
                     })
                     .expect("t1 thread"),
-            );
-        }
-        {
-            let stop = shutdown.clone();
-            joins.push(
-                std::thread::Builder::new()
-                    .name("t2-engram".into())
-                    .spawn(move || {
-                        while !stop.load(Ordering::Relaxed) {
-                            match engram_rx.recv() {
-                                Ok((hashes, scales, dim, reply)) => {
-                                    // Synthetic engram rows: deterministic per (row, dim).
-                                    let mut fused = vec![0.0f32; dim];
-                                    for (idx, (h, s)) in hashes.iter().zip(&scales).enumerate() {
-                                        let _ = idx;
-                                        for (i, f) in fused.iter_mut().enumerate() {
-                                            let v = splitmix64(
-                                                u64::from(*h) ^ ((i as u64) * 0x2545_f491),
-                                            );
-                                            let u = (v >> 40) as f32 / 16_777_216.0;
-                                            *f += (u - 0.5) * s;
-                                        }
-                                    }
-                                    let _ = reply.send(fused);
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    })
-                    .expect("t2 thread"),
             );
         }
         {
@@ -246,7 +210,6 @@ impl DaemonThreads {
         }
         Self {
             gap_tx: Some(gap_tx),
-            engram_tx: Some(engram_tx),
             persist_tx: Some(persist_tx),
             shutdown,
             heartbeat,
@@ -258,13 +221,6 @@ impl DaemonThreads {
         let tx = self.gap_tx.as_ref()?;
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send((dfa.clone(), state, reply_tx)).ok()?;
-        reply_rx.recv().ok()
-    }
-
-    fn engram_fuse(&self, hashes: Vec<u32>, scales: Vec<f32>, dim: usize) -> Option<Vec<f32>> {
-        let tx = self.engram_tx.as_ref()?;
-        let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send((hashes, scales, dim, reply_tx)).ok()?;
         reply_rx.recv().ok()
     }
 
@@ -288,7 +244,6 @@ impl Drop for DaemonThreads {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
         self.gap_tx.take();
-        self.engram_tx.take();
         self.persist_tx.take();
         for join in self.joins.drain(..) {
             let _ = join.join();
@@ -297,23 +252,25 @@ impl Drop for DaemonThreads {
 }
 
 /// The daemon: SHM mapping + fd for passing, session store, snapshot
-/// store, grammar registry, worker threads, CPU reference model.
+/// store, grammar registry, worker threads, and the real hybrid forward
+/// weights shared by every session.
 pub struct Daemon {
     config: ModelConfig,
     config_hash: [u8; 32],
     expected_hash: Option<[u8; 32]>,
     shm: ShmSet,
     shm_fd: std::os::raw::c_int,
-    kv: PagedKv,
+    /// Deterministic model parameterization shared read-only by all
+    /// sessions (no trained weights ship in the repo).
+    weights: ModelWeights,
     sessions: HashMap<u64, Session>,
     snapshots: HashMap<[u8; 32], Snapshot>,
-    restored: Vec<Snapshot>,
+    restored: Vec<LoadedSnapshot>,
     grammars: HashMap<u32, Arc<TokenDfa>>,
     threads: DaemonThreads,
     cancel_epoch: Arc<AtomicU64>,
     checkpoint_dir: std::path::PathBuf,
     e2a_seq: u64,
-    geom: GdnGeom,
 }
 
 fn ring_slot_count(region_bytes: usize, slot_bytes: usize) -> usize {
@@ -370,7 +327,7 @@ enum Flow {
 
 impl Daemon {
     /// Create the SHM mapping (named `shm_name`), initialize rings,
-    /// spawn worker threads.
+    /// spawn worker threads, and build the deterministic model weights.
     ///
     /// # Errors
     /// I/O errors from SHM creation.
@@ -387,15 +344,14 @@ impl Daemon {
             core::mem::size_of::<kestrel_shm::ring::A2eSlot>(),
         )?;
         init_ring(&shm, ShmRegion::E2aRing, core::mem::size_of::<E2aSlot>())?;
-        let kv = PagedKv::from_config(&config);
-        let geom = GdnGeom::from_config(&config);
+        let weights = ModelWeights::for_config(&config, DEFAULT_WEIGHTS_SEED);
         Ok(Self {
             config_hash: config.config_hash(),
             config,
             expected_hash,
             shm,
             shm_fd,
-            kv,
+            weights,
             sessions: HashMap::new(),
             snapshots: HashMap::new(),
             restored: Vec::new(),
@@ -404,7 +360,6 @@ impl Daemon {
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             checkpoint_dir,
             e2a_seq: 0,
-            geom,
         })
     }
 
@@ -430,51 +385,52 @@ impl Daemon {
         self.grammars.insert(id, Arc::new(dfa));
     }
 
-    fn step_token(&mut self, sid: u64, token: u32) {
-        // Precompute inputs + KV vectors before borrowing the session.
-        let n_layers = self.config.n_gdn_layers;
-        let inputs: Vec<GdnInput> = (0..n_layers)
-            .map(|layer| make_gdn_input(&self.geom, token, layer))
-            .collect();
-        let half = self.config.qsa_kv_heads * self.config.qsa_head_dim;
-        let mut k_all = Vec::new();
-        let mut v_all = Vec::new();
-        for layer in 0..self.config.n_qsa_layers {
-            k_all.extend(embedding(token, half, 1000 + layer as u64));
-            v_all.extend(embedding(token, half, 2000 + layer as u64));
+    /// Per-layer routing events recorded for `sid` (§12 Days 4–8
+    /// traces; the Days 9–12 ρ measurement input). `None` for an
+    /// unknown session.
+    #[must_use]
+    pub fn routing_events(&self, sid: u64) -> Option<usize> {
+        self.sessions.get(&sid).map(|s| s.trace.len())
+    }
+
+    /// Append `tokens` to the session: one real chunked-prefill pass
+    /// through the hybrid forward (§10.1), routing traces recorded per
+    /// layer, and the last post-stack hidden kept for `Generate`.
+    fn prefill_tokens(&mut self, sid: u64, tokens: &[u32]) -> Result<(), String> {
+        if tokens.is_empty() {
+            return Ok(());
         }
-        let geom = self.geom;
         let Some(session) = self.sessions.get_mut(&sid) else {
-            return;
+            return Err(format!("append: unknown session {sid}"));
         };
-        let last = session.gdn_states.len().saturating_sub(1);
-        for (layer, input) in inputs.iter().enumerate() {
-            let out = delta_rule_step(&mut session.gdn_states[layer], &geom, input);
-            if layer == last {
-                session.last_hidden = out;
-            }
-        }
-        // Disjoint fields: self.kv vs self.sessions entries.
-        let kv = &mut self.kv;
-        kv.append_token(&mut session.table, &mut session.kv_len, &k_all, &v_all);
+        let hiddens = session
+            .fs
+            .prefill(&self.weights, tokens, Some(&mut session.trace))
+            .map_err(|e| format!("append prefill: {e}"))?;
+        session
+            .last_hidden
+            .clone_from(hiddens.last().expect("non-empty prefill returns hiddens"));
+        session.tokens.extend_from_slice(tokens);
+        Ok(())
     }
 
     fn build_snapshot(&self, session: &Session, tier: Tier) -> Snapshot {
+        let cap = session.fs.capture();
         let mut snap = Snapshot::for_model(&self.config, tier);
-        let flat: Vec<f32> = session
-            .gdn_states
-            .iter()
-            .flat_map(|s| s.iter().copied())
-            .collect();
-        let n = flat.len().min(snap.gdn_state.data.len());
-        snap.gdn_state.data[..n].copy_from_slice(&flat[..n]);
-        snap.kv_len = session.kv_len;
-        snap.kv_pages = session
-            .table
-            .iter()
-            .map(|&id| {
+        let stride = snap.gdn_state.stride;
+        for (layer, state) in cap.gdn_states.iter().enumerate() {
+            let start = layer * stride;
+            let end = (start + state.len()).min(snap.gdn_state.data.len());
+            snap.gdn_state.data[start..end].copy_from_slice(&state[..end - start]);
+        }
+        snap.kv_len = cap.kv_len;
+        // Page ids encode the capture ordinal; page contents are not
+        // persisted (v1 scope) — restore replays the token chain, which
+        // recomputes the identical pages deterministically.
+        snap.kv_pages = (0..cap.kv_pages.len())
+            .map(|i| {
                 let mut b = [0u8; 16];
-                b[0..4].copy_from_slice(&id.to_le_bytes());
+                b[..8].copy_from_slice(&u64::try_from(i).unwrap_or(u64::MAX).to_le_bytes());
                 PageId(b)
             })
             .collect();
@@ -484,33 +440,34 @@ impl Daemon {
         snap
     }
 
-    fn session_from_snapshot(&self, snap: &Snapshot) -> Session {
-        let mut s = Session::new(&self.config);
-        let per = self.config.gdn_elems_per_layer();
-        for (layer, state) in s.gdn_states.iter_mut().enumerate() {
-            let start = layer * per;
-            let end = (start + per).min(snap.gdn_state.data.len());
-            if start < end {
-                state[..end - start].copy_from_slice(&snap.gdn_state.data[start..end]);
-            }
+    /// Rebuild a session from a loaded snapshot: replay the persisted
+    /// token chain (v2) — or the `last3` boundary for v1 files — through
+    /// the real forward. The deterministic chunk schedule (§10.1)
+    /// recomputes the exact committed GDN/KV state of the checkpoint.
+    ///
+    /// # Errors
+    /// A replay token outside the config vocab (corrupt or foreign
+    /// `.kpfx`), or a forward shape error.
+    fn session_from_loaded(&self, loaded: &LoadedSnapshot) -> Result<Session, String> {
+        let snap = &loaded.snapshot;
+        let replay: Vec<u32> = if loaded.tokens.is_empty() {
+            snap.last3.iter().copied().filter(|&t| t != 0).collect()
+        } else {
+            loaded.tokens.clone()
+        };
+        let mut session = Session::new(&self.config);
+        if !replay.is_empty() {
+            let hiddens = session
+                .fs
+                .prefill(&self.weights, &replay, Some(&mut session.trace))
+                .map_err(|e| format!("restore replay: {e}"))?;
+            session
+                .last_hidden
+                .clone_from(hiddens.last().expect("non-empty replay returns hiddens"));
         }
-        s.kv_len = snap.kv_len;
-        s.dfa_state = snap.dfa;
-        s.tokens = snap.last3.iter().copied().filter(|&t| t != 0).collect();
-        s
-    }
-}
-
-fn make_gdn_input(geom: &GdnGeom, token: u32, layer: usize) -> GdnInput {
-    let qk = geom.qk_heads * geom.head_dim;
-    let v = geom.v_heads * geom.head_dim;
-    let salt = (layer as u64) * 131 + 7;
-    GdnInput {
-        q: embedding(token, qk, salt),
-        k: embedding(token, qk, salt + 1),
-        v: embedding(token, v, salt + 2),
-        beta: vec![0.5; geom.v_heads],
-        alpha: vec![0.95; geom.v_heads],
+        session.tokens = replay;
+        session.dfa_state = snap.dfa;
+        Ok(session)
     }
 }
 
@@ -602,82 +559,93 @@ impl Daemon {
         ))
     }
 
-    /// Pick the next token: engram fuse (T2) + grammar mask (T1) +
-    /// deterministic embedding scoring. Greedy unless sampler != 0
-    /// (Gumbel-max over a splitmix stream seeded from RNG state).
+    /// Bitmask row for the grammar state: the T1 gap thread's LRU-cached
+    /// row (§9 mask cache), falling back to a row built from the DFA's
+    /// allowed set when the worker is gone.
+    fn grammar_mask(&self, dfa: &Arc<TokenDfa>, state: u32) -> Vec<u64> {
+        if let Some(row) = self.threads.gap_mask(dfa, state) {
+            return row;
+        }
+        let words = self.config.vocab.div_ceil(64);
+        let mut row = vec![0u64; words];
+        for token in dfa.allowed_tokens(usize::try_from(state).unwrap_or(usize::MAX)) {
+            let idx = usize::try_from(token).unwrap_or(usize::MAX);
+            if idx < self.config.vocab {
+                row[idx / 64] |= 1u64 << (idx % 64);
+            }
+        }
+        row
+    }
+
+    /// Pick the next token from the real forward (§9): `lm_head` logits
+    /// over the post-stack hidden state, grammar-disallowed logits
+    /// dropped (the `sample_mask` bitwise-AND semantics), then greedy
+    /// argmax — first strict maximum wins, the same tie-break the row-2
+    /// gate reference uses. `sampler != 0` adds deterministic Gumbel-max
+    /// noise keyed by the committed position (Axiom 5: seeded stream).
     fn next_token(
         &mut self,
         sid: u64,
         grammar: Option<&Arc<TokenDfa>>,
         sampler: u32,
-    ) -> Option<u32> {
-        let session = self.sessions.get(&sid)?;
-        let mut hidden = session.last_hidden.clone();
-        let last_tokens = session.last3();
-        let r = self.config.engram_r;
-        if r > 0 && self.config.engram_dim > 0 {
-            let last = last_tokens[2];
-            let hashes: Vec<u32> = (0..r)
-                .map(|i| {
-                    (splitmix64(u64::from(last) ^ (i as u64).wrapping_mul(0x9e37_79b9)) >> 32)
-                        as u32
-                })
-                .collect();
-            let scales = vec![1.0 / r as f32; r];
-            if let Some(fused) = self
-                .threads
-                .engram_fuse(hashes, scales, self.config.engram_dim)
-            {
-                for (i, h) in hidden.iter_mut().enumerate() {
-                    *h += fused[i % fused.len()];
-                }
-            }
-        }
-        let state = session.dfa_state;
-        let candidates: Vec<u32> = match grammar {
-            Some(dfa) => match self.threads.gap_mask(dfa, state) {
-                Some(row) => {
-                    let mut out = Vec::new();
-                    for (wi, word) in row.iter().enumerate() {
-                        let mut w = *word;
-                        while w != 0 {
-                            let idx = wi * 64 + w.trailing_zeros() as usize;
-                            if idx < self.config.vocab {
-                                out.push(u32::try_from(idx).unwrap_or(u32::MAX));
-                            }
-                            w &= w - 1;
-                        }
-                    }
-                    out
-                }
-                None => dfa.allowed_tokens(state as usize),
-            },
-            None => (0..self.config.vocab as u32).collect(),
+    ) -> Result<Option<u32>, String> {
+        let (logits, dfa_state) = {
+            let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
+            let logits = session
+                .fs
+                .logits(&self.weights, &session.last_hidden)
+                .map_err(|e| format!("generate: logits: {e}"))?;
+            (logits, session.dfa_state)
         };
-        if candidates.is_empty() {
-            return None;
-        }
-        let dim = hidden.len();
-        let mut rng_state = {
-            let s = self.sessions.get(&sid)?;
-            u64::from(s.last3()[2])
+        let mask = grammar.map(|dfa| self.grammar_mask(dfa, dfa_state));
+        let mut rng = {
+            let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
+            u64::from(session.last3()[2])
                 ^ 0x5eed_5eed
-                ^ (u64::try_from(s.tokens.len()).unwrap_or(u64::MAX) * 0x9e37_79b9)
+                ^ (u64::try_from(session.tokens.len()).unwrap_or(u64::MAX) * 0x9e37_79b9)
+        };
+        let vocab = self.config.vocab;
+        let vocab_u32 = u32::try_from(vocab).unwrap_or(u32::MAX);
+        // Score one candidate: raw logit, plus Gumbel noise when sampling.
+        let mut score = |t: u32, logits: &[f32]| -> f32 {
+            let idx = usize::try_from(t).unwrap_or(usize::MAX);
+            let mut s = logits.get(idx).copied().unwrap_or(f32::NEG_INFINITY);
+            if sampler != 0 {
+                rng = splitmix64(rng);
+                let u = (((rng >> 40) as f64) / 16_777_216.0).clamp(1e-9, 1.0 - 1e-9);
+                s += (-(-u.ln()).ln()) as f32;
+            }
+            s
         };
         let mut best: Option<(f32, u32)> = None;
-        for &cand in &candidates {
-            let emb = embedding(cand, dim, 9999);
-            let mut score: f32 = emb.iter().zip(&hidden).map(|(a, b)| a * b).sum();
-            if sampler != 0 {
-                rng_state = splitmix64(rng_state);
-                let u = (((rng_state >> 40) as f64) / 16_777_216.0).clamp(1e-9, 1.0 - 1e-9);
-                score += (-(-u.ln()).ln()) as f32;
+        match mask {
+            Some(row) => {
+                for (wi, word) in row.iter().enumerate() {
+                    let mut w = *word;
+                    while w != 0 {
+                        let idx = wi * 64 + w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        if idx >= vocab {
+                            continue;
+                        }
+                        let cand = u32::try_from(idx).unwrap_or(u32::MAX);
+                        let s = score(cand, &logits);
+                        if best.is_none_or(|(bs, _)| s > bs) {
+                            best = Some((s, cand));
+                        }
+                    }
+                }
             }
-            if best.is_none_or(|(bs, _)| score > bs) {
-                best = Some((score, cand));
+            None => {
+                for cand in 0..vocab_u32 {
+                    let s = score(cand, &logits);
+                    if best.is_none_or(|(bs, _)| s > bs) {
+                        best = Some((s, cand));
+                    }
+                }
             }
         }
-        best.map(|(_, t)| t)
+        Ok(best.map(|(_, t)| t))
     }
 
     /// Serve one control connection until EOF, error, or Shutdown.
@@ -769,11 +737,12 @@ impl Daemon {
     }
 
     /// `OpenSession{sid, model_hash}`: verify the hash (all-zero skips
-    /// verification), adopt a queued restored snapshot if present, else
-    /// create a fresh session, and make it the current session.
+    /// verification), adopt a queued restored snapshot if present (the
+    /// token chain is replayed through the real forward), else create a
+    /// fresh session, and make it the current session.
     ///
     /// # Errors
-    /// I/O errors writing the mismatch error frame.
+    /// I/O errors writing the mismatch/error frames.
     fn handle_open_session(
         &mut self,
         stream: &mut UnixStream,
@@ -783,24 +752,29 @@ impl Daemon {
             Self::write_error(stream, 4, "open_session model hash mismatch")?;
             return Ok(Flow::Close);
         }
-        let sid = if self.restored.is_empty() {
-            open.sid
-        } else {
-            let snap = self.restored.remove(0);
-            let session = self.session_from_snapshot(&snap);
-            self.sessions.insert(open.sid, session);
-            open.sid
-        };
-        if !self.sessions.contains_key(&sid) {
-            self.sessions.insert(sid, Session::new(&self.config));
+        if !self.restored.is_empty() {
+            let loaded = self.restored.remove(0);
+            match self.session_from_loaded(&loaded) {
+                Ok(session) => {
+                    self.sessions.insert(open.sid, session);
+                }
+                Err(msg) => {
+                    Self::write_error(stream, 11, &msg)?;
+                    return Ok(Flow::Close);
+                }
+            }
         }
-        Ok(Flow::Continue(Some(sid)))
+        if !self.sessions.contains_key(&open.sid) {
+            self.sessions.insert(open.sid, Session::new(&self.config));
+        }
+        Ok(Flow::Continue(Some(open.sid)))
     }
 
     /// `Append{sid, blob_off, n, flags}`: copy `n` little-endian tokens
-    /// from the SHM `blob` region into the session, running the CPU
-    /// reference step per token. The `STREAM`/`FINAL` flags of §10.2 are
-    /// accepted but not yet acted on (see PR notes).
+    /// from the SHM `blob` region into the session and run one real
+    /// chunked-prefill pass through the hybrid forward. The
+    /// `STREAM`/`FINAL` flags of §10.2 are accepted but not yet acted on
+    /// (see PR notes — Days 24–26 row).
     ///
     /// # Errors
     /// I/O errors writing the error frame.
@@ -832,20 +806,19 @@ impl Daemon {
                 .collect(),
             None => Vec::new(),
         };
-        for token in tokens {
-            self.step_token(sid, token);
-            if let Some(session) = self.sessions.get_mut(&sid) {
-                session.tokens.push(token);
-            }
+        if let Err(msg) = self.prefill_tokens(sid, &tokens) {
+            Self::write_error(stream, 5, &msg)?;
         }
         Ok(Flow::Continue(Some(sid)))
     }
 
-    /// `Generate{sid, max_out, sampler, grammar_id}`: run the reference
-    /// generation loop, batching committed tokens onto the E2A ring one
-    /// `E2aSlot` per 8-token burst (§2.2). Honours `Cancel` by comparing
-    /// the cancel epoch between iterations; the trailing slot carries
-    /// `finish = 1`.
+    /// `Generate{sid, max_out, sampler, grammar_id}`: run the real
+    /// decode loop through the hybrid forward — logits → grammar mask →
+    /// argmax → committed token decoded by `ForwardState::decode_step`
+    /// (§5.2 batch-invariant path) — batching committed tokens onto the
+    /// E2A ring one `E2aSlot` per 8-token burst (§2.2). Honours `Cancel`
+    /// by comparing the cancel epoch between iterations; the trailing
+    /// slot carries `finish = 1`.
     ///
     /// # Errors
     /// I/O errors writing error frames.
@@ -883,13 +856,32 @@ impl Daemon {
             if self.cancel_epoch.load(Ordering::Relaxed) != epoch {
                 break;
             }
-            let Some(token) = self.next_token(sid, grammar.as_ref(), generate.sampler) else {
-                failure = Some("no candidate tokens (grammar dead end)".into());
-                break;
+            let token = match self.next_token(sid, grammar.as_ref(), generate.sampler) {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    failure = Some("no candidate tokens (grammar dead end)".into());
+                    break;
+                }
+                Err(msg) => {
+                    failure = Some(msg);
+                    break;
+                }
             };
-            self.step_token(sid, token);
-            let mut dfa_state = 0;
-            if let Some(session) = self.sessions.get_mut(&sid) {
+            let dfa_state;
+            {
+                let Some(session) = self.sessions.get_mut(&sid) else {
+                    break;
+                };
+                match session
+                    .fs
+                    .decode_step(&self.weights, token, Some(&mut session.trace))
+                {
+                    Ok(hidden) => session.last_hidden = hidden,
+                    Err(e) => {
+                        failure = Some(format!("generate: decode: {e}"));
+                        break;
+                    }
+                }
                 session.tokens.push(token);
                 if let Some(dfa) = &grammar {
                     session.dfa_state = dfa
@@ -962,7 +954,7 @@ impl Daemon {
         let kv_blocks = self
             .sessions
             .get(&sid)
-            .map_or(0, |s| u64::try_from(s.table.len()).unwrap_or(0));
+            .map_or(0, |s| u64::try_from(s.fs.kv_page_count()).unwrap_or(0));
         let pinned = PrefixPinned::new(key, 0, kv_blocks, 0);
         stream.write_all(&frame_bytes(&pinned))?;
         Ok(Flow::Continue(current))
@@ -993,7 +985,8 @@ impl Daemon {
     }
 
     /// `Restore{path}`: load a `.kpfx` snapshot, verify its config hash,
-    /// and queue it for adoption by the next `OpenSession` (§8.5).
+    /// and queue it (state + replayable token chain) for adoption by the
+    /// next `OpenSession` (§8.5).
     ///
     /// # Errors
     /// I/O errors writing the error frame.
@@ -1003,11 +996,12 @@ impl Daemon {
             .trim_matches('\0')
             .to_string();
         match load_snapshot(std::path::Path::new(&path)) {
-            Ok(snap) => {
-                if snap.config_hash != [0u8; 32] && snap.config_hash != self.config_hash {
+            Ok(loaded) => {
+                let hash = loaded.snapshot.config_hash;
+                if hash != [0u8; 32] && hash != self.config_hash {
                     Self::write_error(stream, 11, "restore: config hash mismatch")?;
                 } else {
-                    self.restored.push(snap);
+                    self.restored.push(loaded);
                 }
             }
             Err(e) => {
@@ -1017,8 +1011,9 @@ impl Daemon {
         Ok(Flow::Continue(None))
     }
 
-    /// `Fork{src, dst}`: clone the session with a copy-on-write KV block
-    /// table (§8.4) and make the branch current.
+    /// `Fork{src, dst}`: clone the session (forward state captured and
+    /// resumed as independent page copies — the plan's `CoW` sharing is a
+    /// GPU-memory optimization, §8.4) and make the branch current.
     ///
     /// # Errors
     /// I/O errors writing the error frame.
@@ -1028,17 +1023,13 @@ impl Daemon {
         fork: Fork,
         current: Option<u64>,
     ) -> io::Result<Flow> {
-        let cloned = self.sessions.get(&fork.src).map(|src| {
-            let table = self.kv.fork_table(&src.table.clone());
-            Session {
-                tokens: src.tokens.clone(),
-                gdn_states: src.gdn_states.clone(),
-                table,
-                kv_len: src.kv_len,
-                dfa_state: src.dfa_state,
-                grammar_id: src.grammar_id,
-                last_hidden: src.last_hidden.clone(),
-            }
+        let cloned = self.sessions.get(&fork.src).map(|src| Session {
+            tokens: src.tokens.clone(),
+            fs: ForwardState::resume(&self.config, &src.fs.capture()),
+            trace: src.trace.clone(),
+            dfa_state: src.dfa_state,
+            grammar_id: src.grammar_id,
+            last_hidden: src.last_hidden.clone(),
         });
         if let Some(session) = cloned {
             self.sessions.insert(fork.dst, session);
@@ -1049,8 +1040,9 @@ impl Daemon {
     }
 
     /// `Rewind{sid, to_pos}`: truncate the token chain to `to_pos`,
-    /// reset GDN/KV/grammar state, and replay the retained tokens
-    /// through the reference model + DFA (§8.4).
+    /// rebuild the forward state from scratch, and re-prefill the
+    /// retained chain (§8.4: truncate KV, re-prefill the gap), DFA
+    /// state included.
     ///
     /// # Errors
     /// I/O errors writing the error frame.
@@ -1064,40 +1056,45 @@ impl Daemon {
             Self::write_error(stream, 13, "rewind: unknown session")?;
             return Ok(Flow::Continue(current));
         }
-        if let Some(session) = self.sessions.get_mut(&rewind.sid) {
+        let plan = self.sessions.get(&rewind.sid).map(|s| {
             let to = usize::try_from(rewind.to_pos)
                 .unwrap_or(usize::MAX)
-                .min(session.tokens.len());
-            session.tokens.truncate(to);
-            let fresh = Session::new(&self.config);
-            session.gdn_states = fresh.gdn_states;
-            session.table.clear();
-            session.kv_len = 0;
-            session.dfa_state = 0;
-            session.last_hidden = fresh.last_hidden;
-        }
-        let toks = self
-            .sessions
-            .get(&rewind.sid)
-            .map_or_else(Vec::new, |s| s.tokens.clone());
-        let grammar = self.sessions.get(&rewind.sid).and_then(|s| {
-            if s.grammar_id == 0 {
-                None
-            } else {
-                self.grammars.get(&s.grammar_id).cloned()
-            }
+                .min(s.tokens.len());
+            (s.tokens[..to].to_vec(), s.grammar_id)
         });
-        let mut state = 0u32;
-        for &token in &toks {
-            self.step_token(rewind.sid, token);
-            if let Some(dfa) = &grammar {
-                state = dfa
-                    .step(state as usize, token)
-                    .map_or(0, |s| u32::try_from(s).unwrap_or(u32::MAX));
+        let Some((retained, grammar_id)) = plan else {
+            return Ok(Flow::Continue(current));
+        };
+        let grammar = (grammar_id != 0)
+            .then(|| self.grammars.get(&grammar_id).cloned())
+            .flatten();
+        let mut fresh = Session::new(&self.config);
+        match fresh
+            .fs
+            .prefill(&self.weights, &retained, Some(&mut fresh.trace))
+        {
+            Ok(hiddens) => {
+                if let Some(h) = hiddens.last() {
+                    fresh.last_hidden.clone_from(h);
+                }
+                fresh.tokens = retained;
+                let mut state = 0u32;
+                if let Some(dfa) = &grammar {
+                    for &token in &fresh.tokens {
+                        state = dfa
+                            .step(state as usize, token)
+                            .map_or(0, |s| u32::try_from(s).unwrap_or(u32::MAX));
+                    }
+                }
+                fresh.dfa_state = state;
+                fresh.grammar_id = grammar_id;
+                if let Some(session) = self.sessions.get_mut(&rewind.sid) {
+                    *session = fresh;
+                }
             }
-        }
-        if let Some(session) = self.sessions.get_mut(&rewind.sid) {
-            session.dfa_state = state;
+            Err(e) => {
+                Self::write_error(stream, 13, &format!("rewind replay: {e}"))?;
+            }
         }
         Ok(Flow::Continue(current))
     }
