@@ -166,6 +166,7 @@ name = "kestreld"
 version = "0.1.0"
 dependencies = [
  "kestrel-bench",
+ "kestrel-convert",
  "kestrel-core",
  "kestrel-grammar",
  "kestrel-sdk",
