@@ -25,7 +25,7 @@ pub use forward::{
     MoEWeights, ModelWeights, QsaLayerWeights, RoutingEvent, RoutingTraceRecorder, rmsnorm,
 };
 pub use gdn::{DeferredGdn, GdnGeom, GdnInput, delta_rule_step, prefill_chunk};
-pub use kv::{KvPageBytes, PagedKv, dequantize_q8a32, quantize_q8a32};
+pub use kv::{KvPageBytes, PagedKv, QsaLayerKv, dequantize_q8a32, quantize_q8a32};
 pub use persist::{LoadedSnapshot, PersistError, load_snapshot, save_snapshot, snapshot_key};
 
 /// Reference to pending replay state for GDN rollback (§8.3).
