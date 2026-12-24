@@ -35,9 +35,9 @@ const RMS_EPS: f32 = 1e-6;
 /// caps the KV traffic by scoring `q · mean-pooled-K` per 64-token page
 /// and keeping the best pages; the plan cap is 64 pages at 128k, the
 /// reference model uses 8 so the selected set stays the inner loop).
-const SELECT_PAGES: usize = 8;
-/// Marker for intra-window K/V sources in the attention gather.
-const WINDOW_SOURCE: usize = usize::MAX;
+/// Public because the decode-stack graph (§6) bakes the same selection
+/// width into its `qsa_select_pages` dispatch.
+pub const SELECT_PAGES: usize = 8;
 /// Selection tie-band: router and page rankings quantize to this grid
 /// so near-tie values (within the float reassociation noise between
 /// execution paths, §10.1 numerics note) cannot flip the selected set —
@@ -373,6 +373,29 @@ impl ForwardState {
     #[must_use]
     pub fn kv_page_count(&self) -> usize {
         self.table.len()
+    }
+
+    /// Committed Q8 KV view of QSA-layer ordinal `qsa_ordinal` (§5.5
+    /// decode-graph staging): the compact per-slot layout the two-CB
+    /// loop stages into the GPU KV buffers and the decode-stack CPU
+    /// oracle consumes — one structure, one source of truth (the raw
+    /// bytes/scales the paged store holds for the layer, plus each
+    /// committed page's running K sum for `qsa_block_select` scoring).
+    #[must_use]
+    pub fn qsa_kv(&self, qsa_ordinal: usize) -> crate::kv::QsaLayerKv {
+        self.kv
+            .export_layer_kv(&self.table, self.kv_len, qsa_ordinal)
+    }
+
+    /// Dequantized `(k, v)` of committed token `pos` for one QSA-layer
+    /// ordinal (`kv_heads × head_dim` each) — the store's own read,
+    /// layer-sliced.
+    #[must_use]
+    pub fn kv_read_token_dequant(&self, qsa_ordinal: usize, pos: u32) -> (Vec<f32>, Vec<f32>) {
+        let (k, v) = self.kv.read_token(&self.table, pos);
+        let half = self.config.qsa_kv_heads * self.config.qsa_head_dim;
+        let lo = qsa_ordinal * half;
+        (k[lo..lo + half].to_vec(), v[lo..lo + half].to_vec())
     }
 
     /// Committed GDN state of GDN-layer ordinal `layer`.
@@ -1031,9 +1054,10 @@ fn score_pages(win: &QsaWindow<'_>, q_all: &[f32], pos: u32) -> Vec<(f32, usize)
 
 /// Sparse QSA attention for one token (§5.5): `RoPE`'d q, page
 /// candidates scored by `q·meanK` (block select), top-`SELECT_PAGES`
-/// pages plus the intra-window K/V gathered into one softmax, GQA head
-/// mapping, concat heads. The intra-window set includes the query
-/// token itself.
+/// pages plus the intra-window K/V gathered per head into a per-head
+/// max-shifted softmax (the §5.5 `flash_decode_sparse` semantics: every
+/// head normalizes over its own sources), GQA head mapping, concat
+/// heads. The intra-window set includes the query token itself.
 fn qsa_attention(win: &QsaWindow<'_>, qw: &QsaLayerWeights, h: &[f32], pos: u32) -> Vec<f32> {
     let cfg = win.cfg;
     let dh = cfg.qsa_head_dim;
@@ -1046,13 +1070,14 @@ fn qsa_attention(win: &QsaWindow<'_>, qw: &QsaLayerWeights, h: &[f32], pos: u32)
     page_scores.sort_by(|a, b| tie_key(b.0).total_cmp(&tie_key(a.0)));
     let selected = &page_scores[..page_scores.len().min(SELECT_PAGES)];
 
-    // Gather scores/sources: per selected page, its committed cache
-    // slots then its stashed window slots (ascending positions).
+    // Per-head gather: per selected page, its committed cache slots
+    // then its stashed window slots (ascending positions) — each head
+    // accumulates its own score/V list in the same gather order.
     let pt = cfg.page_tokens.max(1);
     let pos_u = pos as usize;
     let win_start_u = win.window_start as usize;
-    let mut scores = Vec::new();
-    let mut srcs = Vec::new();
+    let mut head_scores: Vec<Vec<f32>> = vec![Vec::new(); cfg.qsa_heads];
+    let mut head_vs: Vec<Vec<Vec<f32>>> = vec![Vec::new(); cfg.qsa_heads];
     for &(_, p) in selected {
         let p_start = p * pt;
         let page_end = p_start + pt;
@@ -1072,15 +1097,16 @@ fn qsa_attention(win: &QsaWindow<'_>, qw: &QsaLayerWeights, h: &[f32], pos: u32)
                         for (qv, kv) in q.iter().zip(k) {
                             sc += qv * kv;
                         }
-                        scores.push(sc * scale);
-                        srcs.push((WINDOW_SOURCE, p, off + win.q_layer * half + hv * dh, hh));
+                        head_scores[hh].push(sc * scale);
+                        head_vs[hh]
+                            .push(cache.v[off + win.q_layer * half + hv * dh..][..dh].to_vec());
                     }
                     slot += 1;
                 }
             }
         }
         for tau in win_start_u.max(p_start)..gather_end {
-            let (k, _v) = &win.pending[tau - win_start_u];
+            let (k, v) = &win.pending[tau - win_start_u];
             for hh in 0..cfg.qsa_heads {
                 let hv = hh / group;
                 let q = &q_all[hh * dh..(hh + 1) * dh];
@@ -1088,40 +1114,34 @@ fn qsa_attention(win: &QsaWindow<'_>, qw: &QsaLayerWeights, h: &[f32], pos: u32)
                 for (i, qv) in q.iter().enumerate() {
                     sc += qv * k[hv * dh + i];
                 }
-                scores.push(sc * scale);
-                srcs.push((tau - win_start_u, usize::MAX, 0, hh));
+                head_scores[hh].push(sc * scale);
+                head_vs[hh].push(v[hv * dh..(hv + 1) * dh].to_vec());
             }
         }
     }
-    // Softmax (max-shifted, fixed order) and the weighted value sum.
-    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut denom = 0.0f32;
-    let ws: Vec<f32> = scores
-        .iter()
-        .map(|&s| {
-            let w = (s - max).exp();
-            denom += w;
-            w
-        })
-        .collect();
-    if denom <= 0.0 {
-        denom = 1.0;
-    }
+    // Per-head softmax (max-shifted, fixed order) and the weighted
+    // value sum: every head normalizes over its own gathered scores
+    // (§5.5 flash-decode semantics) and accumulates its own output row.
     let mut out = vec![0.0f32; cfg.qsa_heads * dh];
-    for (w, &(src, page, off, hh)) in ws.iter().zip(&srcs) {
-        let hv = hh / group;
-        let vi: &[f32] = if page == usize::MAX {
-            // Intra-window: per-token V is `[kv_heads × dh]`.
-            &win.pending[src].1[hv * dh..(hv + 1) * dh]
-        } else {
-            let id = usize::try_from(win.table[page]).unwrap_or(usize::MAX);
-            let Some(cache) = win.cache.get(id).and_then(|c| c.as_ref()) else {
-                continue;
-            };
-            &cache.v[off..off + dh]
-        };
-        for (i, ov) in out[hh * dh..(hh + 1) * dh].iter_mut().enumerate() {
-            *ov += w * vi[i] / denom;
+    for (hh, scores) in head_scores.iter().enumerate() {
+        if scores.is_empty() {
+            continue;
+        }
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut denom = 0.0f32;
+        let ws: Vec<f32> = scores
+            .iter()
+            .map(|&s| {
+                let w = (s - max).exp();
+                denom += w;
+                w
+            })
+            .collect();
+        let denom = if denom <= 0.0 { 1.0 } else { denom };
+        for (w, vi) in ws.iter().zip(&head_vs[hh]) {
+            for (i, ov) in out[hh * dh..(hh + 1) * dh].iter_mut().enumerate() {
+                *ov += w * vi[i] / denom;
+            }
         }
     }
     out
@@ -1167,8 +1187,11 @@ fn moe_forward(moe: &MoEWeights, h: &[f32], cfg: &ModelConfig) -> (Vec<f32>, Vec
 }
 
 /// `RoPE` (rotate-half convention) over rows of `n_heads × head_dim`,
-/// all at position `pos`.
-fn rope_rows(input: &[f32], head_dim: usize, pos: u32, theta: f32) -> Vec<f32> {
+/// all at position `pos`. Public because the decode-stack CPU oracle
+/// (`kestrel-metal::cpu_ref`) mirrors the exact §5.5 `qkv_rope_append`
+/// math and must call this very function — no reimplemented drift.
+#[must_use]
+pub fn rope_rows(input: &[f32], head_dim: usize, pos: u32, theta: f32) -> Vec<f32> {
     let mut out = input.to_vec();
     let half = head_dim / 2;
     let pos_f = pos as f32;
