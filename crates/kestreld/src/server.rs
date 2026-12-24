@@ -4,10 +4,15 @@
 //! (`kestrel_core::forward`: chunked GDN prefill §10.1, sparse QSA
 //! attention §5.5, top-k `MoE` with per-layer routing traces, `lm_head`
 //! logits with grammar masking §9). T0 (submission) is the serve loop
-//! and T3 (executor) the inline generation steps; on GPU hosts the same
-//! steps dispatch to Metal (§12 Days 9–12 iteration lifecycle).
-//! The T2 engram-gather thread returns with the §4.3 Engram tier; the
-//! retired synthetic gather fed hash scores, not the forward.
+//! and T3 (executor) the inline generation steps; on GPU hosts the
+//! generation loop additionally drives the §6 two-command-buffer
+//! iteration lifecycle (`kestrel_metal::two_cb`: static ICBs +
+//! argument buffers + `MTLSharedEvent`) — `CB_A` the layer-0 router
+//! projection, `CB_B` the §5.3 expert-major `route_select_sort` over the
+//! committed token's real routing selections, whose unique-expert
+//! counts feed the session's §7.4 `m_est` EMA. The T2 engram-gather
+//! thread returns with the §4.3 Engram tier; the retired synthetic
+//! gather fed hash scores, not the forward.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -22,6 +27,11 @@ use kestrel_core::{
     Snapshot, Tier, load_snapshot, save_snapshot, snapshot_key,
 };
 use kestrel_grammar::{MaskCache, TokenDfa};
+use kestrel_metal::EventSignal;
+#[cfg(target_os = "macos")]
+use kestrel_metal::two_cb::{IterationFrame, SortParams, TwoCbLoop};
+#[cfg(target_os = "macos")]
+use kestrel_metal::{GpuBuffer, IndirectCommand, MetalRuntime};
 use kestrel_shm::protocol::{
     Append, Checkpoint, DropSnapshot, Error as ErrorFrame, Fork, Generate, Hello, HelloAck,
     KIND_APPEND, KIND_CANCEL, KIND_CHECKPOINT, KIND_DROP_SNAPSHOT, KIND_ERROR, KIND_FORK,
@@ -93,7 +103,9 @@ fn splitmix64(mut x: u64) -> u64 {
 pub const DEFAULT_WEIGHTS_SEED: u64 = 0x6b_65_73_74_72_65_6c;
 
 /// One client session: token history, the real hybrid forward state
-/// (GDN layers + paged Q8 KV + routing traces), grammar cursor, RNG.
+/// (GDN layers + paged Q8 KV + routing traces), grammar cursor, RNG,
+/// and the §7.4 `m_est` EMA the two-CB loop's unique-expert counts
+/// feed.
 #[derive(Debug)]
 struct Session {
     tokens: Vec<u32>,
@@ -106,6 +118,11 @@ struct Session {
     /// Post-stack hidden of the last committed token (the `lm_head`
     /// input for the next step).
     last_hidden: Vec<f32>,
+    /// §7.4 `m_est`: EMA of the observed unique-expert counts `U` the
+    /// GPU `route_select_sort` reports per two-CB iteration.
+    m_est: f32,
+    /// Committed two-CB iterations whose `U` landed in `m_est`.
+    gpu_iterations: u64,
 }
 
 impl Session {
@@ -117,6 +134,8 @@ impl Session {
             dfa_state: 0,
             grammar_id: 0,
             last_hidden: vec![0.0; config.d_model],
+            m_est: 0.0,
+            gpu_iterations: 0,
         }
     }
 
@@ -130,11 +149,21 @@ impl Session {
     }
 }
 
-// Worker threads (§1): T1 gap (mask rows via LRU cache), T4 heartbeat,
-// T5 persistence. Each owns its channel receiver and exits when the
-// sender is dropped or shutdown is set. (T2 engram gather joins the
-// worker set with the §4.3 Engram tier — see the module docs.)
-type GapRequest = (Arc<TokenDfa>, u32, mpsc::Sender<Vec<u64>>);
+// Worker threads (§1): T1 gap (mask rows via LRU cache + §6.2 event
+// signals), T4 heartbeat, T5 persistence. Each owns its channel
+// receiver and exits when the sender is dropped or shutdown is set.
+// (T2 engram gather joins the worker set with the §4.3 Engram tier —
+// see the module docs.)
+enum GapRequest {
+    /// Grammar mask row for a DFA state (§9 mask cache).
+    Mask(Arc<TokenDfa>, u32, mpsc::Sender<Vec<u64>>),
+    /// §6.2: the generation thread staged the iteration's args —
+    /// signal the two-CB gating event `E` at `value` (macOS only; no
+    /// shared event exists without a Metal device).
+    #[cfg(target_os = "macos")]
+    Signal(u64),
+}
+
 type PersistRequest = (String, Snapshot, Vec<u32>, mpsc::Sender<Result<(), String>>);
 
 struct DaemonThreads {
@@ -146,7 +175,7 @@ struct DaemonThreads {
 }
 
 impl DaemonThreads {
-    fn spawn() -> Self {
+    fn spawn(event_signal: Option<EventSignal>) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let heartbeat = Arc::new(AtomicU64::new(0));
         let (gap_tx, gap_rx) = mpsc::channel::<GapRequest>();
@@ -158,12 +187,22 @@ impl DaemonThreads {
                 std::thread::Builder::new()
                     .name("t1-gap".into())
                     .spawn(move || {
+                        let _ = &event_signal; // off macOS no E exists
                         let mut cache = MaskCache::default();
                         while !stop.load(Ordering::Relaxed) {
                             match gap_rx.recv() {
-                                Ok((dfa, state, reply)) => {
+                                Ok(GapRequest::Mask(dfa, state, reply)) => {
                                     let row = cache.row_for(&dfa, state as usize).to_vec();
                                     let _ = reply.send(row);
+                                }
+                                #[cfg(target_os = "macos")]
+                                Ok(GapRequest::Signal(value)) => {
+                                    // §6.2: after staging, the gap thread
+                                    // signals E; CB_B's encodeWaitForEvent
+                                    // unblocks.
+                                    if let Some(sig) = &event_signal {
+                                        sig.signal(value);
+                                    }
                                 }
                                 Err(_) => break,
                             }
@@ -220,8 +259,21 @@ impl DaemonThreads {
     fn gap_mask(&self, dfa: &Arc<TokenDfa>, state: u32) -> Option<Vec<u64>> {
         let tx = self.gap_tx.as_ref()?;
         let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send((dfa.clone(), state, reply_tx)).ok()?;
+        tx.send(GapRequest::Mask(dfa.clone(), state, reply_tx))
+            .ok()?;
         reply_rx.recv().ok()
+    }
+
+    /// §6.2: route the event signal through the T1 gap thread so the
+    /// CPU never signals the GPU from the token loop directly.
+    #[cfg(target_os = "macos")]
+    fn gap_signal(&self, value: u64) -> Result<(), String> {
+        let tx = self
+            .gap_tx
+            .as_ref()
+            .ok_or_else(|| "gap thread gone".to_string())?;
+        tx.send(GapRequest::Signal(value))
+            .map_err(|e| format!("gap signal: {e}"))
     }
 
     fn persist(&self, path: String, snap: Snapshot, tokens: Vec<u32>) -> Result<(), String> {
@@ -251,9 +303,132 @@ impl Drop for DaemonThreads {
     }
 }
 
+/// macOS GPU decode loop (§1: the daemon is the sole `MTLDevice`
+/// owner; §6: the two-CB iteration lifecycle drives the per-iteration
+/// GPU dispatch). CB_A executes the layer-0 router projection
+/// (`dense_gemv` over the session's real post-stack hidden); CB_B
+/// executes the §5.3 expert-major `route_select_sort` over the
+/// committed token's real routing selections, staged into GPU buffers
+/// per iteration. The loop's unique-expert count `U` feeds the
+/// session's §7.4 `m_est` EMA. Off macOS — or without a Metal device —
+/// the daemon serves the CPU forward path only ([`Daemon::gpu`] is
+/// `None`); any GPU failure latches the loop off (`gpu_errors`).
+#[cfg(target_os = "macos")]
+struct GpuLoop {
+    two_cb: TwoCbLoop,
+    /// Staged `(expert, node, weight)` selections (one node, top_k).
+    sel_buf: GpuBuffer,
+    /// Expert-major output rows `(n_experts + 1) × 1`.
+    rows_buf: GpuBuffer,
+    /// Per-expert member counts (read back for the trace ρ inputs).
+    counts_buf: GpuBuffer,
+    /// In-kernel reduced unique-expert union `U` (§7.1).
+    summary_buf: GpuBuffer,
+    /// Staged post-stack hidden (CB_A's GEMV input).
+    hidden_buf: GpuBuffer,
+    /// CB_A's router-logit output (n_experts f32).
+    logits_buf: GpuBuffer,
+    /// Layer-0 router weights, uploaded once at init.
+    router_buf: GpuBuffer,
+    n_experts: usize,
+    top_k: usize,
+    d_model: usize,
+    /// Monotonic `E`/`E'` value for the next iteration (starts at 1).
+    next_value: u64,
+    /// The owning runtime — kept alive last (device/queue/library).
+    rt: MetalRuntime,
+}
+
+/// Off macOS no Metal device exists; the daemon never builds a loop
+/// and the CPU forward path serves everything.
+#[cfg(not(target_os = "macos"))]
+struct GpuLoop;
+
+/// Build the §6 two-CB loop for the daemon (macOS + device present):
+/// CB_A = one `dense_gemv` dispatch over the layer-0 router, CB_B = the
+/// expert-major sort whose params come from the argument buffer
+/// (offset 4). Returns the loop plus the `E` signal handle for the T1
+/// gap thread.
+#[cfg(target_os = "macos")]
+fn build_gpu_loop(config: &ModelConfig, weights: &ModelWeights) -> Option<(GpuLoop, EventSignal)> {
+    let rt = MetalRuntime::new().ok()?;
+    let n_experts = config.n_experts;
+    let top_k = config.top_k;
+    // §5.3's sort runs one threadgroup of n_experts + 1 threads (the
+    // Metal threadgroup limit is 1024); bigger geometries wait for the
+    // multi-threadgroup kernel variant.
+    if n_experts == 0 || top_k == 0 || n_experts + 1 > 1024 || config.d_model == 0 {
+        return None;
+    }
+    let (arg_buf, _arg_len) = rt.new_frame_argument_buffer().ok()?;
+    let router = &weights.layers.first()?.moe.router;
+    let d_model = config.d_model;
+    let to_f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+    let router_buf = rt.buffer_from_bytes(&to_f32_bytes(&router.data)).ok()?;
+    let hidden_buf = rt.buffer_zeroed(d_model * 4).ok()?;
+    let logits_buf = rt.buffer_zeroed(n_experts * 4).ok()?;
+    let sel_buf = rt
+        .buffer_zeroed(top_k * core::mem::size_of::<kestrel_metal::RouteSel>())
+        .ok()?;
+    let rows_buf = rt
+        .buffer_zeroed((n_experts + 1) * core::mem::size_of::<kestrel_metal::RouteMember>())
+        .ok()?;
+    let counts_buf = rt.buffer_zeroed((n_experts + 1) * 4).ok()?;
+    let summary_buf = rt.buffer_zeroed(4).ok()?;
+
+    let mut mat_params = Vec::with_capacity(8);
+    mat_params.extend_from_slice(&u32::try_from(n_experts).unwrap_or(u32::MAX).to_le_bytes());
+    mat_params.extend_from_slice(&u32::try_from(d_model).unwrap_or(u32::MAX).to_le_bytes());
+
+    // CB_A (prologue): the router projection — no event wait (§6.1).
+    let prologue = vec![IndirectCommand {
+        kernel: "dense_gemv".to_string(),
+        buffers: vec![router_buf.clone(), hidden_buf.clone(), logits_buf.clone()],
+        params: mat_params,
+        threads: n_experts,
+        group_threads: 32,
+    }];
+    // CB_B (layers + head): the §5.3 expert-major sort; its params are
+    // the argument buffer at byte offset 4 (§5.1 — per-iteration state
+    // flows only through the argument buffer, never a re-encode).
+    let layers = vec![IndirectCommand {
+        kernel: "route_select_sort".to_string(),
+        buffers: vec![
+            sel_buf.clone(),
+            rows_buf.clone(),
+            counts_buf.clone(),
+            summary_buf.clone(),
+            arg_buf.clone(),
+        ],
+        params: Vec::new(),
+        threads: n_experts + 1,
+        group_threads: n_experts + 1,
+    }];
+    let (two_cb, event_signal) = TwoCbLoop::new(&rt, &prologue, &layers, &arg_buf).ok()?;
+    Some((
+        GpuLoop {
+            two_cb,
+            sel_buf,
+            rows_buf,
+            counts_buf,
+            summary_buf,
+            hidden_buf,
+            logits_buf,
+            router_buf,
+            n_experts,
+            top_k,
+            d_model,
+            next_value: 1,
+            rt,
+        },
+        event_signal,
+    ))
+}
+
 /// The daemon: SHM mapping + fd for passing, session store, snapshot
-/// store, grammar registry, worker threads, and the real hybrid forward
-/// weights shared by every session.
+/// store, grammar registry, worker threads, the real hybrid forward
+/// weights shared by every session, and — on macOS with a Metal device
+/// — the §6 two-CB decode loop (§1 sole `MTLDevice` owner).
 pub struct Daemon {
     config: ModelConfig,
     config_hash: [u8; 32],
@@ -271,6 +446,12 @@ pub struct Daemon {
     cancel_epoch: Arc<AtomicU64>,
     checkpoint_dir: std::path::PathBuf,
     e2a_seq: u64,
+    /// §6 two-CB decode loop (macOS + device; `None` elsewhere or
+    /// after a GPU failure latched it off).
+    gpu: Option<GpuLoop>,
+    /// GPU iterations that failed and latched the loop off (fail-open:
+    /// the CPU forward path continued).
+    gpu_errors: u64,
 }
 
 fn ring_slot_count(region_bytes: usize, slot_bytes: usize) -> usize {
@@ -304,6 +485,13 @@ fn init_ring(shm: &ShmSet, region: ShmRegion, slot_bytes: usize) -> io::Result<u
 // store. Moving it to another thread transfers that sole ownership; all
 // raw SHM access then happens on the receiving thread (worker threads
 // only exchange owned values over channels, never the mapping pointer).
+// The Metal objects (macOS only) follow the same confinement: buffers,
+// ICBs, command queues and the argument encoder are created and used on
+// the generation (serve) thread — the bindings declare `MTLDevice`,
+// `MTLCommandQueue` and `MTLLibrary` Send+Sync, and every buffer/ICB is
+// immutable after construction. The only object crossing threads is the
+// `MTLSharedEvent` wrapped in `EventSignal`, which the bindings declare
+// Send+Sync and which hands to the T1 gap thread at spawn time.
 unsafe impl Send for Daemon {}
 
 impl std::fmt::Debug for Daemon {
@@ -311,6 +499,8 @@ impl std::fmt::Debug for Daemon {
         f.debug_struct("Daemon")
             .field("sessions", &self.sessions.len())
             .field("snapshots", &self.snapshots.len())
+            .field("gpu", &self.gpu.is_some())
+            .field("gpu_errors", &self.gpu_errors)
             .finish_non_exhaustive()
     }
 }
@@ -345,6 +535,18 @@ impl Daemon {
         )?;
         init_ring(&shm, ShmRegion::E2aRing, core::mem::size_of::<E2aSlot>())?;
         let weights = ModelWeights::for_config(&config, DEFAULT_WEIGHTS_SEED);
+        // §1: the daemon is the sole MTLDevice owner. On macOS the
+        // §6 two-CB decode loop is built here (event handle included)
+        // and its `E` signal handed to the T1 gap thread below; off
+        // macOS — or without a device/compatible geometry — the CPU
+        // forward path serves everything.
+        #[cfg(target_os = "macos")]
+        let (gpu, event_signal) = build_gpu_loop(&config, &weights)
+            .map(|(gpu, sig)| (Some(gpu), Some(sig)))
+            .unwrap_or((None, None));
+        #[cfg(not(target_os = "macos"))]
+        let (gpu, event_signal): (Option<GpuLoop>, Option<EventSignal>) = (None, None);
+        let threads = DaemonThreads::spawn(event_signal);
         Ok(Self {
             config_hash: config.config_hash(),
             config,
@@ -356,10 +558,12 @@ impl Daemon {
             snapshots: HashMap::new(),
             restored: Vec::new(),
             grammars: HashMap::new(),
-            threads: DaemonThreads::spawn(),
+            threads,
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             checkpoint_dir,
             e2a_seq: 0,
+            gpu,
+            gpu_errors: 0,
         })
     }
 
@@ -391,6 +595,34 @@ impl Daemon {
     #[must_use]
     pub fn routing_events(&self, sid: u64) -> Option<usize> {
         self.sessions.get(&sid).map(|s| s.trace.len())
+    }
+
+    /// Two-CB iterations committed for `sid` whose unique-expert count
+    /// landed in the §7.4 `m_est` EMA (`None` for an unknown session;
+    /// always 0 without a Metal device).
+    #[must_use]
+    pub fn gpu_iterations(&self, sid: u64) -> Option<u64> {
+        self.sessions.get(&sid).map(|s| s.gpu_iterations)
+    }
+
+    /// The §7.4 `m_est` EMA of observed unique-expert counts for `sid`
+    /// (`None` for an unknown session; 0.0 without a Metal device).
+    #[must_use]
+    pub fn session_m_est(&self, sid: u64) -> Option<f32> {
+        self.sessions.get(&sid).map(|s| s.m_est)
+    }
+
+    /// GPU iterations that failed and latched the two-CB loop off
+    /// (fail-open: the CPU forward path continued serving).
+    #[must_use]
+    pub fn gpu_errors(&self) -> u64 {
+        self.gpu_errors
+    }
+
+    /// Whether the §6 two-CB decode loop is currently attached.
+    #[must_use]
+    pub fn gpu_attached(&self) -> bool {
+        self.gpu.is_some()
     }
 
     /// Append `tokens` to the session: one real chunked-prefill pass
@@ -648,6 +880,95 @@ impl Daemon {
         Ok(best.map(|(_, t)| t))
     }
 
+    /// Drive one §6 two-CB iteration for the just-committed token:
+    /// stage the real routing selections + post-stack hidden, write the
+    /// argument-buffer Frame, have the T1 gap thread signal `E`
+    /// (§6.2), submit CB_A/CB_B, wait on the completion event, and fold
+    /// the GPU's unique-expert count `U` into the session's §7.4
+    /// `m_est` EMA. The numeric forward stays the CPU reference
+    /// (batch-invariant, Axiom 5); the GPU path consumes the real
+    /// session data and produces the real controller statistic.
+    #[cfg(target_os = "macos")]
+    fn drive_gpu_iteration(&mut self, sid: u64, gpu: &mut GpuLoop) -> Result<(), String> {
+        let staged = {
+            let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
+            let sel = session
+                .trace
+                .events()
+                .iter()
+                .rev()
+                .find(|ev| ev.layer == 0)
+                .ok_or("generate: no layer-0 routing trace to stage")?;
+            (sel.selections.clone(), session.last_hidden.clone())
+        };
+        let (selections, hidden) = staged;
+        if selections.is_empty() {
+            return Ok(());
+        }
+        let value = gpu.next_value;
+        gpu.next_value = gpu.next_value.wrapping_add(1).max(1);
+        // Stage `top_k` selections of the single decode node; surplus
+        // slots get u32::MAX (matches no routed expert, no shared id).
+        let mut sels = Vec::with_capacity(gpu.top_k * 12);
+        for i in 0..gpu.top_k {
+            match selections.get(i) {
+                Some(&(expert, weight)) => {
+                    sels.extend_from_slice(&expert.to_le_bytes());
+                    sels.extend_from_slice(&0u32.to_le_bytes());
+                    sels.extend_from_slice(&weight.to_le_bytes());
+                }
+                None => {
+                    sels.extend_from_slice(&u32::MAX.to_le_bytes());
+                    sels.extend_from_slice(&0u32.to_le_bytes());
+                    sels.extend_from_slice(&0.0f32.to_le_bytes());
+                }
+            }
+        }
+        let mut hidden_bytes = Vec::with_capacity(gpu.d_model * 4);
+        for v in &hidden {
+            hidden_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        gpu.rt.write_buffer_bytes(&gpu.sel_buf, &sels);
+        gpu.rt.write_buffer_bytes(&gpu.hidden_buf, &hidden_bytes);
+        let params = SortParams {
+            w: 1,
+            topk: u32::try_from(gpu.top_k).unwrap_or(u32::MAX),
+            n_experts: u32::try_from(gpu.n_experts).unwrap_or(u32::MAX),
+            shared: u32::try_from(gpu.n_experts).unwrap_or(u32::MAX),
+        };
+        let frame = IterationFrame::from_params(
+            u32::try_from(value - 1).unwrap_or(u32::MAX),
+            0,
+            &params,
+            gpu.top_k,
+            value,
+        );
+        gpu.two_cb.write_frame(&frame).map_err(|e| e.to_string())?;
+        // §6.2: the T1 gap thread signals E after the staging is done.
+        self.threads.gap_signal(value)?;
+        gpu.two_cb
+            .submit_iteration(value)
+            .map_err(|e| e.to_string())?;
+        if !gpu.two_cb.wait_iteration(value, 1_000) {
+            return Err("two-cb iteration timed out (wedged GPU?)".to_string());
+        }
+        let unique = gpu.rt.read_u32s(&gpu.summary_buf, 1)[0];
+        let unique = usize::try_from(unique).unwrap_or(0);
+        let session = self
+            .sessions
+            .get_mut(&sid)
+            .ok_or("generate: session gone")?;
+        // §7.4 m_est: EMA of the observed unique-expert count (α = 0.3,
+        // the same constants the controller's trace measurement uses).
+        session.m_est = if session.gpu_iterations == 0 {
+            unique as f32
+        } else {
+            0.7 * session.m_est + 0.3 * unique as f32
+        };
+        session.gpu_iterations += 1;
+        Ok(())
+    }
+
     /// Serve one control connection until EOF, error, or Shutdown.
     /// Returns true when a Shutdown frame was honoured.
     ///
@@ -890,6 +1211,22 @@ impl Daemon {
                 }
                 dfa_state = session.dfa_state;
             }
+            // §6 two-CB iteration (macOS + device): stage the token's
+            // real routing selections, signal E via T1, submit the
+            // static ICBs, fold the GPU's unique-expert count into the
+            // §7.4 m_est EMA. Any failure latches the loop off for the
+            // daemon's lifetime (fail-open; the CPU path continues).
+            #[cfg(target_os = "macos")]
+            if self.gpu.is_some() {
+                let mut gpu = self.gpu.take();
+                if let Some(loop_) = gpu.as_mut() {
+                    if self.drive_gpu_iteration(sid, loop_).is_err() {
+                        gpu = None;
+                        self.gpu_errors += 1;
+                    }
+                }
+                self.gpu = gpu;
+            }
             batch.push(token);
             generated += 1;
             if batch.len() == 8 {
@@ -1030,6 +1367,8 @@ impl Daemon {
             dfa_state: src.dfa_state,
             grammar_id: src.grammar_id,
             last_hidden: src.last_hidden.clone(),
+            m_est: src.m_est,
+            gpu_iterations: src.gpu_iterations,
         });
         if let Some(session) = cloned {
             self.sessions.insert(fork.dst, session);
