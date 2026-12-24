@@ -9,11 +9,11 @@
 //! stay token-exact against the standalone CPU forward (Axiom 5), GPU
 //! attached or not.
 //!
-//! The loop requires an all-GDN geometry (the in-ICB QSA blocks are the
-//! next slice): the stack tests run a GDN-only config, and a hybrid
-//! config must come out *detached* with zero GPU iterations and zero
-//! errors — the fail-open contract — while still committing the exact
-//! forward tokens.
+//! The loop carries **hybrid geometries** (the §5.5 QSA blocks are in
+//! the ICBs): a hybrid config attaches exactly like the GDN-only stack
+//! on a device host and drives the full mixed stack per committed
+//! token — while still committing the exact forward tokens (the
+//! fail-open contract keeps any GPU failure off the committed path).
 //!
 //! Without a Metal device (this sandbox, Ubuntu CI) the daemon serves
 //! the CPU forward path only (`gpu_attached() == false`, zero GPU
@@ -135,12 +135,13 @@ fn row3_daemon_two_cb_fail_open_matches_forward() {
     }
 }
 
-/// A hybrid geometry (QSA layers in the stack) must come out detached —
-/// the in-ICB QSA blocks are the next slice — with the fail-open
-/// contract intact: zero GPU iterations, zero errors, and the exact
-/// forward tokens.
+/// A hybrid geometry (QSA layers in the stack) attaches like the
+/// GDN-only stack: the §5.5 QSA blocks are inside the ICBs. Off a
+/// device host the loop is trivially detached and the committed tokens
+/// stay the exact forward's; on a device host the loop drives
+/// iterations and the `m_est` EMA observes the real per-layer `U`.
 #[test]
-fn row3_daemon_hybrid_config_stays_detached_and_forward_exact() {
+fn row3_daemon_hybrid_config_attaches_and_stays_forward_exact() {
     let config = ModelConfig::for_test(); // QSA layer at index 3
     let prefix = [1u32, 2, 3, 4, 5];
     let n = 8;
@@ -150,16 +151,20 @@ fn row3_daemon_hybrid_config_stays_detached_and_forward_exact() {
         committed, expected,
         "hybrid geometry: tokens must still match the standalone forward"
     );
-    assert!(
-        !daemon_attached(&config),
-        "a QSA-bearing stack must not attach the decode-stack loop"
-    );
-    assert_eq!(
-        gpu_iters, 0,
-        "no GPU iterations for a partial-stack geometry"
-    );
-    assert_eq!(gpu_errors, 0, "detach is not an error");
-    assert_eq!(m_est, Some(0.0), "untouched m_est");
+    if !config_has_device() {
+        assert!(
+            !daemon_attached(&config),
+            "no Metal device host must not claim an attached GPU loop"
+        );
+    }
+    assert_eq!(gpu_errors, 0, "fail-open must never surface as errors here");
+    if gpu_iters == 0 {
+        assert_eq!(m_est, Some(0.0), "no GPU iterations → untouched m_est");
+    } else {
+        // macOS CI with a device: the loop attached, drove the full
+        // hybrid stack per committed token, and `m_est` moved off zero.
+        assert!(m_est.unwrap_or(0.0) > 0.0, "m_est must observe real U");
+    }
 }
 
 /// Off macOS the loop is trivially detached (no Metal device exists).
