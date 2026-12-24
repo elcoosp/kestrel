@@ -21,3 +21,7 @@ workspace = true
 [[bench]]
 name = "two_cb_encode"
 harness = false
+
+[[bench]]
+name = "stack_encode"
+harness = false
