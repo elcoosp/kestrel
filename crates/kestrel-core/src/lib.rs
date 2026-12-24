@@ -21,12 +21,12 @@ pub use controller::{
     route_select_sort, w_cap_decision,
 };
 pub use forward::{
-    AttnWeights, ForwardError, ForwardState, GdnLayerWeights, LayerWeights, Matrix, MoEWeights,
-    ModelWeights, QsaLayerWeights, RoutingEvent, RoutingTraceRecorder, rmsnorm,
+    AttnWeights, ForwardCapture, ForwardError, ForwardState, GdnLayerWeights, LayerWeights, Matrix,
+    MoEWeights, ModelWeights, QsaLayerWeights, RoutingEvent, RoutingTraceRecorder, rmsnorm,
 };
 pub use gdn::{DeferredGdn, GdnGeom, GdnInput, delta_rule_step, prefill_chunk};
-pub use kv::{PagedKv, dequantize_q8a32, quantize_q8a32};
-pub use persist::{PersistError, load_snapshot, save_snapshot, snapshot_key};
+pub use kv::{KvPageBytes, PagedKv, dequantize_q8a32, quantize_q8a32};
+pub use persist::{LoadedSnapshot, PersistError, load_snapshot, save_snapshot, snapshot_key};
 
 /// Reference to pending replay state for GDN rollback (§8.3).
 ///
