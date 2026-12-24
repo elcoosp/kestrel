@@ -277,3 +277,55 @@ kernel void sample_mask(device float* logits [[buffer(0)]],
         logits[i] = -INFINITY;
     }
 }
+
+// ---- §5.3 route_select_sort (Days 9–12 slice 2) ----
+
+struct SortParams { uint w; uint topk; uint n_experts; uint shared; };
+struct RouteSel   { uint expert; uint node; float weight; };
+struct RouteMember{ uint node; float weight; };
+
+// Expert-major counting sort (§5.3, errata E6): the (node, expert)
+// pairs staged node-major are re-grouped so every expert appears
+// exactly once as a group — each expert's tiles stream once — with
+// members in node order (deterministic, no float atomics) and the
+// shared expert always in the extra slot n_experts ("same dispatch, no
+// extra launch"). One thread per expert slot inside a single
+// threadgroup (the plan's "1 × 256" grid); the unique-expert union U
+// is reduced in-kernel after a threadgroup barrier. The grid is
+// max-size and early-exits by the argument-buffer-driven params (w
+// varies per iteration; the ICB is never re-encoded, §5.1).
+kernel void route_select_sort(device const RouteSel* sels [[buffer(0)]],
+                              device RouteMember* rows [[buffer(1)]],
+                              device uint* counts [[buffer(2)]],
+                              device uint* summary [[buffer(3)]],
+                              constant SortParams& p [[buffer(4)]],
+                              uint e [[thread_position_in_threadgroup]]) {
+    uint c = 0;
+    if (e < p.n_experts) {
+        for (uint n = 0; n < p.w; ++n) {
+            device const RouteSel* node_sels = sels + n * p.topk;
+            for (uint k = 0; k < p.topk; ++k) {
+                if (node_sels[k].expert == e) {
+                    rows[e * p.w + c] = RouteMember{node_sels[k].node, node_sels[k].weight};
+                    ++c;
+                }
+            }
+        }
+        counts[e] = c;
+    } else if (e == p.n_experts && p.shared != 0xFFFFFFFFu) {
+        for (uint n = 0; n < p.w; ++n) {
+            rows[p.n_experts * p.w + n] = RouteMember{n, 1.0f};
+        }
+        counts[p.n_experts] = p.w;
+    } else {
+        counts[p.n_experts] = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e == 0) {
+        uint u = 0;
+        for (uint i = 0; i < p.n_experts; ++i) {
+            u += (counts[i] > 0u) ? 1u : 0u;
+        }
+        summary[0] = u;
+    }
+}
