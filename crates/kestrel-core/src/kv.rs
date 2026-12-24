@@ -10,7 +10,6 @@ use crate::config::ModelConfig;
 ///
 /// # Panics
 /// Panics if `out_q.len() != src.len()` or the scale slice length is wrong.
-#[allow(clippy::cast_possible_truncation)] // value clamped to [-127, 127]
 pub fn quantize_q8a32(src: &[f32], out_q: &mut [i8], out_scales: &mut [f32]) {
     assert_eq!(out_q.len(), src.len());
     assert_eq!(out_scales.len(), src.len().div_ceil(32));
@@ -280,7 +279,6 @@ impl PagedKv {
                 *m += x;
             }
         }
-        #[allow(clippy::cast_precision_loss)] // counts are small (page-local)
         let count_f = count as f32;
         for m in &mut mean {
             *m /= count_f;
@@ -316,7 +314,6 @@ impl PagedKv {
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_precision_loss)]
 mod tests {
     use super::*;
 

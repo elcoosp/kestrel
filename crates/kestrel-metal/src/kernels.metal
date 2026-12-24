@@ -4,32 +4,70 @@ using namespace metal;
 
 struct GemvParams { uint rows; uint cols; uint padded_cols; };
 
-static inline float2 load_half2(constant const uchar* p, uint off) {
-    half2 v = *reinterpret_cast<constant const half2*>(p + off);
-    return float2(v[0], v[1]);
+// Q4A64 GEMV over plane-split T8×256 tiles (§4.2, §5.2): one 32-lane
+// simdgroup per 8-row stripe; lane l owns row r = l>>2 and the 64-column
+// group s = l&3. The lane's 32 nibble bytes are read as two 16 B vector
+// loads (coalesced 512 B simdgroup transactions); per tile it accumulates
+// d·Σ(q·x) + m·Σx with the m-term hoisted onto a precomputed Σx, and the
+// four s-lanes of a row reduce with the fixed xor-1/xor-2 tree that keeps
+// the reduction order batch-invariant. The kernel matches
+// cpu_ref::gemv_q4a64_lanes_cpu exactly (same order) and
+// gemv_q4a64_cpu/gemv_tiled up to f32 reassociation.
+static inline float dot8(uint v, uint k0, uint koff, threadgroup const float* xs) {
+    // bytes koff..koff+3 of lane l's chunk: low nibbles are weights
+    // k0+koff+t, high nibbles k0+koff+16+t (§4.2 plane ordering).
+    return float(v & 0xFu)         * xs[k0 + koff]      + float((v >> 4) & 0xFu)  * xs[k0 + koff + 16]
+         + float((v >> 8) & 0xFu)  * xs[k0 + koff + 1]  + float((v >> 12) & 0xFu) * xs[k0 + koff + 17]
+         + float((v >> 16) & 0xFu) * xs[k0 + koff + 2]  + float((v >> 20) & 0xFu) * xs[k0 + koff + 18]
+         + float((v >> 24) & 0xFu) * xs[k0 + koff + 3]  + float((v >> 28) & 0xFu) * xs[k0 + koff + 19];
 }
 
-// Q4A64 GEMV: one thread per output row; on-the-fly dequantization.
 kernel void gemv_q4a64(device const uchar* W [[buffer(0)]],
                        device const float* x [[buffer(1)]],
                        device float* y [[buffer(2)]],
                        constant GemvParams& p [[buffer(3)]],
-                       uint r [[thread_position_in_grid]]) {
-    if (r >= p.rows) return;
-    uint tiles_per_row = p.padded_cols / 256;
+                       uint tg [[threadgroup_position_in_grid]],
+                       uint lane [[thread_position_in_threadgroup]]) {
+    const uint stripe = tg;                    // one 8-row stripe per threadgroup
+    const uint r = lane >> 2;                  // row within the stripe
+    const uint s = lane & 3;                   // 64-column group within the tile
+    const uint row = stripe * 8u + r;
+    const uint tiles_per_row = p.padded_cols / 256u;
+    threadgroup float xs[256];
     float acc = 0.0f;
-    for (uint k = 0; k < p.cols; k++) {
-        uint tile = (r / 8) * tiles_per_row + (k / 256);
-        uint base = tile * 1152;
-        uint lr = r % 8;
-        uint lk = k % 256;
-        uchar byte = W[base + lr * 128 + lk / 2];
-        uint code = (lk % 2 == 0) ? (byte & 0x0Fu) : (byte >> 4);
-        float2 dm = load_half2(reinterpret_cast<constant const uchar*>(W), base + 1024 + (lr * 4 + lk / 64) * 4);
-        float w = dm.x * float(code) + dm.y;
-        acc += w * x[k];
+    for (uint kt = 0u; kt < tiles_per_row; kt++) {
+        // Stage this tile's 256-wide input chunk once per threadgroup;
+        // columns beyond cols read as 0 (matches the zero-padded tiles).
+        for (uint i = lane; i < 256u; i += 32u) {
+            const uint k = kt * 256u + i;
+            xs[i] = (k < p.cols) ? x[k] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint tile = stripe * tiles_per_row + kt;
+        const uint base = tile * 1152u;
+        // Two coalesced 16 B loads: the lane's whole 64-weight slice.
+        const uint4 c0 = *reinterpret_cast<device const uint4*>(W + base + 16u * lane);
+        const uint4 c1 = *reinterpret_cast<device const uint4*>(W + base + 512u + 16u * lane);
+        const half2 dm = *reinterpret_cast<device const half2*>(W + base + 1024u + (r * 4u + s) * 4u);
+        const uint k0 = s * 64u;
+        float qsum = dot8(c0.x, k0, 0u, xs) + dot8(c0.y, k0, 4u, xs)
+                   + dot8(c0.z, k0, 8u, xs) + dot8(c0.w, k0, 12u, xs)
+                   + dot8(c1.x, k0, 32u, xs) + dot8(c1.y, k0, 36u, xs)
+                   + dot8(c1.z, k0, 40u, xs) + dot8(c1.w, k0, 44u, xs);
+        float xsum = 0.0f;
+        for (uint j = 0u; j < 64u; j++) {
+            xsum += xs[k0 + j];
+        }
+        acc += float(dm[0]) * qsum + float(dm[1]) * xsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    y[r] = acc;
+    // Fixed-order 4-lane tree over s: every window shape reduces
+    // identically (batch-invariance, §5.2).
+    acc += simd_shuffle_xor(acc, 1u);
+    acc += simd_shuffle_xor(acc, 2u);
+    if (s == 0u && row < p.rows) {
+        y[row] = acc;
+    }
 }
 
 struct MatParams { uint rows; uint cols; };

@@ -466,11 +466,12 @@ impl BpeTokenizer {
         let mut max_id = 0u32;
         let mut specials = Vec::new();
         for (token, id) in &parsed {
-            let id = id
+            let id64 = id
                 .as_u64()
                 .ok_or_else(|| BpeError::InvalidVocab(format!("non-integer id for {token:?}")))?;
-            #[allow(clippy::cast_possible_truncation)]
-            let id = id as u32;
+            let id = u32::try_from(id64).map_err(|_| {
+                BpeError::InvalidVocab(format!("id {id64} exceeds u32 for {token:?}"))
+            })?;
             if vocab.insert(token.clone(), id).is_some() {
                 return Err(BpeError::InvalidVocab(format!("duplicate token {token:?}")));
             }
@@ -530,12 +531,11 @@ impl BpeTokenizer {
         while !rest.is_empty() {
             let mut best: Option<(usize, usize)> = None; // (at, len)
             for sp in &self.specials {
-                if let Some(at) = rest.find(sp.as_str()) {
-                    if best
+                if let Some(at) = rest.find(sp.as_str())
+                    && best
                         .is_none_or(|(b_at, b_len)| at < b_at || (at == b_at && sp.len() > b_len))
-                    {
-                        best = Some((at, sp.len()));
-                    }
+                {
+                    best = Some((at, sp.len()));
                 }
             }
             match best {
@@ -666,10 +666,10 @@ impl BpeTokenizer {
             let mut best: Option<(u32, usize)> = None; // (rank, index)
             for w in symbols.windows(2).enumerate() {
                 let (i, pair) = w;
-                if let Some(&rank) = self.ranks.get(&(pair[0].0.clone(), pair[1].0.clone())) {
-                    if best.is_none_or(|(br, _)| rank < br) {
-                        best = Some((rank, i));
-                    }
+                if let Some(&rank) = self.ranks.get(&(pair[0].0.clone(), pair[1].0.clone()))
+                    && best.is_none_or(|(br, _)| rank < br)
+                {
+                    best = Some((rank, i));
                 }
             }
             let Some((_, i)) = best else { break };

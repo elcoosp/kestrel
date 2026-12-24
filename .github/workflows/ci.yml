@@ -31,6 +31,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.88
       - name: Test on MSRV
         run: cargo test --workspace --locked
+
+  macos:
+    # The plan targets Apple Silicon (`docs/ARCHITECTURE.md`); only this
+    # job compiles the `#[cfg(target_os = "macos")]` half of
+    # kestrel-metal (objc2-Metal runtime, no-copy section loading,
+    # residency sets) and runs the GPU tests, which skip gracefully on
+    # deviceless runners and execute on real Apple hardware. The
+    # §12 Days 1–3 GEMV bandwidth gate is reported by the row1_gemv
+    # bench there.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy (macOS cfg paths)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test (GPU tests run when a device exists, else skip)
+        run: cargo test --workspace --locked
+      - name: Row 1 GEMV gate bench
+        run: cargo test -p kestreld --bench row1_gemv --locked

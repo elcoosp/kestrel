@@ -446,9 +446,9 @@ pub unsafe extern "C" fn kestrel_client_generate(
             unsafe {
                 std::ptr::copy_nonoverlapping(tokens.as_ptr(), out_tokens, n);
             }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             {
-                n as c_int
+                // `n <= cap` is bounded well below `c_int::MAX`.
+                c_int::try_from(n).unwrap_or(c_int::MAX)
             }
         }
         Err(_) => -1,
@@ -789,8 +789,12 @@ pub mod client {
                 );
             }
             let flags = if final_ { APPEND_FINAL } else { APPEND_STREAM };
-            #[allow(clippy::cast_possible_truncation)]
-            let frame = Append::new(sid, self.arena_off as u64, tokens.len() as u32, flags);
+            let frame = Append::new(
+                sid,
+                u64::try_from(self.arena_off).unwrap_or(u64::MAX),
+                u32::try_from(tokens.len()).unwrap_or(u32::MAX),
+                flags,
+            );
             self.arena_off = end;
             self.write_frame(&frame)
         }
@@ -801,7 +805,6 @@ pub mod client {
         /// # Errors
         /// Timeout (10 s) waiting on the ring, or daemon `Error` frames
         /// surfaced as `Other` if the stream closes mid-generation.
-        #[allow(clippy::cast_ptr_alignment)] // ring regions are 128 B-aligned (offsets + 512 B header)
         pub fn generate(
             &mut self,
             sid: u64,
@@ -981,7 +984,6 @@ pub mod client {
         ///
         /// # Errors
         /// `WouldBlock` when the ring is full.
-        #[allow(clippy::cast_ptr_alignment)] // ring regions are 128 B-aligned (offsets + 512 B header)
         pub fn push_a2e(&mut self, slot: A2eSlot) -> io::Result<()> {
             let header_ptr = self
                 .shm

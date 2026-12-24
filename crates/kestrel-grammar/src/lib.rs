@@ -394,9 +394,10 @@ impl TokenDfa {
     pub fn flat_transitions(&self) -> Vec<(u32, u32, u32)> {
         let mut out = Vec::new();
         for (from, row) in self.transitions.iter().enumerate() {
+            let from = u32::try_from(from).unwrap_or(u32::MAX);
             for &(token, to) in row {
-                #[allow(clippy::cast_possible_truncation)]
-                out.push((from as u32, token, to as u32));
+                let to = u32::try_from(to).unwrap_or(u32::MAX);
+                out.push((from, token, to));
             }
         }
         out

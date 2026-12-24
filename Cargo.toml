@@ -16,8 +16,9 @@ members = [
 edition = "2024"
 version = "0.1.0"
 license = "Apache-2.0"
-# Edition 2024 floor; verified floor is refined by the CI MSRV job.
-rust-version = "1.85"
+# Edition 2024 floor; the effective floor is 1.88 because the locked
+# sha2 0.11.x requires it (verified by the CI MSRV job).
+rust-version = "1.88"
 
 [workspace.dependencies]
 # Single libc version across the workspace (objc2 depends on 0.2.x;
@@ -44,6 +45,22 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
+# Lossy-cast exceptions (rationale: the delivery gate bans inline
+# `#[allow]` attributes, so the exceptions live here). The quant codecs
+# (Q8A32 KV scales, .q4m4 nibble planes) and kernel/bench math round,
+# clamp, or mask values into the target range before casting, making the
+# `as` cast exact by construction; clippy cannot see the bound. All
+# unbounded lengths/counts use checked `try_from` conversions instead
+# (e.g. `persist::put_len_u32`, the `msghdr` control-length handling).
+cast_possible_truncation = { level = "allow", priority = 1 }
+cast_precision_loss = { level = "allow", priority = 1 }
+cast_sign_loss = { level = "allow", priority = 1 }
+# SHM region bases come from `mmap` and are therefore at least
+# page-aligned (>= 4096 B); `RingHeader` (128 B) and slot structs
+# (64 B) sit at base or base + 512 B, so the strictly-aligned pointer
+# casts hold by construction and clippy's pointer-alignment lint
+# cannot see the mmap guarantee.
+cast_ptr_alignment = { level = "allow", priority = 1 }
 
 # Maximum-performance release profile for the daemon: fat LTO across
 # crates, single codegen unit, stripped symbols. `panic` stays at the

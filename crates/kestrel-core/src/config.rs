@@ -151,10 +151,10 @@ impl ModelConfig {
         if self.d_model == 0 || self.vocab == 0 || self.gdn_head_dim == 0 {
             return bad("d_model/vocab/gdn_head_dim must be non-zero");
         }
-        if self.gdn_v_heads % self.gdn_qk_heads.max(1) != 0 {
+        if !self.gdn_v_heads.is_multiple_of(self.gdn_qk_heads.max(1)) {
             return bad("gdn_v_heads must be a multiple of gdn_qk_heads");
         }
-        if self.qsa_heads % self.qsa_kv_heads.max(1) != 0 {
+        if !self.qsa_heads.is_multiple_of(self.qsa_kv_heads.max(1)) {
             return bad("qsa_heads must be a multiple of qsa_kv_heads");
         }
         if self.top_k == 0 || self.top_k > self.n_experts {
@@ -243,8 +243,8 @@ impl ModelConfig {
         put64(40, self.gdn_v_heads as u64);
         put64(48, self.gdn_qk_heads as u64);
         put64(56, self.gdn_head_dim as u64);
-        // rope_theta stored as f64 bits for exact round-trip.
-        put64(64, f64::from(self.rope_theta).to_bits());
+        // rope_theta stored as native f32 bits for exact round-trip.
+        put64(64, u64::from(self.rope_theta.to_bits()));
         put64(72, self.vocab as u64);
         put64(80, self.engram_rows as u64);
         put64(88, self.engram_dim as u64);
@@ -273,8 +273,9 @@ impl ModelConfig {
             usize::try_from(u64::from_le_bytes(b[off..off + 8].try_into().unwrap()))
                 .unwrap_or(usize::MAX)
         };
-        #[allow(clippy::cast_possible_truncation)]
-        let rope_theta = f64::from_bits(u64::from_le_bytes(b[64..72].try_into().unwrap())) as f32;
+        let rope_theta = f32::from_bits(
+            u32::try_from(u64::from_le_bytes(b[64..72].try_into().unwrap())).unwrap_or(0),
+        );
         Self {
             d_model: get(0),
             n_layers: get(8),

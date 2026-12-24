@@ -120,7 +120,6 @@ impl NgramIndex {
                 break;
             }
             let entry = self.buffer[slot];
-            #[allow(clippy::cast_possible_truncation)]
             let stored_key = (entry >> 32) as u32;
             if stored_key == key {
                 results.push((entry & 0xFFFF_FFFF) as u32);
@@ -147,14 +146,12 @@ impl NgramIndex {
     fn hash_token_seq(&self, token_seq: &[u32]) -> u32 {
         let mut h: u32 = 0;
         for (i, &token) in token_seq.iter().enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
-            let n = i as u32;
+            let n = u32::try_from(i).unwrap_or(u32::MAX);
             h ^= token.wrapping_mul(0x9e37_79b9u32.wrapping_add(n));
         }
         for (i, &salt) in self.head_salts.iter().enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
-            let n = i as u32;
-            h ^= salt.wrapping_mul(n + 1);
+            let n = u32::try_from(i).unwrap_or(u32::MAX);
+            h ^= salt.wrapping_mul(n.saturating_add(1));
         }
         h
     }
@@ -175,7 +172,6 @@ impl NgramIndex {
                 self.occupied[slot] = true;
                 return Ok(());
             }
-            #[allow(clippy::cast_possible_truncation)]
             let stored_key = (self.buffer[slot] >> 32) as u32;
             if stored_key == key {
                 self.buffer[slot] = (u64::from(key) << 32) | u64::from(position);
@@ -248,8 +244,7 @@ impl Tier1Index {
             slot_count.is_power_of_two(),
             "Tier1Index slot_count must be a power of two, got {slot_count}"
         );
-        #[allow(clippy::cast_possible_truncation)]
-        let mask = (slot_count - 1) as u32;
+        let mask = u32::try_from(slot_count - 1).unwrap_or(u32::MAX);
         Self {
             keys: vec![0; slot_count],
             positions: vec![0; slot_count],
@@ -294,8 +289,7 @@ impl Tier1Index {
     fn hash_token_seq(four_gram: &[u32]) -> u32 {
         let mut h: u32 = 0;
         for (i, &token) in four_gram.iter().enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
-            let n = i as u32;
+            let n = u32::try_from(i).unwrap_or(u32::MAX);
             h ^= token.wrapping_mul(0x9e37_79b9u32.wrapping_add(n));
         }
         h
@@ -510,6 +504,10 @@ pub fn create_and_unlink_named(region: &str) -> Result<ShmSet, io::Error> {
 /// unlinked immediately, so the fd is the only handle: the caller owns
 /// it and must close it when done passing/sharing.
 ///
+/// # Panics
+/// The `TOTAL_SHM_BYTES` → `i64` conversion is a compile-time constant
+/// far below `i64::MAX`; its `expect` is unreachable.
+///
 /// # Errors
 /// As [`create_and_unlink_named`].
 pub fn create_and_unlink_named_with_fd(
@@ -525,14 +523,18 @@ pub fn create_and_unlink_named_with_fd(
         libc::shm_open(
             name.as_ptr(),
             libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-            u32::from(libc::S_IRUSR) | u32::from(libc::S_IWUSR),
+            libc::S_IRUSR | libc::S_IWUSR,
         )
     };
     if shm_fd < 0 {
         return Err(step_err("shm_open", &name));
     }
-    #[allow(clippy::cast_possible_wrap)]
-    let rc = unsafe { libc::ftruncate(shm_fd, TOTAL_SHM_BYTES as i64) };
+    let rc = unsafe {
+        libc::ftruncate(
+            shm_fd,
+            i64::try_from(TOTAL_SHM_BYTES).expect("shm length fits i64"),
+        )
+    };
     if rc != 0 {
         let err = step_err("ftruncate", &name);
         unsafe {
@@ -618,17 +620,24 @@ pub fn send_fd(sock_fd: std::os::raw::c_int, fd_to_send: std::os::raw::c_int) ->
         iov_base: payload.as_mut_ptr().cast::<libc::c_void>(),
         iov_len: payload.len(),
     };
-    let ctrl_len = unsafe {
-        libc::CMSG_SPACE(u32::try_from(core::mem::size_of::<c_int>()).unwrap_or(u32::MAX))
-    } as usize;
-    let mut ctrl = vec![0u8; ctrl_len];
+    let payload_len = u32::try_from(core::mem::size_of::<c_int>()).unwrap_or(u32::MAX);
+    // CMSG_SPACE/CMSG_LEN return c_uint; the msghdr/cmsg_len fields are
+    // c_uint on macOS and size_t on Linux, so keep the lengths in u32
+    // and widen only where the target field is size_t.
+    let ctrl_len: u32 = unsafe { libc::CMSG_SPACE(payload_len) };
+    let mut ctrl = vec![0u8; ctrl_len as usize];
     let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
     msg.msg_iov = std::ptr::addr_of_mut!(iov);
     msg.msg_iovlen = 1;
     msg.msg_control = ctrl.as_mut_ptr().cast::<libc::c_void>();
-    #[allow(clippy::cast_possible_truncation)]
+    #[cfg(target_os = "macos")]
     {
-        msg.msg_controllen = ctrl_len as u32;
+        msg.msg_controllen = ctrl_len;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // u32 → usize widens; cannot truncate on any supported target.
+        msg.msg_controllen = ctrl_len as usize;
     }
     let cmsg = unsafe { libc::CMSG_FIRSTHDR(std::ptr::addr_of!(msg).cast_mut()) };
     if cmsg.is_null() {
@@ -637,8 +646,14 @@ pub fn send_fd(sock_fd: std::os::raw::c_int, fd_to_send: std::os::raw::c_int) ->
     unsafe {
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len =
-            libc::CMSG_LEN(u32::try_from(core::mem::size_of::<c_int>()).unwrap_or(u32::MAX));
+        #[cfg(target_os = "macos")]
+        {
+            (*cmsg).cmsg_len = libc::CMSG_LEN(payload_len);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            (*cmsg).cmsg_len = libc::CMSG_LEN(payload_len) as usize;
+        }
         let data = libc::CMSG_DATA(cmsg);
         let fd_bytes = fd_to_send.to_ne_bytes();
         std::ptr::copy_nonoverlapping(fd_bytes.as_ptr(), data.cast::<u8>(), fd_bytes.len());
@@ -667,17 +682,20 @@ pub fn recv_fd(sock_fd: std::os::raw::c_int) -> io::Result<std::os::raw::c_int> 
         iov_base: payload.as_mut_ptr().cast::<libc::c_void>(),
         iov_len: payload.len(),
     };
-    let ctrl_len = unsafe {
-        libc::CMSG_SPACE(u32::try_from(core::mem::size_of::<c_int>()).unwrap_or(u32::MAX))
-    } as usize;
-    let mut ctrl = vec![0u8; ctrl_len];
+    let payload_len = u32::try_from(core::mem::size_of::<c_int>()).unwrap_or(u32::MAX);
+    let ctrl_len: u32 = unsafe { libc::CMSG_SPACE(payload_len) };
+    let mut ctrl = vec![0u8; ctrl_len as usize];
     let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
     msg.msg_iov = std::ptr::addr_of_mut!(iov);
     msg.msg_iovlen = 1;
     msg.msg_control = ctrl.as_mut_ptr().cast::<libc::c_void>();
-    #[allow(clippy::cast_possible_truncation)]
+    #[cfg(target_os = "macos")]
     {
-        msg.msg_controllen = ctrl_len as u32;
+        msg.msg_controllen = ctrl_len;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        msg.msg_controllen = ctrl_len as usize;
     }
     loop {
         let n = unsafe { libc::recvmsg(sock_fd, std::ptr::addr_of_mut!(msg), 0) };
@@ -732,8 +750,7 @@ fn write_all_fd(fd: std::os::raw::c_int, mut buf: &[u8]) -> io::Result<()> {
                 "write returned 0 bytes",
             ));
         }
-        #[allow(clippy::cast_sign_loss)]
-        let written = n as usize;
+        let written = usize::try_from(n).unwrap_or(0);
         buf = &buf[written.min(buf.len())..];
     }
     Ok(())
@@ -762,8 +779,7 @@ fn read_exact_fd(fd: std::os::raw::c_int, buf: &mut [u8]) -> io::Result<()> {
                 "peer closed connection mid-frame",
             ));
         }
-        #[allow(clippy::cast_sign_loss)]
-        let read = n as usize;
+        let read = usize::try_from(n).unwrap_or(0);
         filled += read.min(buf.len() - filled);
     }
     Ok(())

@@ -3,6 +3,8 @@
 //! `SafeTensors` import/export. Pure Rust; dequantization is the CPU
 //! reference the Metal kernels must match.
 
+pub mod loader;
+
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,15 +121,10 @@ impl From<std::io::Error> for ConversionError {
 /// f32 → f16 bits (round-to-nearest-even, flushes subnormals toward zero
 /// beyond the smallest normal — scales in this crate are normal-range).
 #[must_use]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss
-)]
 pub fn f32_to_f16(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 112;
+    let exp = i32::try_from((bits >> 23) & 0xff).unwrap_or(0) - 112;
     let mant = bits & 0x7f_ffff;
     if exp >= 31 {
         return sign | 0x7c00; // inf/nan magnitude
@@ -150,7 +147,6 @@ pub fn f32_to_f16(x: f32) -> u16 {
 
 /// f16 bits → f32 (exact).
 #[must_use]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = u32::from(h & 0x8000) << 16;
     let exp = (h >> 10) & 0x1f;
@@ -210,7 +206,24 @@ fn affine_params(chunk: &[f32], levels: f32) -> (f32, f32) {
     ((mx - mn) / levels, mn)
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to [0, max_code]
+/// Byte offset + nibble shift of weight column `k` of row `r` in a Q4
+/// tile's nibble plane, in the §4.2 plane order: lane `l = r·4 + k/64`
+/// owns 64 weights as two 16 B chunks at plane offsets `16·l` (weights
+/// `k%64 ∈ [0,32)`) and `512 + 16·l` (`[32,64)`); within a chunk, byte
+/// `j`'s low nibble is weight `j` and its high nibble weight `j + 16`.
+/// This is the layout the coalesced two-`uint4`-load shader decode and
+/// the lane-model oracle both assume.
+#[must_use]
+fn q4_nibble_slot(r: usize, k: usize) -> (usize, u32) {
+    let l = r * 4 + k / 64;
+    let p = k % 64;
+    if p < 32 {
+        (16 * l + (p % 16), if p < 16 { 0 } else { 4 })
+    } else {
+        (512 + 16 * l + (p % 16), if p < 48 { 0 } else { 4 })
+    }
+}
+
 fn quant_code(x: f32, d: f32, m: f32, max_code: f32) -> u32 {
     if d <= 0.0 {
         return 0;
@@ -223,7 +236,6 @@ fn quant_code(x: f32, d: f32, m: f32, max_code: f32) -> u32 {
 /// # Panics
 /// Panics if `tile.len() != 2048`.
 #[must_use]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // codes/scales clamped in range
 pub fn quantize_tile(tile: &[f32], dtype: Dtype) -> Vec<u8> {
     assert_eq!(tile.len(), 2048, "tile must be 8x256");
     match dtype {
@@ -240,12 +252,8 @@ pub fn quantize_tile(tile: &[f32], dtype: Dtype) -> Vec<u8> {
                     for (i, &x) in chunk.iter().enumerate() {
                         let k = g * group + i;
                         let code = quant_code(x, d, m, 15.0) as u8;
-                        let byte = &mut out[r * 128 + k / 2];
-                        if k % 2 == 0 {
-                            *byte |= code;
-                        } else {
-                            *byte |= code << 4;
-                        }
+                        let (byte, shift) = q4_nibble_slot(r, k);
+                        out[byte] |= code << shift;
                     }
                 }
             }
@@ -333,7 +341,6 @@ pub fn quantize_tile(tile: &[f32], dtype: Dtype) -> Vec<u8> {
 /// # Panics
 /// Panics if `bytes.len() < dtype.tile_bytes()`.
 #[must_use]
-#[allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)] // byte reinterpret; codes < 64 exact in f32
 pub fn dequantize_tile(bytes: &[u8], dtype: Dtype) -> Vec<f32> {
     assert!(bytes.len() >= dtype.tile_bytes(), "tile bytes too short");
     let mut out = vec![0.0f32; 2048];
@@ -346,8 +353,8 @@ pub fn dequantize_tile(bytes: &[u8], dtype: Dtype) -> Vec<f32> {
                     let (d, m) = get_half2(&bytes[1024 + (r * groups_per_row + g) * 4..]);
                     for i in 0..group {
                         let k = g * group + i;
-                        let byte = bytes[r * 128 + k / 2];
-                        let code = if k % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+                        let (byte, shift) = q4_nibble_slot(r, k);
+                        let code = (bytes[byte] >> shift) & 0x0f;
                         out[r * 256 + k] = d * f32::from(code) + m;
                     }
                 }
@@ -362,7 +369,7 @@ pub fn dequantize_tile(bytes: &[u8], dtype: Dtype) -> Vec<f32> {
                     ]));
                     for i in 0..32 {
                         out[r * 256 + g * 32 + i] =
-                            f32::from(bytes[r * 256 + g * 32 + i] as i8) * s;
+                            f32::from(i8::from_le_bytes([bytes[r * 256 + g * 32 + i]])) * s;
                     }
                 }
             }
@@ -539,9 +546,9 @@ pub fn solve_precision(tensors: &[SolverTensor], budget_bytes: usize, turbo: boo
 
 /// File magic: `Q4M4 00 01 00 00`.
 pub const Q4M4_MAGIC: [u8; 8] = [0x51, 0x34, 0x4d, 0x34, 0x00, 0x01, 0x00, 0x00];
-const HEADER_BYTES: usize = 1024;
-const DATA_START: usize = 16_384;
-const DIR_ENTRY: usize = 128;
+pub(crate) const HEADER_BYTES: usize = 1024;
+pub(crate) const DATA_START: usize = 16_384;
+pub(crate) const DIR_ENTRY: usize = 128;
 
 /// SHA-256 of the tensor name, first 8 bytes as directory `name_hash`.
 ///
@@ -598,9 +605,7 @@ pub fn write_q4m4_bytes(config: &kestrel_core::ModelConfig, tensors: &[Q4m4Tenso
     out[0..8].copy_from_slice(&Q4M4_MAGIC);
     out[8..12].copy_from_slice(&1u32.to_le_bytes());
     out[16..48].copy_from_slice(&cfg_hash);
-    #[allow(clippy::cast_possible_truncation)]
     out[48..52].copy_from_slice(&(tensors.len() as u32).to_le_bytes());
-    #[allow(clippy::cast_possible_truncation)]
     out[52..56].copy_from_slice(&(tensors.len() as u32).to_le_bytes());
     out[128..640].copy_from_slice(&config.to_section_bytes());
     for (i, t) in tensors.iter().enumerate() {
@@ -609,12 +614,10 @@ pub fn write_q4m4_bytes(config: &kestrel_core::ModelConfig, tensors: &[Q4m4Tenso
         out[base + 8..base + 12].copy_from_slice(&(t.kind as u32).to_le_bytes());
         out[base + 12..base + 16].copy_from_slice(&(t.dtype as u32).to_le_bytes());
         out[base + 16..base + 20].copy_from_slice(&offsets[i].to_le_bytes());
-        #[allow(clippy::cast_possible_truncation)]
         out[base + 20..base + 28].copy_from_slice(&(t.payload.len() as u64).to_le_bytes());
         out[base + 28..base + 32].copy_from_slice(&t.shape[0].to_le_bytes());
         out[base + 32..base + 36].copy_from_slice(&t.shape[1].to_le_bytes());
         let (pr, pc) = pad_dims(t.shape[0] as usize, t.shape[1] as usize);
-        #[allow(clippy::cast_possible_truncation)]
         {
             out[base + 36..base + 40].copy_from_slice(&(pr as u32).to_le_bytes());
             out[base + 40..base + 44].copy_from_slice(&(pc as u32).to_le_bytes());
@@ -628,7 +631,7 @@ pub fn write_q4m4_bytes(config: &kestrel_core::ModelConfig, tensors: &[Q4m4Tenso
     out
 }
 
-fn kind_from_u32(v: u32) -> Result<TensorKind, ConversionError> {
+pub(crate) fn kind_from_u32(v: u32) -> Result<TensorKind, ConversionError> {
     Ok(match v {
         0 => TensorKind::Dense,
         1 => TensorKind::RoutedExpert,
@@ -831,7 +834,6 @@ pub fn write_safetensors(tensors: &[(String, WeightTensor)]) -> Vec<u8> {
     }
     let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
     let mut out = Vec::new();
-    #[allow(clippy::cast_possible_wrap)]
     out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(&header_bytes);
     out.extend_from_slice(&buffer);
@@ -1003,12 +1005,120 @@ pub fn save_weights(
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_precision_loss)]
 mod tests {
     use super::*;
 
     fn ramp(n: usize) -> Vec<f32> {
         (0..n).map(|i| ((i % 251) as f32 - 125.0) / 37.0).collect()
+    }
+
+    /// Independent f64 affine decode of a stored tile: the reference the
+    /// plan's Days 1–3 exit gate pins ("dequant bit-exact vs f64 ref").
+    /// Decodes raw codes and half-precision scales from the tile bytes
+    /// with no f32 intermediate, so `dequantize_tile` output must equal
+    /// `ref as f32` bit-for-bit.
+    fn f64_dequant_reference(bytes: &[u8], dtype: Dtype) -> Vec<f64> {
+        let mut out = vec![0.0f64; 2048];
+        match dtype {
+            Dtype::Q4A64 | Dtype::Q4A32 => {
+                let group = if dtype == Dtype::Q4A64 { 64 } else { 32 };
+                let groups_per_row = 256 / group;
+                for r in 0..8 {
+                    for g in 0..groups_per_row {
+                        let (d, m) = get_half2(&bytes[1024 + (r * groups_per_row + g) * 4..]);
+                        for i in 0..group {
+                            let k = g * group + i;
+                            let (byte, shift) = q4_nibble_slot(r, k);
+                            let code = u32::from((bytes[byte] >> shift) & 0x0f);
+                            out[r * 256 + k] = f64::from(d) * f64::from(code) + f64::from(m);
+                        }
+                    }
+                }
+            }
+            Dtype::Q8A32 => {
+                for r in 0..8 {
+                    for g in 0..8 {
+                        let s = f16_to_f32(u16::from_le_bytes([
+                            bytes[2048 + (r * 8 + g) * 2],
+                            bytes[2048 + (r * 8 + g) * 2 + 1],
+                        ]));
+                        for i in 0..32 {
+                            let q = i8::from_le_bytes([bytes[r * 256 + g * 32 + i]]);
+                            out[r * 256 + g * 32 + i] = f64::from(q) * f64::from(s);
+                        }
+                    }
+                }
+            }
+            Dtype::Q3A64 => {
+                for r in 0..8 {
+                    for g in 0..4 {
+                        let (d, m) = get_half2(&bytes[768 + (r * 4 + g) * 4..]);
+                        for i in 0..64 {
+                            let w = r * 256 + g * 64 + i;
+                            let lo = u32::from((bytes[w / 4] >> ((w % 4) * 2)) & 3);
+                            let hi = u32::from((bytes[512 + w / 8] >> (w % 8)) & 1);
+                            out[w] = f64::from(d) * f64::from(lo | (hi << 2)) + f64::from(m);
+                        }
+                    }
+                }
+            }
+            Dtype::F16 => {
+                for i in 0..2048 {
+                    out[i] = f64::from(f16_to_f32(u16::from_le_bytes([
+                        bytes[i * 2],
+                        bytes[i * 2 + 1],
+                    ])));
+                }
+            }
+            Dtype::Q6A256 => {
+                for r in 0..8 {
+                    let base = r * 196;
+                    let (d, m) = get_half2(&bytes[base + 192..]);
+                    let mut acc: u64 = 0;
+                    let mut nbits: u32 = 0;
+                    let mut pos = base;
+                    for k in 0..256 {
+                        while nbits < 6 {
+                            acc |= u64::from(bytes[pos]) << nbits;
+                            pos += 1;
+                            nbits += 8;
+                        }
+                        let code = u32::try_from(acc & 0x3f).unwrap_or(63);
+                        acc >>= 6;
+                        nbits -= 6;
+                        out[r * 256 + k] = f64::from(d) * f64::from(code) + f64::from(m);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Plan gate (`docs/ARCHITECTURE.md` §12, Days 1–3): "dequant
+    /// bit-exact vs f64 ref". Every dequantized weight must be the f32
+    /// rounding of the exact affine decode `d·q + m` in f64 — never an
+    /// f32-intermediate approximation of it.
+    #[test]
+    fn dequant_bit_exact_vs_f64_reference() {
+        let tile: Vec<f32> = (0..2048)
+            .map(|i| ((i * 37) % 251) as f32 / 8.0 - 15.0)
+            .collect();
+        for dtype in [
+            Dtype::Q4A64,
+            Dtype::Q4A32,
+            Dtype::Q8A32,
+            Dtype::Q3A64,
+            Dtype::Q6A256,
+            Dtype::F16,
+        ] {
+            let bytes = quantize_tile(&tile, dtype);
+            let refs = f64_dequant_reference(&bytes, dtype);
+            let got = dequantize_tile(&bytes, dtype);
+            for (i, (g, r)) in got.iter().zip(&refs).enumerate() {
+                let exact = *r as f32;
+                assert_eq!(*g, exact, "{dtype:?}[{i}]: {g} vs f64 ref {r}");
+            }
+        }
     }
 
     #[test]

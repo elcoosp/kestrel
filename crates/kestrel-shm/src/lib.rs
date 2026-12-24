@@ -46,7 +46,6 @@ impl Drop for AlignedAlloc {
 }
 
 #[test]
-#[allow(clippy::cast_ptr_alignment)] // AlignedAlloc guarantees 128-byte alignment
 fn test_wrap_around_push_pop() {
     // Power-of-2 SPSC ring: can hold (slot_count - 1) items while
     // distinguishing full from empty. The last slot is reserved as a "full" marker.
@@ -55,7 +54,6 @@ fn test_wrap_around_push_pop() {
     let slot_bytes = u32::try_from(std::mem::size_of::<A2eSlot>()).unwrap();
     let mut buf = AlignedAlloc::new(512 + 4096 * 64);
     let header = unsafe { &mut *buf.as_mut_slice().as_mut_ptr().cast::<RingHeader>() };
-    #[allow(clippy::cast_possible_truncation)]
     {
         header.slot_count = slot_count as u32;
     }
@@ -117,7 +115,6 @@ fn test_wrap_around_push_pop() {
 }
 
 #[test]
-#[allow(clippy::cast_ptr_alignment)] // AlignedAlloc guarantees 128-byte alignment
 fn ring_geometry_clamps_and_checked_rejects() {
     let mut buf = AlignedAlloc::new(512 + 3000 * 64);
     let header = unsafe { &mut *buf.as_mut_slice().as_mut_ptr().cast::<RingHeader>() };

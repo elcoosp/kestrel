@@ -328,8 +328,7 @@ impl Restore {
         let mut buf = [0u8; 104];
         let len = path.len().min(104);
         buf[..len].copy_from_slice(&path[..len]);
-        #[allow(clippy::cast_possible_truncation)]
-        let path_len_val = len as u32;
+        let path_len_val = u32::try_from(len).unwrap_or(u32::MAX);
         Self {
             kind: KIND_RESTORE,
             reserved0: 0,
@@ -468,12 +467,7 @@ impl Error {
         let mut buf = [0u8; 112];
         let len = detail.len().min(112);
         buf[..len].copy_from_slice(&detail[..len]);
-        #[allow(clippy::cast_possible_truncation)]
-        let detail_len = if detail.len() > 112 {
-            112
-        } else {
-            detail.len()
-        } as u32;
+        let detail_len = u32::try_from(detail.len().min(112)).unwrap_or(112);
         Self {
             kind: KIND_ERROR,
             reserved0: 0,

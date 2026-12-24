@@ -15,6 +15,8 @@ pub mod cpu_ref;
 pub mod device;
 
 pub use device::{GpuBuffer, IndirectCommand, MetalError, MetalRuntime};
+#[cfg(target_os = "macos")]
+pub use device::{Q4m4GpuWeights, SectionMapping};
 
 // # GPU Kernel Management
 //

@@ -28,10 +28,10 @@ scope limits instead of silent stubs:
 | `kestrel-tokenizer` | Lexical tokenizer + BPE (`vocab.json`/`merges.txt` loader, u32 ids) | Implemented |
 | `kestrel-core` | `ModelConfig`, GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), `.kpfx` persistence, dense+sparse rollback | Implemented |
 | `kestrel-sdk` | Client API (open/append/generate/grammar/pin/fork/rewind/checkpoint) + C ABI | Implemented |
-| `kestrel-metal` | Real objc2-Metal backend: embedded shaders, buffers, residency sets, indirect command buffers, CPU references | Implemented (ICB executed sequentially; bindings gap documented) |
-| `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers, SafeTensors load/save, precision solver | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
+| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), indirect command buffers, CPU references incl. the GEMV lane model | Implemented (ICB executed sequentially; bindings gap documented) |
+| `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
 | `kestreld` | Serving daemon: control-socket dispatch, T1/T2/T4/T5 worker threads, CPU reference generation | Implemented |
-| `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT) | Implemented |
+| `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s CPU + real-Metal GPU GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT) | Implemented |
 
 ## Build and test
 
@@ -44,7 +44,7 @@ cargo run -p kestreld          # smoke check: creates SHM, prints status, exits
 cargo run -p kestreld -- --ctl /tmp/kestrel.sock   # serve mode (Shutdown frame exits)
 ```
 
-Requires Rust 1.85+ (edition 2024). Release builds use fat LTO
+Requires Rust 1.88+ (edition 2024; the locked `sha2 0.11.x` needs 1.88). Release builds use fat LTO
 (`[profile.release]` in the root `Cargo.toml`); `.cargo/config.toml` sets
 `target-cpu=native` for the build host — delete it for portable builds.
 

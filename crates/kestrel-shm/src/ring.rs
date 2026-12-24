@@ -123,7 +123,6 @@ impl<'a, T: Copy> SpscRing<'a, T> {
     pub fn new(header: &'a RingHeader, slots: &'a mut [T], slot_count: usize) -> Self {
         let usable = slot_count.min(slots.len());
         let sc = pow2_floor(usable);
-        #[allow(clippy::cast_possible_truncation)]
         let sc_u64 = sc as u64;
         SpscRing {
             header,
@@ -154,16 +153,14 @@ impl<'a, T: Copy> SpscRing<'a, T> {
         if slot_count < 2 || slot_count > slots.len() {
             return Err(RingConfigError::TooSmall(slot_count));
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let expected_count = slot_count as u32;
+        let expected_count = u32::try_from(slot_count).unwrap_or(u32::MAX);
         if header.slot_count != expected_count {
             return Err(RingConfigError::HeaderMismatch {
                 expected: expected_count,
                 actual: header.slot_count,
             });
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let expected_bytes = core::mem::size_of::<T>() as u32;
+        let expected_bytes = u32::try_from(core::mem::size_of::<T>()).unwrap_or(u32::MAX);
         if header.slot_bytes != expected_bytes {
             return Err(RingConfigError::HeaderMismatch {
                 expected: expected_bytes,

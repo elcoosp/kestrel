@@ -6,7 +6,6 @@ use std::os::unix::net::UnixListener;
 
 const SOCKET_PATH: &str = "/tmp/kestrel-uds.sock";
 
-#[allow(clippy::cast_ptr_alignment)] // SHM mmap base is page-aligned (>=4096)
 fn main() -> io::Result<()> {
     println!("=== kestrel-shm Server ===\n");
 

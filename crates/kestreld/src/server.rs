@@ -19,11 +19,10 @@ use kestrel_core::{
 };
 use kestrel_grammar::{MaskCache, TokenDfa};
 use kestrel_shm::protocol::{
-    APPEND_STREAM, Append, Checkpoint, DropSnapshot, Error as ErrorFrame, Fork, Generate, Hello,
-    HelloAck, KIND_APPEND, KIND_CANCEL, KIND_CHECKPOINT, KIND_DROP_SNAPSHOT, KIND_ERROR, KIND_FORK,
+    Append, Checkpoint, DropSnapshot, Error as ErrorFrame, Fork, Generate, Hello, HelloAck,
+    KIND_APPEND, KIND_CANCEL, KIND_CHECKPOINT, KIND_DROP_SNAPSHOT, KIND_ERROR, KIND_FORK,
     KIND_GENERATE, KIND_HELLO, KIND_OPEN_SESSION, KIND_PIN_PREFIX, KIND_RESTORE, KIND_REWIND,
-    KIND_SHUTDOWN, KIND_STATS, OpenSession, PinPrefix, PrefixPinned, Restore, Rewind, Shutdown,
-    Stats,
+    KIND_SHUTDOWN, KIND_STATS, OpenSession, PinPrefix, PrefixPinned, Restore, Rewind, Stats,
 };
 use kestrel_shm::ring::{E2aSlot, RingHeader, SpscRing};
 use kestrel_shm::transport::{
@@ -82,7 +81,6 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 /// Deterministic pseudo-embedding from (token, dim, salt) in [-0.1, 0.1].
-#[allow(clippy::cast_precision_loss)] // top-24-bit values are exact in f32
 fn embedding(token: u32, dim: usize, salt: u64) -> Vec<f32> {
     (0..dim)
         .map(|i| {
@@ -153,7 +151,6 @@ struct DaemonThreads {
 }
 
 impl DaemonThreads {
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     fn spawn() -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let heartbeat = Arc::new(AtomicU64::new(0));
@@ -328,7 +325,6 @@ fn ring_slot_count(region_bytes: usize, slot_bytes: usize) -> usize {
     }
 }
 
-#[allow(clippy::cast_ptr_alignment)] // region bases are 128 B-aligned by construction
 fn init_ring(shm: &ShmSet, region: ShmRegion, slot_bytes: usize) -> io::Result<usize> {
     let ptr = shm
         .region_ptr(region)
@@ -339,7 +335,6 @@ fn init_ring(shm: &ShmSet, region: ShmRegion, slot_bytes: usize) -> io::Result<u
         let header = &mut *ptr.cast::<RingHeader>();
         header.head.store(0, Ordering::Relaxed);
         header.tail.store(0, Ordering::Relaxed);
-        #[allow(clippy::cast_possible_truncation)]
         {
             header.slot_count = count as u32;
             header.slot_bytes = slot_bytes as u32;
@@ -361,6 +356,16 @@ impl std::fmt::Debug for Daemon {
             .field("snapshots", &self.snapshots.len())
             .finish_non_exhaustive()
     }
+}
+
+/// What the frame dispatcher wants the connection loop to do next.
+enum Flow {
+    /// Keep serving; the payload is the (possibly updated) current session.
+    Continue(Option<u64>),
+    /// `Shutdown` frame seen — close the socket and stop the listener.
+    Shutdown,
+    /// Protocol error or `Error` frame — end this connection.
+    Close,
 }
 
 impl Daemon {
@@ -534,8 +539,6 @@ impl Daemon {
         stream.write_all(&frame_bytes(&err))
     }
 
-    #[allow(clippy::cast_ptr_alignment)] // region base + 512 B header keep slots 128 B-aligned
-    #[allow(clippy::cast_possible_truncation)] // n_tokens clamped to <= 8 below
     fn push_e2a(
         &mut self,
         tokens: &[u32],
@@ -602,7 +605,6 @@ impl Daemon {
     /// Pick the next token: engram fuse (T2) + grammar mask (T1) +
     /// deterministic embedding scoring. Greedy unless sampler != 0
     /// (Gumbel-max over a splitmix stream seeded from RNG state).
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)] // r small; u in [0,1)
     fn next_token(
         &mut self,
         sid: u64,
@@ -683,7 +685,6 @@ impl Daemon {
     ///
     /// # Errors
     /// I/O errors on the stream (clean EOF ends the connection Ok).
-    #[allow(clippy::too_many_lines, clippy::cast_ptr_alignment)]
     pub fn serve_one_connection(&mut self, mut stream: UnixStream) -> io::Result<bool> {
         let mut buf = [0u8; 128];
         // Hello must be the first frame.
@@ -701,11 +702,11 @@ impl Daemon {
             Self::write_error(&mut stream, 2, "hello proto/cache_line mismatch")?;
             return Ok(false);
         }
-        if let Some(expected) = self.expected_hash {
-            if expected != hello.sdk_model_hash {
-                Self::write_error(&mut stream, 3, "model hash mismatch")?;
-                return Ok(false);
-            }
+        if let Some(expected) = self.expected_hash
+            && expected != hello.sdk_model_hash
+        {
+            Self::write_error(&mut stream, 3, "model hash mismatch")?;
+            return Ok(false);
         }
         let ack = HelloAck::new(
             kestrel_shm::transport::PROTO_HELLO_ACK,
@@ -722,326 +723,423 @@ impl Daemon {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
                 Err(e) => return Err(e),
             }
-            let kind = frame_of::<u32>(&buf);
-            match kind {
-                KIND_OPEN_SESSION => {
-                    let open: OpenSession = frame_of(&buf);
-                    if open.model_hash != [0u8; 32] && open.model_hash != self.config_hash {
-                        Self::write_error(&mut stream, 4, "open_session model hash mismatch")?;
-                        return Ok(false);
-                    }
-                    let sid = if self.restored.is_empty() {
-                        open.sid
-                    } else {
-                        let snap = self.restored.remove(0);
-                        let session = self.session_from_snapshot(&snap);
-                        self.sessions.insert(open.sid, session);
-                        open.sid
-                    };
-                    if !self.sessions.contains_key(&sid) {
-                        self.sessions.insert(sid, Session::new(&self.config));
-                    }
-                    current = Some(sid);
-                }
-                KIND_APPEND => {
-                    let append: Append = frame_of(&buf);
-                    let sid = append.sid;
-                    if !self.sessions.contains_key(&sid) {
-                        Self::write_error(&mut stream, 5, "append: unknown session")?;
-                        continue;
-                    }
-                    let n = append.n as usize;
-                    let off = usize::try_from(append.blob_off).unwrap_or(usize::MAX);
-                    let blob_len = BLOB_BYTES;
-                    if off > blob_len || n > (blob_len - off) / 4 {
-                        Self::write_error(&mut stream, 5, "append: blob range out of bounds")?;
-                        continue;
-                    }
-                    let tokens: Vec<u32> = match self.shm.region_ptr(ShmRegion::Blob) {
-                        Some(base) => (0..n)
-                            .map(|i| {
-                                // SAFETY: bounds-checked against BLOB_BYTES.
-                                let p = unsafe { base.add(off + i * 4) };
-                                u32::from_le_bytes(unsafe {
-                                    std::ptr::read_unaligned(p.cast::<[u8; 4]>())
-                                })
-                            })
-                            .collect(),
-                        None => Vec::new(),
-                    };
-                    for token in tokens {
-                        self.step_token(sid, token);
-                        if let Some(session) = self.sessions.get_mut(&sid) {
-                            session.tokens.push(token);
-                        }
-                    }
-                    current = Some(sid);
-                    let _ = append.flags & APPEND_STREAM;
-                }
-                KIND_GENERATE => {
-                    let generate: Generate = frame_of(&buf);
-                    let sid = generate.sid;
-                    if !self.sessions.contains_key(&sid) {
-                        Self::write_error(&mut stream, 6, "generate: unknown session")?;
-                        continue;
-                    }
-                    let grammar = if generate.grammar_id == 0 {
-                        None
-                    } else if let Some(g) = self.grammars.get(&generate.grammar_id) {
-                        Some(g.clone())
-                    } else {
-                        Self::write_error(&mut stream, 7, "generate: unknown grammar id")?;
-                        continue;
-                    };
-                    if let Some(session) = self.sessions.get_mut(&sid) {
-                        session.grammar_id = generate.grammar_id;
-                    }
-                    let epoch = self.cancel_epoch.load(Ordering::Relaxed);
-                    let mut batch: Vec<u32> = Vec::new();
-                    let mut batch_pos = self
-                        .sessions
-                        .get(&sid)
-                        .map_or(0, |s| u32::try_from(s.tokens.len()).unwrap_or(u32::MAX));
-                    let mut generated = 0u32;
-                    let mut failure: Option<String> = None;
-                    while generated < generate.max_out {
-                        if self.cancel_epoch.load(Ordering::Relaxed) != epoch {
-                            break;
-                        }
-                        let Some(token) = self.next_token(sid, grammar.as_ref(), generate.sampler)
-                        else {
-                            failure = Some("no candidate tokens (grammar dead end)".into());
-                            break;
-                        };
-                        self.step_token(sid, token);
-                        let mut dfa_state = 0;
-                        if let Some(session) = self.sessions.get_mut(&sid) {
-                            session.tokens.push(token);
-                            if let Some(dfa) = &grammar {
-                                session.dfa_state = dfa
-                                    .step(session.dfa_state as usize, token)
-                                    .map_or(0, |s| u32::try_from(s).unwrap_or(u32::MAX));
-                            }
-                            dfa_state = session.dfa_state;
-                        }
-                        batch.push(token);
-                        generated += 1;
-                        if batch.len() == 8 {
-                            if let Err(e) = self.push_e2a(&batch, false, batch_pos, dfa_state) {
-                                failure = Some(e.to_string());
-                                break;
-                            }
-                            batch.clear();
-                            batch_pos = self.sessions.get(&sid).map_or(batch_pos, |s| {
-                                u32::try_from(s.tokens.len()).unwrap_or(u32::MAX)
-                            });
-                        }
-                    }
-                    if failure.is_none() {
-                        let dfa_state = self.sessions.get(&sid).map_or(0, |s| s.dfa_state);
-                        if let Err(e) = self.push_e2a(&batch, true, batch_pos, dfa_state) {
-                            failure = Some(e.to_string());
-                        }
-                    }
-                    if let Some(msg) = failure {
-                        Self::write_error(&mut stream, 6, &msg)?;
-                    }
-                    current = Some(sid);
-                }
-                KIND_CANCEL => {
-                    self.cancel_epoch.fetch_add(1, Ordering::Relaxed);
-                }
-                KIND_PIN_PREFIX => {
-                    let pin: PinPrefix = frame_of(&buf);
-                    let Some(sid) = current else {
-                        Self::write_error(&mut stream, 8, "pin_prefix: no open session")?;
-                        continue;
-                    };
-                    let tier = match pin.tier {
-                        0 => Tier::T0,
-                        1 => Tier::T1,
-                        2 => Tier::T2,
-                        other => {
-                            Self::write_error(
-                                &mut stream,
-                                10,
-                                &format!("pin_prefix: bad tier {other}"),
-                            )?;
-                            continue;
-                        }
-                    };
-                    let pin_tokens = self
-                        .sessions
-                        .get(&sid)
-                        .map_or_else(Vec::new, |s| s.tokens.clone());
-                    let Some(session) = self.sessions.get(&sid) else {
-                        Self::write_error(&mut stream, 8, "pin_prefix: session gone")?;
-                        continue;
-                    };
-                    let snap = self.build_snapshot(session, tier);
-                    let key = snapshot_key(&self.config_hash, &pin_tokens);
-                    self.snapshots.insert(key, snap);
-                    let kv_blocks = self
-                        .sessions
-                        .get(&sid)
-                        .map_or(0, |s| u64::try_from(s.table.len()).unwrap_or(0));
-                    let pinned = PrefixPinned::new(key, 0, kv_blocks, 0);
-                    stream.write_all(&frame_bytes(&pinned))?;
-                }
-                KIND_CHECKPOINT => {
-                    let ckpt: Checkpoint = frame_of(&buf);
-                    let Some(session) = self.sessions.get(&ckpt.sid) else {
-                        Self::write_error(&mut stream, 9, "checkpoint: unknown session")?;
-                        continue;
-                    };
-                    let snap = self.build_snapshot(session, Tier::T1);
-                    let tokens = session.tokens.clone();
-                    let path = self
-                        .checkpoint_dir
-                        .join(format!("snap-{:016x}.kpfx", ckpt.sid));
-                    match self
-                        .threads
-                        .persist(path.to_string_lossy().into_owned(), snap, tokens)
-                    {
-                        Ok(()) => {}
-                        Err(e) => {
-                            Self::write_error(&mut stream, 7, &format!("checkpoint failed: {e}"))?;
-                        }
-                    }
-                }
-                KIND_RESTORE => {
-                    let restore: Restore = frame_of(&buf);
-                    let len = (restore.path_len as usize).min(restore.path.len());
-                    let path = String::from_utf8_lossy(&restore.path[..len])
-                        .trim_matches('\0')
-                        .to_string();
-                    match load_snapshot(std::path::Path::new(&path)) {
-                        Ok(snap) => {
-                            if snap.config_hash != [0u8; 32] && snap.config_hash != self.config_hash
-                            {
-                                Self::write_error(
-                                    &mut stream,
-                                    11,
-                                    "restore: config hash mismatch",
-                                )?;
-                            } else {
-                                self.restored.push(snap);
-                            }
-                        }
-                        Err(e) => {
-                            Self::write_error(&mut stream, 8, &format!("restore failed: {e}"))?;
-                        }
-                    }
-                }
-                KIND_FORK => {
-                    let fork: Fork = frame_of(&buf);
-                    let cloned = self.sessions.get(&fork.src).map(|src| {
-                        let table = self.kv.fork_table(&src.table.clone());
-                        Session {
-                            tokens: src.tokens.clone(),
-                            gdn_states: src.gdn_states.clone(),
-                            table,
-                            kv_len: src.kv_len,
-                            dfa_state: src.dfa_state,
-                            grammar_id: src.grammar_id,
-                            last_hidden: src.last_hidden.clone(),
-                        }
-                    });
-                    match cloned {
-                        Some(session) => {
-                            self.sessions.insert(fork.dst, session);
-                            current = Some(fork.dst);
-                        }
-                        None => Self::write_error(&mut stream, 12, "fork: unknown session")?,
-                    }
-                }
-                KIND_REWIND => {
-                    let rewind: Rewind = frame_of(&buf);
-                    if let Some(session) = self.sessions.get_mut(&rewind.sid) {
-                        let to = usize::try_from(rewind.to_pos)
-                            .unwrap_or(usize::MAX)
-                            .min(session.tokens.len());
-                        session.tokens.truncate(to);
-                        let fresh = Session::new(&self.config);
-                        session.gdn_states = fresh.gdn_states;
-                        session.table.clear();
-                        session.kv_len = 0;
-                        session.dfa_state = 0;
-                        session.last_hidden = fresh.last_hidden;
-                    } else {
-                        Self::write_error(&mut stream, 13, "rewind: unknown session")?;
-                        continue;
-                    }
-                    let toks = self
-                        .sessions
-                        .get(&rewind.sid)
-                        .map_or_else(Vec::new, |s| s.tokens.clone());
-                    let grammar = self.sessions.get(&rewind.sid).and_then(|s| {
-                        if s.grammar_id == 0 {
-                            None
-                        } else {
-                            self.grammars.get(&s.grammar_id).cloned()
-                        }
-                    });
-                    let mut state = 0u32;
-                    for &token in &toks {
-                        self.step_token(rewind.sid, token);
-                        if let Some(dfa) = &grammar {
-                            state = dfa
-                                .step(state as usize, token)
-                                .map_or(0, |s| u32::try_from(s).unwrap_or(u32::MAX));
-                        }
-                    }
-                    if let Some(session) = self.sessions.get_mut(&rewind.sid) {
-                        session.dfa_state = state;
-                    }
-                }
-                KIND_STATS => {
-                    let pending = {
-                        let ptr = self
-                            .shm
-                            .region_ptr(ShmRegion::E2aRing)
-                            .unwrap_or(std::ptr::null_mut());
-                        if ptr.is_null() {
-                            0
-                        } else {
-                            // SAFETY: header at region base.
-                            let header = unsafe { &*ptr.cast::<RingHeader>() };
-                            let head = header.head.load(Ordering::Relaxed);
-                            let tail = header.tail.load(Ordering::Relaxed);
-                            head.wrapping_sub(tail)
-                        }
-                    };
-                    let committed: u64 = self
-                        .sessions
-                        .values()
-                        .map(|s| u64::try_from(s.tokens.len()).unwrap_or(0))
-                        .sum();
-                    let mut stats = Stats::new();
-                    stats.pending_tokens = pending;
-                    stats.committed_tokens = committed;
-                    stats.total_pushes = self.e2a_seq;
-                    stream.write_all(&frame_bytes(&stats))?;
-                }
-                KIND_DROP_SNAPSHOT => {
-                    let drop_snap: DropSnapshot = frame_of(&buf);
-                    let target = drop_snap.sid.to_le_bytes();
-                    self.snapshots.retain(|key, _| key[..8] != target);
-                }
-                KIND_SHUTDOWN => {
-                    let shutdown: Shutdown = frame_of(&buf);
-                    let _ = shutdown;
-                    return Ok(true);
-                }
-                KIND_ERROR => {
-                    return Ok(false);
-                }
-                other => {
-                    Self::write_error(&mut stream, 14, &format!("unknown frame kind {other}"))?;
-                    return Ok(false);
-                }
+            match self.dispatch_frame(&mut stream, &buf, current)? {
+                Flow::Continue(c) => current = c,
+                Flow::Shutdown => return Ok(true),
+                Flow::Close => return Ok(false),
             }
         }
+    }
+
+    /// Route one decoded 128-byte control frame to its handler (§2.5).
+    ///
+    /// # Errors
+    /// I/O errors writing response frames.
+    fn dispatch_frame(
+        &mut self,
+        stream: &mut UnixStream,
+        buf: &[u8; 128],
+        current: Option<u64>,
+    ) -> io::Result<Flow> {
+        match frame_of::<u32>(buf) {
+            KIND_OPEN_SESSION => self.handle_open_session(stream, frame_of(buf)),
+            KIND_APPEND => self.handle_append(stream, frame_of(buf), current),
+            KIND_GENERATE => self.handle_generate(stream, frame_of(buf), current),
+            KIND_CANCEL => {
+                self.cancel_epoch.fetch_add(1, Ordering::Relaxed);
+                Ok(Flow::Continue(current))
+            }
+            KIND_PIN_PREFIX => self.handle_pin_prefix(stream, frame_of(buf), current),
+            KIND_CHECKPOINT => self.handle_checkpoint(stream, frame_of(buf)),
+            KIND_RESTORE => self.handle_restore(stream, frame_of(buf)),
+            KIND_FORK => self.handle_fork(stream, frame_of(buf), current),
+            KIND_REWIND => self.handle_rewind(stream, frame_of(buf), current),
+            KIND_STATS => self.handle_stats(stream).map(|()| Flow::Continue(current)),
+            KIND_DROP_SNAPSHOT => {
+                self.handle_drop_snapshot(frame_of(buf));
+                Ok(Flow::Continue(current))
+            }
+            KIND_SHUTDOWN => Ok(Flow::Shutdown),
+            KIND_ERROR => Ok(Flow::Close),
+            other => {
+                Self::write_error(stream, 14, &format!("unknown frame kind {other}"))?;
+                Ok(Flow::Close)
+            }
+        }
+    }
+
+    /// `OpenSession{sid, model_hash}`: verify the hash (all-zero skips
+    /// verification), adopt a queued restored snapshot if present, else
+    /// create a fresh session, and make it the current session.
+    ///
+    /// # Errors
+    /// I/O errors writing the mismatch error frame.
+    fn handle_open_session(
+        &mut self,
+        stream: &mut UnixStream,
+        open: OpenSession,
+    ) -> io::Result<Flow> {
+        if open.model_hash != [0u8; 32] && open.model_hash != self.config_hash {
+            Self::write_error(stream, 4, "open_session model hash mismatch")?;
+            return Ok(Flow::Close);
+        }
+        let sid = if self.restored.is_empty() {
+            open.sid
+        } else {
+            let snap = self.restored.remove(0);
+            let session = self.session_from_snapshot(&snap);
+            self.sessions.insert(open.sid, session);
+            open.sid
+        };
+        if !self.sessions.contains_key(&sid) {
+            self.sessions.insert(sid, Session::new(&self.config));
+        }
+        Ok(Flow::Continue(Some(sid)))
+    }
+
+    /// `Append{sid, blob_off, n, flags}`: copy `n` little-endian tokens
+    /// from the SHM `blob` region into the session, running the CPU
+    /// reference step per token. The `STREAM`/`FINAL` flags of §10.2 are
+    /// accepted but not yet acted on (see PR notes).
+    ///
+    /// # Errors
+    /// I/O errors writing the error frame.
+    fn handle_append(
+        &mut self,
+        stream: &mut UnixStream,
+        append: Append,
+        current: Option<u64>,
+    ) -> io::Result<Flow> {
+        let sid = append.sid;
+        if !self.sessions.contains_key(&sid) {
+            Self::write_error(stream, 5, "append: unknown session")?;
+            return Ok(Flow::Continue(current));
+        }
+        let n = append.n as usize; // u32 → usize widening
+        let off = usize::try_from(append.blob_off).unwrap_or(usize::MAX);
+        let blob_len = BLOB_BYTES;
+        if off > blob_len || n > (blob_len - off) / 4 {
+            Self::write_error(stream, 5, "append: blob range out of bounds")?;
+            return Ok(Flow::Continue(current));
+        }
+        let tokens: Vec<u32> = match self.shm.region_ptr(ShmRegion::Blob) {
+            Some(base) => (0..n)
+                .map(|i| {
+                    // SAFETY: bounds-checked against BLOB_BYTES.
+                    let p = unsafe { base.add(off + i * 4) };
+                    u32::from_le_bytes(unsafe { std::ptr::read_unaligned(p.cast::<[u8; 4]>()) })
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        for token in tokens {
+            self.step_token(sid, token);
+            if let Some(session) = self.sessions.get_mut(&sid) {
+                session.tokens.push(token);
+            }
+        }
+        Ok(Flow::Continue(Some(sid)))
+    }
+
+    /// `Generate{sid, max_out, sampler, grammar_id}`: run the reference
+    /// generation loop, batching committed tokens onto the E2A ring one
+    /// `E2aSlot` per 8-token burst (§2.2). Honours `Cancel` by comparing
+    /// the cancel epoch between iterations; the trailing slot carries
+    /// `finish = 1`.
+    ///
+    /// # Errors
+    /// I/O errors writing error frames.
+    fn handle_generate(
+        &mut self,
+        stream: &mut UnixStream,
+        generate: Generate,
+        current: Option<u64>,
+    ) -> io::Result<Flow> {
+        let sid = generate.sid;
+        if !self.sessions.contains_key(&sid) {
+            Self::write_error(stream, 6, "generate: unknown session")?;
+            return Ok(Flow::Continue(current));
+        }
+        let grammar = if generate.grammar_id == 0 {
+            None
+        } else if let Some(g) = self.grammars.get(&generate.grammar_id) {
+            Some(g.clone())
+        } else {
+            Self::write_error(stream, 7, "generate: unknown grammar id")?;
+            return Ok(Flow::Continue(current));
+        };
+        if let Some(session) = self.sessions.get_mut(&sid) {
+            session.grammar_id = generate.grammar_id;
+        }
+        let epoch = self.cancel_epoch.load(Ordering::Relaxed);
+        let mut batch: Vec<u32> = Vec::new();
+        let mut batch_pos = self
+            .sessions
+            .get(&sid)
+            .map_or(0, |s| u32::try_from(s.tokens.len()).unwrap_or(u32::MAX));
+        let mut generated = 0u32;
+        let mut failure: Option<String> = None;
+        while generated < generate.max_out {
+            if self.cancel_epoch.load(Ordering::Relaxed) != epoch {
+                break;
+            }
+            let Some(token) = self.next_token(sid, grammar.as_ref(), generate.sampler) else {
+                failure = Some("no candidate tokens (grammar dead end)".into());
+                break;
+            };
+            self.step_token(sid, token);
+            let mut dfa_state = 0;
+            if let Some(session) = self.sessions.get_mut(&sid) {
+                session.tokens.push(token);
+                if let Some(dfa) = &grammar {
+                    session.dfa_state = dfa
+                        .step(session.dfa_state as usize, token)
+                        .map_or(0, |s| u32::try_from(s).unwrap_or(u32::MAX));
+                }
+                dfa_state = session.dfa_state;
+            }
+            batch.push(token);
+            generated += 1;
+            if batch.len() == 8 {
+                if let Err(e) = self.push_e2a(&batch, false, batch_pos, dfa_state) {
+                    failure = Some(e.to_string());
+                    break;
+                }
+                batch.clear();
+                batch_pos = self.sessions.get(&sid).map_or(batch_pos, |s| {
+                    u32::try_from(s.tokens.len()).unwrap_or(u32::MAX)
+                });
+            }
+        }
+        if failure.is_none() {
+            let dfa_state = self.sessions.get(&sid).map_or(0, |s| s.dfa_state);
+            if let Err(e) = self.push_e2a(&batch, true, batch_pos, dfa_state) {
+                failure = Some(e.to_string());
+            }
+        }
+        if let Some(msg) = failure {
+            Self::write_error(stream, 6, &msg)?;
+        }
+        Ok(Flow::Continue(Some(sid)))
+    }
+
+    /// `PinPrefix{tier, ...}`: snapshot the current session at the
+    /// requested tier, keyed by the content hash of its token chain
+    /// (§2.5, §8.5), and reply with `PrefixPinned`.
+    ///
+    /// # Errors
+    /// I/O errors writing error/reply frames.
+    fn handle_pin_prefix(
+        &mut self,
+        stream: &mut UnixStream,
+        pin: PinPrefix,
+        current: Option<u64>,
+    ) -> io::Result<Flow> {
+        let Some(sid) = current else {
+            Self::write_error(stream, 8, "pin_prefix: no open session")?;
+            return Ok(Flow::Continue(current));
+        };
+        let tier = match pin.tier {
+            0 => Tier::T0,
+            1 => Tier::T1,
+            2 => Tier::T2,
+            other => {
+                Self::write_error(stream, 10, &format!("pin_prefix: bad tier {other}"))?;
+                return Ok(Flow::Continue(current));
+            }
+        };
+        let pin_tokens = self
+            .sessions
+            .get(&sid)
+            .map_or_else(Vec::new, |s| s.tokens.clone());
+        let Some(session) = self.sessions.get(&sid) else {
+            Self::write_error(stream, 8, "pin_prefix: session gone")?;
+            return Ok(Flow::Continue(current));
+        };
+        let snap = self.build_snapshot(session, tier);
+        let key = snapshot_key(&self.config_hash, &pin_tokens);
+        self.snapshots.insert(key, snap);
+        let kv_blocks = self
+            .sessions
+            .get(&sid)
+            .map_or(0, |s| u64::try_from(s.table.len()).unwrap_or(0));
+        let pinned = PrefixPinned::new(key, 0, kv_blocks, 0);
+        stream.write_all(&frame_bytes(&pinned))?;
+        Ok(Flow::Continue(current))
+    }
+
+    /// `Checkpoint{sid}`: persist a T1 snapshot of the session to
+    /// `<checkpoint_dir>/snap-<sid>.kpfx` via the T5 thread (§8.5).
+    ///
+    /// # Errors
+    /// I/O errors writing the error frame.
+    fn handle_checkpoint(&mut self, stream: &mut UnixStream, ckpt: Checkpoint) -> io::Result<Flow> {
+        let Some(session) = self.sessions.get(&ckpt.sid) else {
+            Self::write_error(stream, 9, "checkpoint: unknown session")?;
+            return Ok(Flow::Continue(None));
+        };
+        let snap = self.build_snapshot(session, Tier::T1);
+        let tokens = session.tokens.clone();
+        let path = self
+            .checkpoint_dir
+            .join(format!("snap-{:016x}.kpfx", ckpt.sid));
+        if let Err(e) = self
+            .threads
+            .persist(path.to_string_lossy().into_owned(), snap, tokens)
+        {
+            Self::write_error(stream, 7, &format!("checkpoint failed: {e}"))?;
+        }
+        Ok(Flow::Continue(None))
+    }
+
+    /// `Restore{path}`: load a `.kpfx` snapshot, verify its config hash,
+    /// and queue it for adoption by the next `OpenSession` (§8.5).
+    ///
+    /// # Errors
+    /// I/O errors writing the error frame.
+    fn handle_restore(&mut self, stream: &mut UnixStream, restore: Restore) -> io::Result<Flow> {
+        let len = (restore.path_len as usize).min(restore.path.len());
+        let path = String::from_utf8_lossy(&restore.path[..len])
+            .trim_matches('\0')
+            .to_string();
+        match load_snapshot(std::path::Path::new(&path)) {
+            Ok(snap) => {
+                if snap.config_hash != [0u8; 32] && snap.config_hash != self.config_hash {
+                    Self::write_error(stream, 11, "restore: config hash mismatch")?;
+                } else {
+                    self.restored.push(snap);
+                }
+            }
+            Err(e) => {
+                Self::write_error(stream, 8, &format!("restore failed: {e}"))?;
+            }
+        }
+        Ok(Flow::Continue(None))
+    }
+
+    /// `Fork{src, dst}`: clone the session with a copy-on-write KV block
+    /// table (§8.4) and make the branch current.
+    ///
+    /// # Errors
+    /// I/O errors writing the error frame.
+    fn handle_fork(
+        &mut self,
+        stream: &mut UnixStream,
+        fork: Fork,
+        current: Option<u64>,
+    ) -> io::Result<Flow> {
+        let cloned = self.sessions.get(&fork.src).map(|src| {
+            let table = self.kv.fork_table(&src.table.clone());
+            Session {
+                tokens: src.tokens.clone(),
+                gdn_states: src.gdn_states.clone(),
+                table,
+                kv_len: src.kv_len,
+                dfa_state: src.dfa_state,
+                grammar_id: src.grammar_id,
+                last_hidden: src.last_hidden.clone(),
+            }
+        });
+        if let Some(session) = cloned {
+            self.sessions.insert(fork.dst, session);
+            return Ok(Flow::Continue(Some(fork.dst)));
+        }
+        Self::write_error(stream, 12, "fork: unknown session")?;
+        Ok(Flow::Continue(current))
+    }
+
+    /// `Rewind{sid, to_pos}`: truncate the token chain to `to_pos`,
+    /// reset GDN/KV/grammar state, and replay the retained tokens
+    /// through the reference model + DFA (§8.4).
+    ///
+    /// # Errors
+    /// I/O errors writing the error frame.
+    fn handle_rewind(
+        &mut self,
+        stream: &mut UnixStream,
+        rewind: Rewind,
+        current: Option<u64>,
+    ) -> io::Result<Flow> {
+        if self.sessions.get_mut(&rewind.sid).is_none() {
+            Self::write_error(stream, 13, "rewind: unknown session")?;
+            return Ok(Flow::Continue(current));
+        }
+        if let Some(session) = self.sessions.get_mut(&rewind.sid) {
+            let to = usize::try_from(rewind.to_pos)
+                .unwrap_or(usize::MAX)
+                .min(session.tokens.len());
+            session.tokens.truncate(to);
+            let fresh = Session::new(&self.config);
+            session.gdn_states = fresh.gdn_states;
+            session.table.clear();
+            session.kv_len = 0;
+            session.dfa_state = 0;
+            session.last_hidden = fresh.last_hidden;
+        }
+        let toks = self
+            .sessions
+            .get(&rewind.sid)
+            .map_or_else(Vec::new, |s| s.tokens.clone());
+        let grammar = self.sessions.get(&rewind.sid).and_then(|s| {
+            if s.grammar_id == 0 {
+                None
+            } else {
+                self.grammars.get(&s.grammar_id).cloned()
+            }
+        });
+        let mut state = 0u32;
+        for &token in &toks {
+            self.step_token(rewind.sid, token);
+            if let Some(dfa) = &grammar {
+                state = dfa
+                    .step(state as usize, token)
+                    .map_or(0, |s| u32::try_from(s).unwrap_or(u32::MAX));
+            }
+        }
+        if let Some(session) = self.sessions.get_mut(&rewind.sid) {
+            session.dfa_state = state;
+        }
+        Ok(Flow::Continue(current))
+    }
+
+    /// `Stats`: pending E2A ring depth, committed token totals, and the
+    /// push counter, over one reply frame.
+    ///
+    /// # Errors
+    /// I/O errors writing the reply frame.
+    fn handle_stats(&mut self, stream: &mut UnixStream) -> io::Result<()> {
+        let pending = {
+            let ptr = self
+                .shm
+                .region_ptr(ShmRegion::E2aRing)
+                .unwrap_or(std::ptr::null_mut());
+            if ptr.is_null() {
+                0
+            } else {
+                // SAFETY: header at region base.
+                let header = unsafe { &*ptr.cast::<RingHeader>() };
+                let head = header.head.load(Ordering::Relaxed);
+                let tail = header.tail.load(Ordering::Relaxed);
+                head.wrapping_sub(tail)
+            }
+        };
+        let committed: u64 = self
+            .sessions
+            .values()
+            .map(|s| u64::try_from(s.tokens.len()).unwrap_or(0))
+            .sum();
+        let mut stats = Stats::new();
+        stats.pending_tokens = pending;
+        stats.committed_tokens = committed;
+        stats.total_pushes = self.e2a_seq;
+        stream.write_all(&frame_bytes(&stats))
+    }
+
+    /// `DropSnapshot{sid}`: drop snapshots whose content key encodes the
+    /// given session id in its first 8 bytes.
+    fn handle_drop_snapshot(&mut self, drop_snap: DropSnapshot) {
+        let target = drop_snap.sid.to_le_bytes();
+        self.snapshots.retain(|key, _| key[..8] != target);
     }
 
     /// Accept connections until Shutdown (or listener error).

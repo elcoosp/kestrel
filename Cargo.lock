@@ -98,6 +98,7 @@ version = "0.1.0"
 dependencies = [
  "kestrel-convert",
  "kestrel-core",
+ "kestrel-metal",
  "kestrel-tokenizer",
  "libc",
 ]
@@ -107,6 +108,7 @@ name = "kestrel-convert"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
@@ -131,6 +133,7 @@ version = "0.1.0"
 dependencies = [
  "kestrel-convert",
  "kestrel-core",
+ "libc",
  "objc2",
  "objc2-foundation",
  "objc2-metal",
@@ -162,6 +165,7 @@ dependencies = [
 name = "kestreld"
 version = "0.1.0"
 dependencies = [
+ "kestrel-bench",
  "kestrel-core",
  "kestrel-grammar",
  "kestrel-sdk",

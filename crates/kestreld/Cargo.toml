@@ -15,6 +15,11 @@ libc.workspace = true
 
 [dev-dependencies]
 kestrel-sdk.workspace = true
+kestrel-bench.workspace = true
+
+[[bench]]
+name = "row1_gemv"
+harness = false
 
 [lints]
 workspace = true

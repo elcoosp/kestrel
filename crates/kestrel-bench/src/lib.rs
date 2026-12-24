@@ -37,7 +37,6 @@ where
         result = std::hint::black_box(f());
     }
     let seconds = start.elapsed().as_secs_f64();
-    #[allow(clippy::cast_precision_loss)]
     let throughput = if seconds > 0.0 {
         iterations as f64 / seconds
     } else {
@@ -95,9 +94,7 @@ where
     if !min_time.is_finite() {
         min_time = 0.0;
     }
-    #[allow(clippy::cast_precision_loss)]
     let avg_time = sum / iterations as f64;
-    #[allow(clippy::cast_precision_loss)]
     let throughput = if avg_time > 0.0 {
         iterations as f64 / avg_time
     } else {
@@ -191,7 +188,6 @@ pub mod harness {
         ChaCha12State, GdnGeom, GdnInput, ModelConfig, Snapshot, Tier, delta_rule_step,
     };
 
-    #[allow(clippy::cast_precision_loss)] // top-24-bit values are exact in f32
     fn fill_pattern(n: usize, seed: f32) -> Vec<f32> {
         (0..n)
             .map(|i| {
@@ -205,7 +201,6 @@ pub mod harness {
     /// Effective weight-streaming bandwidth of the tiled Q4A64 GEMV
     /// in GB/s over `iters` runs. Returns 0.0 for degenerate shapes.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn bench_gemv_gbs(rows: usize, cols: usize, iters: usize) -> f64 {
         if rows == 0 || cols == 0 || iters == 0 {
             return 0.0;
@@ -226,6 +221,43 @@ pub mod harness {
         bytes / secs / 1e9
     }
 
+    /// Days 1–3 exit-gate harness (`docs/ARCHITECTURE.md` §12): GEMV
+    /// bandwidth through the **real Metal path** — quantized tile bytes
+    /// streamed per second at `[rows × cols]` via
+    /// `MetalRuntime::dispatch_gemv_q4a64`, including the one-time
+    /// pipeline compile in a warmup dispatch. The plan gate is
+    /// ≥ 88 GB/s on 4096² Apple Silicon; on hosts without a Metal
+    /// device this returns an `Err` (never a simulated number).
+    ///
+    /// # Errors
+    /// The Metal runtime error string when no device/pipeline exists.
+    #[cfg(target_os = "macos")]
+    pub fn bench_gemv_gbs_metal(rows: usize, cols: usize, iters: usize) -> Result<f64, String> {
+        if rows == 0 || cols == 0 || iters == 0 {
+            return Ok(0.0);
+        }
+        let rt = kestrel_metal::MetalRuntime::new().map_err(|e| e.to_string())?;
+        let weights = quantize_matrix(&fill_pattern(rows * cols, 0.2), rows, cols, Dtype::Q4A64);
+        let x = fill_pattern(cols, 0.2);
+        // Warmup: shader compile + pipeline cache.
+        rt.dispatch_gemv_q4a64(&weights, rows, cols, &x)
+            .map_err(|e| e.to_string())?;
+        let bytes = tiled_bytes(rows, cols, Dtype::Q4A64) as f64 * iters as f64;
+        let start = Instant::now();
+        let mut acc = 0.0f32;
+        for _ in 0..iters {
+            let out = rt
+                .dispatch_gemv_q4a64(&weights, rows, cols, &x)
+                .map_err(|e| e.to_string())?;
+            acc += std::hint::black_box(out[0]);
+        }
+        let secs = start.elapsed().as_secs_f64();
+        if secs <= 0.0 || !acc.is_finite() {
+            return Ok(0.0);
+        }
+        Ok(bytes / secs / 1e9)
+    }
+
     /// Time-to-first-token proxy: one cold GEMV step in milliseconds.
     #[must_use]
     pub fn bench_ttft_ms(rows: usize, cols: usize) -> f64 {
@@ -242,7 +274,6 @@ pub mod harness {
 
     /// GDN delta-rule decode rate (tokens/sec) for the given config.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn bench_gdn_tok_s(config: &ModelConfig, steps: usize) -> f64 {
         if steps == 0 {
             return 0.0;
@@ -274,7 +305,6 @@ pub mod harness {
 
     /// Lexical tokenizer throughput in characters/sec.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn bench_tokenizer_chars_s(text: &str, iters: usize) -> f64 {
         if text.is_empty() || iters == 0 {
             return 0.0;
@@ -303,11 +333,6 @@ pub mod harness {
         }
         let mut snap = Snapshot::new_sized(1, elems, Tier::T2);
         snap.config_hash = [7u8; 32];
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )] // callers pass frac in [0, 1]
         let changed = ((elems as f64) * frac) as usize;
         let total = {
             let start = Instant::now();
@@ -340,9 +365,7 @@ pub mod harness {
             }
             start.elapsed().as_secs_f64() * 1000.0
         };
-        #[allow(clippy::cast_precision_loss)]
-        let per_op = total / iters as f64;
-        per_op
+        total / iters as f64
     }
 
     /// Peak RSS in bytes (`ru_maxrss`; KiB on Linux, bytes elsewhere).

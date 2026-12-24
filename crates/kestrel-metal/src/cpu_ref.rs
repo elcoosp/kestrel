@@ -11,6 +11,73 @@ pub fn gemv_q4a64_cpu(weights: &[u8], rows: usize, cols: usize, x: &[f32]) -> Ve
     gemv_tiled(weights, rows, cols, Dtype::Q4A64, x)
 }
 
+/// Execution model of the plane-split `gemv_q4a64` shader (§4.2, §5.2).
+///
+/// One 32-lane simdgroup per 8-row stripe; lane `l` owns row `l >> 2`
+/// and the 64-column group `l & 3` of every 256-wide K tile. The lane's
+/// 32 nibble bytes are read as two 16 B chunks (byte `j`: low nibble is
+/// weight `k0 + chunk·32 + j`, high nibble `k0 + chunk·32 + 16 + j`).
+/// Per tile the lane accumulates `d·Σ(q·x) + m·Σx` — the m-term hoisted
+/// onto a precomputed Σx — and the four lanes of a row reduce with the
+/// fixed xor-1/xor-2 tree that gives the kernel its batch-invariant
+/// reduction order (§5.2). Zero-padding semantics match the shader:
+/// `x[k]` reads as 0 beyond `cols`.
+#[must_use]
+pub fn gemv_q4a64_lanes_cpu(weights: &[u8], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
+    let (rows_pad, padded_cols) = kestrel_convert::pad_dims(rows, cols);
+    let tiles_per_row = padded_cols / 256;
+    let x_at = |k: usize| -> f32 { if k < cols { x[k] } else { 0.0 } };
+    let mut y = vec![0.0f32; rows];
+    let stripes = rows_pad / 8;
+    for stripe in 0..stripes {
+        let mut acc = [0.0f32; 32];
+        for kt in 0..tiles_per_row {
+            let tile = stripe * tiles_per_row + kt;
+            let base = tile * 1152;
+            for lane in 0..32usize {
+                let row_in_stripe = lane >> 2;
+                let group = lane & 3;
+                let scale_off = base + 1024 + (row_in_stripe * 4 + group) * 4;
+                let scale_d = kestrel_convert::f16_to_f32(u16::from_le_bytes([
+                    weights[scale_off],
+                    weights[scale_off + 1],
+                ]));
+                let scale_m = kestrel_convert::f16_to_f32(u16::from_le_bytes([
+                    weights[scale_off + 2],
+                    weights[scale_off + 3],
+                ]));
+                let k0 = group * 64;
+                let mut qsum = 0.0f32;
+                let mut xsum = 0.0f32;
+                for chunk in 0..2usize {
+                    for j in 0..16usize {
+                        let byte = weights[base + chunk * 512 + lane * 16 + j];
+                        let xa = x_at(kt * 256 + k0 + chunk * 32 + j);
+                        let xb = x_at(kt * 256 + k0 + chunk * 32 + 16 + j);
+                        qsum += f32::from(byte & 0x0f) * xa + f32::from(byte >> 4) * xb;
+                        xsum += xa + xb;
+                    }
+                }
+                acc[lane] += scale_d * qsum + scale_m * xsum;
+            }
+        }
+        // Fixed-order tree over the four s-lanes of each row.
+        for lane in 0..32usize {
+            acc[lane] += acc[lane ^ 1];
+        }
+        for lane in 0..32usize {
+            acc[lane] += acc[lane ^ 2];
+        }
+        for lane in (0..32usize).step_by(4) {
+            let row = stripe * 8 + (lane >> 2);
+            if row < rows {
+                y[row] = acc[lane];
+            }
+        }
+    }
+    y
+}
+
 /// `silu(gate·x) * (up·x)` per intermediate channel.
 #[must_use]
 pub fn moe_gate_up_silu_cpu(
@@ -107,7 +174,6 @@ pub fn flash_decode_sparse_cpu(
     if seq == 0 {
         return out;
     }
-    #[allow(clippy::cast_precision_loss)] // head dims are small (<= 128): exact
     let scale = 1.0 / (d as f32).sqrt();
     for h in 0..heads {
         let qh = &q[h * d..(h + 1) * d];
@@ -178,7 +244,6 @@ pub fn sample_mask_cpu(logits: &mut [f32], mask: &[u8]) {
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_precision_loss)]
 mod tests {
     use super::*;
     use kestrel_convert::quantize_matrix;
@@ -212,6 +277,24 @@ mod tests {
         let yd = dense_gemv_cpu(&w, rows, cols, &x);
         for (a, b) in yq.iter().zip(&yd) {
             assert!((a - b).abs() < 1.0, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn lanes_model_matches_tiled_gemv() {
+        // 3 stripes (24 padded rows) x 2 K-tiles: every lane path and
+        // the xor-tree reduce run; padded rows are cropped.
+        let (rows, cols) = (20usize, 512usize);
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 97) as f32 - 48.0) / 31.0)
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|i| (i % 13) as f32 * 0.2).collect();
+        let q = quantize_matrix(&w, rows, cols, Dtype::Q4A64);
+        let lanes = gemv_q4a64_lanes_cpu(&q, rows, cols, &x);
+        let tiled = gemv_q4a64_cpu(&q, rows, cols, &x);
+        assert_eq!(lanes.len(), tiled.len());
+        for (a, b) in lanes.iter().zip(&tiled) {
+            assert!((a - b).abs() < 1e-3, "lanes {a} vs tiled {b}");
         }
     }
 

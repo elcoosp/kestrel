@@ -11,5 +11,8 @@ kestrel-convert.workspace = true
 kestrel-tokenizer.workspace = true
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+kestrel-metal.workspace = true
+
 [lints]
 workspace = true

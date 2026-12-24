@@ -31,7 +31,7 @@ impl std::error::Error for MetalError {}
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    use super::*;
+    use super::{IndirectCommand, MetalError};
 
     /// Placeholder buffer type off-macOS (no GPU buffers exist there).
     pub type GpuBuffer = Vec<u8>;
@@ -39,6 +39,8 @@ mod imp {
     pub struct MetalRuntime;
 
     impl MetalRuntime {
+        /// # Errors
+        /// Always [`MetalError::NoDevice`] off macOS.
         pub fn new() -> Result<Self, MetalError> {
             Err(MetalError::NoDevice)
         }
@@ -252,9 +254,8 @@ mod imp {
             cols: usize,
             x: &[f32],
         ) -> Result<Vec<f32>, MetalError> {
-            let (_, padded_cols) = kestrel_convert::pad_dims(rows, cols);
+            let (rows_pad, padded_cols) = kestrel_convert::pad_dims(rows, cols);
             let mut params = Vec::with_capacity(12);
-            #[allow(clippy::cast_possible_truncation)]
             {
                 params.extend_from_slice(&u32::try_from(rows).unwrap().to_le_bytes());
                 params.extend_from_slice(&u32::try_from(cols).unwrap().to_le_bytes());
@@ -265,8 +266,118 @@ mod imp {
                 std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), x.len() * 4)
             })?;
             let y_buf = self.buffer_zeroed(rows * 4)?;
-            self.run_kernel("gemv_q4a64", &[&w_buf, &x_buf, &y_buf], &params, rows)?;
+            // Plane-split grid: one 32-lane threadgroup per 8-row stripe
+            // (§5.2); the kernel maps tg -> stripe, lane -> (row, group).
+            let stripes = rows_pad / 8;
+            let threads = stripes * 32;
+            self.run_kernel("gemv_q4a64", &[&w_buf, &x_buf, &y_buf], &params, threads)?;
             Ok(self.read_f32s(&y_buf, rows))
+        }
+
+        /// Map one `.q4m4` section of an open file as a no-copy
+        /// `MTLBuffer` (§4.4): `mmap(PROT_READ, MAP_SHARED)` the
+        /// page-rounded span, wrap it with `newBufferWithBytesNoCopy`
+        /// (shared storage, hazard-tracking untracked) and pin it
+        /// purgeable non-volatile. `off` must be 16 KB-aligned, which
+        /// `Q4m4Mapping::open` already enforces (§4.1). The returned
+        /// [`SectionMapping`] unmaps the pages on drop and must outlive
+        /// the buffer.
+        ///
+        /// # Errors
+        /// [`MetalError::Dispatch`] on mmap or buffer-creation failure.
+        pub fn map_file_section_nocopy(
+            &self,
+            fd: std::os::raw::c_int,
+            off: usize,
+            len: usize,
+        ) -> Result<(GpuBuffer, SectionMapping), MetalError> {
+            let page =
+                usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+            let map_off = (off / page) * page;
+            let span = off + len - map_off;
+            let span = span.div_ceil(page) * page;
+            // SAFETY: fd is a valid open file descriptor; the range is
+            // within the file (Q4m4Mapping validated the section bounds).
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    span,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd,
+                    libc::off_t::try_from(map_off).unwrap_or(0),
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(MetalError::Dispatch(format!(
+                    "mmap of section at {off} failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            let mapping = SectionMapping {
+                ptr: ptr.cast::<std::ffi::c_void>(),
+                len: span,
+            };
+            let nonnull = std::ptr::NonNull::new(ptr.cast::<std::ffi::c_void>())
+                .ok_or_else(|| MetalError::Dispatch("mmap returned null".to_string()))?;
+            // SAFETY: the pointer is page-aligned and holds `span` bytes
+            // for the lifetime of `mapping`, which the caller keeps alive
+            // alongside the buffer; no deallocator is passed, so Metal
+            // never frees the mapping.
+            let buf = unsafe {
+                self.device
+                    .newBufferWithBytesNoCopy_length_options_deallocator(
+                        nonnull,
+                        span,
+                        objc2_metal::MTLResourceOptions::StorageModeShared
+                            | objc2_metal::MTLResourceOptions::HazardTrackingModeUntracked,
+                        None,
+                    )
+            }
+            .ok_or_else(|| MetalError::Dispatch("no-copy buffer wrap failed".to_string()))?;
+            // SAFETY: every MTLBuffer is an MTLResource (protocol
+            // inheritance); the retained clone keeps the object alive.
+            let resource = unsafe {
+                Retained::cast_unchecked::<ProtocolObject<dyn objc2_metal::MTLResource>>(
+                    buf.clone(),
+                )
+            };
+            let _ = resource.setPurgeableState(objc2_metal::MTLPurgeableState::NonVolatile);
+            Ok((buf, mapping))
+        }
+
+        /// Load a real `.q4m4` file through the §4.4 zero-copy path:
+        /// open + validate with [`kestrel_convert::loader::Q4m4Mapping`],
+        /// wrap every compute section as a no-copy `MTLBuffer`, commit
+        /// one `MTLResidencySet` over all of them (§3 Class W). The
+        /// Class-F Engram section is never GPU-mapped (§3, §4.3).
+        ///
+        /// # Errors
+        /// [`MetalError`] on loader validation, mapping, or residency-set
+        /// failure.
+        pub fn load_q4m4(&self, path: &str) -> Result<Q4m4GpuWeights, MetalError> {
+            let mapping = kestrel_convert::loader::Q4m4Mapping::open(std::path::Path::new(path))
+                .map_err(|e| MetalError::Dispatch(format!("q4m4 load failed: {e}")))?;
+            let fd = mapping.fd();
+            let mut buffers = Vec::new();
+            let mut maps = Vec::new();
+            for e in mapping.entries() {
+                // Class F: the Engram table stays on clean file pages and
+                // is advised MADV_RANDOM by the loader, never GPU-mapped.
+                if e.kind == kestrel_convert::TensorKind::Engram {
+                    continue;
+                }
+                let (buf, map) = self.map_file_section_nocopy(fd, e.offset, e.len)?;
+                buffers.push(buf);
+                maps.push(map);
+            }
+            let refs: Vec<&GpuBuffer> = buffers.iter().collect();
+            let residency = self.make_residency_set(&refs)?;
+            Ok(Q4m4GpuWeights {
+                buffers,
+                residency,
+                maps,
+            })
         }
 
         /// Real `MTLResidencySet` over `buffers`, committed + requested.
@@ -370,13 +481,55 @@ pub struct IndirectCommand {
     pub threads: usize,
 }
 
+/// A live `mmap` backing one no-copy section buffer. Dropping unmaps
+/// the pages, so it must be dropped strictly after the [`GpuBuffer`]
+/// that views them ([`Q4m4GpuWeights`] orders its fields accordingly).
+#[derive(Debug)]
+#[cfg(target_os = "macos")]
+pub struct SectionMapping {
+    ptr: *mut std::ffi::c_void,
+    len: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SectionMapping {
+    fn drop(&mut self) {
+        // SAFETY: ptr/len were returned by mmap in
+        // `map_file_section_nocopy` and not unmapped before.
+        unsafe {
+            let _ = libc::munmap(self.ptr, self.len);
+        }
+    }
+}
+
+/// Compute sections of one `.q4m4` loaded through the §4.4 no-copy
+/// path: one `MTLBuffer` per compute section (the pages of the file
+/// itself, zero copies), a single committed residency set, and the
+/// live mappings. Field order is the drop order: buffers, then the
+/// residency set, then the page mappings.
+#[derive(Debug)]
+#[cfg(target_os = "macos")]
+pub struct Q4m4GpuWeights {
+    pub buffers: Vec<GpuBuffer>,
+    pub residency: GpuResidencySet,
+    maps: Vec<SectionMapping>,
+}
+
+#[cfg(target_os = "macos")]
+impl Q4m4GpuWeights {
+    /// Number of file sections wired into GPU buffers.
+    #[must_use]
+    pub fn section_count(&self) -> usize {
+        self.buffers.len()
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub use imp::{GpuBuffer, GpuResidencySet, MetalRuntime};
 #[cfg(not(target_os = "macos"))]
 pub use imp::{GpuBuffer, MetalRuntime};
 
 #[cfg(all(test, target_os = "macos"))]
-#[allow(clippy::cast_precision_loss)]
 mod gpu_tests {
     use super::*;
     use crate::cpu_ref;
@@ -463,7 +616,6 @@ mod gpu_tests {
         let x_buf = rt.buffer_from_bytes(to_bytes(&x)).unwrap();
         let o_buf = rt.buffer_zeroed(inter * 4).unwrap();
         let mut params = Vec::new();
-        #[allow(clippy::cast_possible_truncation)]
         {
             params.extend_from_slice(&(d as u32).to_le_bytes());
             params.extend_from_slice(&(inter as u32).to_le_bytes());

@@ -84,6 +84,19 @@ fn put_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
+/// Serialize a `usize` field, refusing sizes that do not fit `u32`
+/// instead of silently truncating the on-disk length.
+fn put_len_u32(buf: &mut Vec<u8>, v: usize) -> Result<(), PersistError> {
+    let n = u32::try_from(v).map_err(|_| {
+        PersistError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "snapshot field exceeds u32",
+        ))
+    })?;
+    put_u32(buf, n);
+    Ok(())
+}
+
 fn get_u32(data: &[u8], off: &mut usize, what: &'static str) -> Result<u32, PersistError> {
     let end = off
         .checked_add(4)
@@ -105,10 +118,7 @@ pub fn save_snapshot(
 ) -> Result<(), PersistError> {
     let mut payload: Vec<u8> = Vec::new();
     put_u32(&mut payload, tier_to_u32(&snap.tier));
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        put_u32(&mut payload, snap.gdn_state.stride as u32);
-    }
+    put_len_u32(&mut payload, snap.gdn_state.stride)?;
     put_u32(&mut payload, snap.kv_len);
     for v in snap.last3 {
         put_u32(&mut payload, v);
@@ -134,28 +144,27 @@ pub fn save_snapshot(
         }
         None => payload.push(0),
     }
-    #[allow(clippy::cast_possible_truncation)]
-    put_u32(&mut payload, snap.gdn_state.data.len() as u32);
+    put_len_u32(&mut payload, snap.gdn_state.data.len())?;
     for x in &snap.gdn_state.data {
         payload.extend_from_slice(&x.to_le_bytes());
     }
-    #[allow(clippy::cast_possible_truncation)]
-    put_u32(&mut payload, snap.kv_pages.len() as u32);
+    put_len_u32(&mut payload, snap.kv_pages.len())?;
     for p in &snap.kv_pages {
         payload.extend_from_slice(&p.0);
     }
     let checksum: [u8; 32] = Sha256::digest(&payload).into();
     let key = snapshot_key(&snap.config_hash, tokens);
 
+    let header_len =
+        u32::try_from(HEADER_LEN).map_err(|_| PersistError::Truncated("header length"))?;
+    let payload_len = u64::try_from(payload.len()).map_err(|_| PersistError::TrailingBytes)?;
     let mut file = std::fs::File::create(path)?;
     file.write_all(MAGIC)?;
     file.write_all(&VERSION.to_le_bytes())?;
-    #[allow(clippy::cast_possible_truncation)]
-    file.write_all(&(HEADER_LEN as u32).to_le_bytes())?;
+    file.write_all(&header_len.to_le_bytes())?;
     file.write_all(&snap.config_hash)?;
     file.write_all(&key)?;
-    #[allow(clippy::cast_possible_truncation)]
-    file.write_all(&(payload.len() as u64).to_le_bytes())?;
+    file.write_all(&payload_len.to_le_bytes())?;
     file.write_all(&payload)?;
     file.write_all(&checksum)?;
     Ok(())
