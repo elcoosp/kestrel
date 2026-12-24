@@ -102,6 +102,11 @@ impl DaemonConfigFile {
     }
 }
 
+/// Pre-step GPU staging inputs (§6.2): every GDN layer's committed
+/// state plus every QSA layer's committed KV view, captured before a
+/// decode token commits and consumed by the two-CB iteration.
+type PreStepInputs = (Vec<Vec<f32>>, kestrel_metal::cpu_ref::DecodeKv);
+
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = x;
@@ -328,11 +333,11 @@ impl Drop for DaemonThreads {
 /// shared residual stream) of layers 0..[`StackGeom::cb_a_layers`].
 /// `CB_B` waits on `E`, executes the remaining full layer blocks
 /// (layers 2..N) and the §5.6 head — final `RMSNorm` + `lm_head` into
-/// the logits buffer. Requires an all-GDN geometry (the in-ICB QSA
-/// blocks are the next slice; hybrid geometries stay on the CPU
-/// forward). The loop's per-layer unique-expert counts — layer 0's
-/// feeds the session's §7.4 `m_est` EMA — and every stage output are
-/// verified against [`kestrel_metal::cpu_ref::decode_stack_cpu`]
+/// the logits buffer. Hybrid geometries included: every layer runs its
+/// §5.4 GDN block or §5.5 QSA block per the hybrid mask. The loop's
+/// per-layer unique-expert counts — layer 0's feeds the session's §7.4
+/// `m_est` EMA — and every stage output are verified against
+/// [`kestrel_metal::cpu_ref::decode_stack_cpu`]
 /// (fail-open: any mismatch latches the loop off; the CPU forward path
 /// continues). Off macOS — or without a Metal device — the daemon
 /// serves the CPU forward path only ([`Daemon::gpu`] is `None`); any
@@ -373,12 +378,12 @@ struct GpuLoop;
 /// head (final `RMSNorm` + `lm_head`), behind the `encodeWaitForEvent`
 /// the submit encodes (§6.3). The command lists come from
 /// [`kestrel_metal::graph::build_decode_stack_graph`] — the exact
-/// structure the all-host `row3_layer_stack` tests pin. Returns the
-/// loop plus the `E` signal handle for the T1 gap thread; `None`
-/// without a device/compatible geometry (the CPU forward path serves
-/// instead): no Metal device, a QSA layer anywhere in the stack (the
-/// in-ICB QSA blocks are the next slice), or geometry outside the
-/// sort's one-threadgroup grid (§5.3).
+/// structure the all-host `row3_layer_stack` (GDN) and
+/// `row3_hybrid_stack` (hybrid) tests pin. Returns the loop plus the
+/// `E` signal handle for the T1 gap thread; `None` without a
+/// device/compatible geometry (the CPU forward path serves instead):
+/// no Metal device, or geometry outside the sort's one-threadgroup
+/// grid (§5.3).
 #[cfg(target_os = "macos")]
 fn build_gpu_loop(config: &ModelConfig, weights: &ModelWeights) -> Option<(GpuLoop, EventSignal)> {
     let rt = MetalRuntime::new().ok()?;
@@ -862,32 +867,89 @@ impl Daemon {
         Ok(best.map(|(_, t)| t))
     }
 
+    /// The pre-step GPU staging inputs for one decode iteration (§6.2):
+    /// every GDN layer's committed state and every QSA layer's committed
+    /// KV view, captured before the token commits.
+    fn pre_step_gpu_inputs(&self, sid: u64) -> Option<PreStepInputs> {
+        self.sessions.get(&sid).map(|s| {
+            (
+                (0..self.config.n_gdn_layers)
+                    .filter_map(|l| s.fs.gdn_state(l).map(<[f32]>::to_vec))
+                    .collect(),
+                kestrel_metal::cpu_ref::DecodeKv {
+                    layers: (0..self.config.n_qsa_layers)
+                        .map(|o| s.fs.qsa_kv(o))
+                        .collect(),
+                },
+            )
+        })
+    }
+
+    /// Decode and commit one token through the real forward (§5.2
+    /// batch-invariant path), advancing the session's grammar DFA.
+    /// Returns the new DFA state plus the pre-step GPU staging inputs
+    /// captured before the commit (§6.2 — consumed by the two-CB
+    /// iteration on device hosts; CPU-only elsewhere).
+    ///
+    /// # Errors
+    /// The session is gone, or the forward rejects the token.
+    fn commit_decode_step(
+        &mut self,
+        sid: u64,
+        token: u32,
+        grammar: Option<&Arc<TokenDfa>>,
+    ) -> Result<(u32, PreStepInputs), String> {
+        let pre_step = self.pre_step_gpu_inputs(sid).unwrap_or_default();
+        let Some(session) = self.sessions.get_mut(&sid) else {
+            return Err("generate: session gone".to_string());
+        };
+        match session
+            .fs
+            .decode_step(&self.weights, token, Some(&mut session.trace))
+        {
+            Ok(hidden) => session.last_hidden = hidden,
+            Err(e) => return Err(format!("generate: decode: {e}")),
+        }
+        session.tokens.push(token);
+        if let Some(dfa) = grammar {
+            session.dfa_state = dfa
+                .step(session.dfa_state as usize, token)
+                .map_or(0, |s| u32::try_from(s).unwrap_or(u32::MAX));
+        }
+        Ok((session.dfa_state, pre_step))
+    }
+
     /// Drive one §6 two-CB iteration for the just-committed token. The
     /// loop stages the decode window's inputs — the committed token id
     /// (§6 GPU tokens buffer), every layer's real routing selections
     /// (from the forward's per-layer trace), every GDN layer's pre-step
-    /// committed state (captured before `decode_step` committed it), and
-    /// every layer's selected experts' gate/up/down matrices (§5.3
-    /// expert-major gather: each selected expert streamed once,
-    /// router-rank order) — writes the argument-buffer Frame, has the T1
+    /// committed state (captured before `decode_step` committed it),
+    /// every QSA layer's pre-step committed KV view (captured the same
+    /// way — the staged Q8 slots the §5.5 blocks attend over and append
+    /// to), and every layer's selected experts' gate/up/down matrices
+    /// (§5.3 expert-major gather: each selected expert streamed once,
+    /// router-rank order) — writes the argument-buffer Frame (with the
+    /// QSA window's rope position and committed KV length), has the T1
     /// gap thread signal `E` (§6.2), and submits `CB_A`/`CB_B` before
     /// waiting on the completion event.
     ///
-    /// Every GPU stage output — each layer's GDN chain, expert compute,
-    /// sort, the post-stack stream and the head logits — is then
-    /// verified against [`kestrel_metal::cpu_ref::decode_stack_cpu`] —
-    /// bitwise the real forward's decode (fail-open: any mismatch
-    /// latches the loop off) — and layer 0's unique-expert count `U`
-    /// folds into the session's §7.4 `m_est` EMA (the same quantity the
-    /// layer-0 slice fed). The numeric forward stays the CPU reference
-    /// (batch-invariant, Axiom 5); the GPU path runs the real model
-    /// graph's decode stack inside the static ICBs.
+    /// Every GPU stage output — each layer's GDN chain or §5.5 QSA
+    /// block, expert compute, sort, the post-stack stream and the head
+    /// logits — is then verified against
+    /// [`kestrel_metal::cpu_ref::decode_stack_cpu`] — bitwise the real
+    /// forward's decode (fail-open: any mismatch latches the loop off)
+    /// — and layer 0's unique-expert count `U` folds into the session's
+    /// §7.4 `m_est` EMA (the same quantity the layer-0 slice fed). The
+    /// numeric forward stays the CPU reference (batch-invariant, Axiom
+    /// 5); the GPU path runs the real model graph's decode stack inside
+    /// the static ICBs, hybrid geometries included.
     #[cfg(target_os = "macos")]
     fn drive_gpu_iteration(
         &mut self,
         sid: u64,
         gpu: &mut GpuLoop,
         pre_states: &[Vec<f32>],
+        kv: &kestrel_metal::cpu_ref::DecodeKv,
     ) -> Result<(), String> {
         // Per-layer selections: every MoE layer records one routing
         // event per committed token (§7.4 trace ρ measurement input).
@@ -917,7 +979,8 @@ impl Daemon {
         let value = gpu.next_value;
         gpu.next_value = gpu.next_value.wrapping_add(1).max(1);
         // Stage the decode window: token id, per-layer selections and
-        // gathered expert weights, per-layer pre-step GDN states (§6.2).
+        // gathered expert weights, per-layer pre-step GDN states, and
+        // per-QSA-layer pre-step committed KV views (§6.2).
         graph::stage_stack_iteration(
             &gpu.rt,
             &gpu.bufs,
@@ -926,6 +989,7 @@ impl Daemon {
             token,
             pre_states,
             &selections,
+            kv,
         )?;
         let g = &gpu.geom.graph;
         let params = SortParams {
@@ -939,7 +1003,7 @@ impl Daemon {
             vocab: u32::try_from(g.vocab).unwrap_or(u32::MAX),
             d_model: u32::try_from(g.d_model).unwrap_or(u32::MAX),
         };
-        let frame = IterationFrame::from_params(
+        let mut frame = IterationFrame::from_params(
             u32::try_from(value - 1).unwrap_or(u32::MAX),
             0,
             &params,
@@ -947,6 +1011,12 @@ impl Daemon {
             value,
             &embed,
         );
+        // §5.5 QSA window: the decode position and committed KV length
+        // the three dynamic §5.5 kernels read (zero for GDN-only
+        // geometries — those kernels are not dispatched).
+        if let Some(view) = kv.layers.first() {
+            frame.set_qsa_window(u64::from(view.kv_len), u64::from(view.kv_len));
+        }
         gpu.two_cb.write_frame(&frame).map_err(|e| e.to_string())?;
         // §6.2: the T1 gap thread signals E after the staging is done.
         self.threads.gap_signal(value)?;
@@ -970,6 +1040,7 @@ impl Daemon {
             token,
             pre_states,
             &selections,
+            kv,
         )?;
         let unique = uniques.first().copied().unwrap_or(0);
         let session = self
@@ -991,10 +1062,17 @@ impl Daemon {
     /// latch the loop off on any failure (fail-open: the CPU forward
     /// path continues serving; `gpu_errors` counts the latches).
     #[cfg(target_os = "macos")]
-    fn run_gpu_iteration(&mut self, sid: u64, pre_states: &[Vec<f32>]) {
+    fn run_gpu_iteration(
+        &mut self,
+        sid: u64,
+        pre_states: &[Vec<f32>],
+        kv: &kestrel_metal::cpu_ref::DecodeKv,
+    ) {
         let mut gpu = self.gpu.take();
         if let Some(loop_) = gpu.as_mut()
-            && self.drive_gpu_iteration(sid, loop_, pre_states).is_err()
+            && self
+                .drive_gpu_iteration(sid, loop_, pre_states, kv)
+                .is_err()
         {
             gpu = None;
             self.gpu_errors += 1;
@@ -1221,48 +1299,22 @@ impl Daemon {
                     break;
                 }
             };
-            // §6/§8.3: the GPU recurrence consumes every GDN layer's
-            // committed state *before* this token commits it (macOS
-            // only; ordinals == model layers in the GDN-stack slice).
-            #[cfg(target_os = "macos")]
-            let pre_states: Vec<Vec<f32>> = self
-                .sessions
-                .get(&sid)
-                .map(|s| {
-                    (0..self.config.n_gdn_layers)
-                        .filter_map(|l| s.fs.gdn_state(l).map(<[f32]>::to_vec))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let dfa_state;
+            // §5.2 decode + commit, with the pre-step GPU staging
+            // inputs captured before the commit (§6.2).
+            let (dfa_state, _pre_step) = match self.commit_decode_step(sid, token, grammar.as_ref())
             {
-                let Some(session) = self.sessions.get_mut(&sid) else {
+                Ok(out) => out,
+                Err(msg) => {
+                    failure = Some(msg);
                     break;
-                };
-                match session
-                    .fs
-                    .decode_step(&self.weights, token, Some(&mut session.trace))
-                {
-                    Ok(hidden) => session.last_hidden = hidden,
-                    Err(e) => {
-                        failure = Some(format!("generate: decode: {e}"));
-                        break;
-                    }
                 }
-                session.tokens.push(token);
-                if let Some(dfa) = &grammar {
-                    session.dfa_state = dfa
-                        .step(session.dfa_state as usize, token)
-                        .map_or(0, |s| u32::try_from(s).unwrap_or(u32::MAX));
-                }
-                dfa_state = session.dfa_state;
-            }
+            };
             // §6 two-CB iteration (macOS + device): stage the decode
             // window, submit the static ICBs, verify every stage output
             // against the CPU oracle, and fold `U` into `m_est`.
             #[cfg(target_os = "macos")]
             {
-                self.run_gpu_iteration(sid, &pre_states);
+                self.run_gpu_iteration(sid, &_pre_step.0, &_pre_step.1);
             }
             batch.push(token);
             generated += 1;
