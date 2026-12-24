@@ -2,6 +2,32 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// ---- §6 CB_A embed dispatch (Days 9–12 slice 3: model graph in the ICBs) ----
+
+// The embed kernel's params window: the Frame's bytes 36..48
+// (two_cb::EmbedParams::FRAME_OFFSET), bound by the static ICB embed
+// command as its params — per-iteration state flows only through the
+// argument buffer (§5.1).
+struct EmbedParams { uint n_nodes; uint vocab; uint d_model; };
+
+// Embed the active tree nodes (§5.7 "embed (tree nodes)"; §6 "CB_A(i+1)
+// (embed + layers 0–1) … consumes the next window's tokens from a GPU
+// buffer"): hidden[node * d_model + i] = table[tokens[node] * d_model + i].
+// One thread per (node, dim); out-of-range ids (never produced by the
+// daemon — the forward validates tokens before staging) read as a zero
+// row instead of touching the table.
+kernel void embed(device const float* table [[buffer(0)]],
+                  device const uint* tokens [[buffer(1)]],
+                  device float* hidden [[buffer(2)]],
+                  constant EmbedParams& p [[buffer(3)]],
+                  uint i [[thread_position_in_grid]]) {
+    if (i >= p.n_nodes * p.d_model) return;
+    uint node = i / p.d_model;
+    uint dim = i % p.d_model;
+    uint t = tokens[node];
+    hidden[i] = (t < p.vocab) ? table[(t * p.d_model) + dim] : 0.0f;
+}
+
 struct GemvParams { uint rows; uint cols; uint padded_cols; };
 
 // Q4A64 GEMV over plane-split T8×256 tiles (§4.2, §5.2): one 32-lane
