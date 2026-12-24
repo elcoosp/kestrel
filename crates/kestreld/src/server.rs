@@ -6,18 +6,25 @@
 //! logits with grammar masking §9). T0 (submission) is the serve loop
 //! and T3 (executor) the inline generation steps; on GPU hosts the
 //! generation loop additionally drives the §6 two-command-buffer
-//! iteration lifecycle (`kestrel_metal::two_cb`: static ICBs +
-//! argument buffers + `MTLSharedEvent`) — `CB_A` the model graph's
-//! first dispatch chain (Days 9–12 slice 3): the §5.7 `embed` of the
-//! committed token staged into the §6 GPU tokens buffer, then the
-//! layer-0 router projection over the GPU embed output (§5.1 barrier),
-//! `CB_B` the §5.3 expert-major `route_select_sort` over the token's
-//! real routing selections, whose unique-expert counts feed the
-//! session's §7.4 `m_est` EMA. The GPU embed/logit/sort outputs are
-//! verified against the CPU oracles per iteration (fail-open). The T2
-//! engram-gather thread joins the worker set with the §4.3 Engram
-//! tier; the retired synthetic gather fed hash scores, not the
-//! forward.
+//! iteration lifecycle (`kestrel_metal::two_cb` + `kestrel_metal::graph`):
+//! static ICBs + argument buffers + `MTLSharedEvent`, with `CB_A` the
+//! model graph's layer-0 decode block — the §5.7 `embed` of the
+//! committed token staged into the §6 GPU tokens buffer, the §5.4 GDN
+//! attention chain over the staged pre-step state (`RMSNorm` → fused
+//! in-projections → sigmoid β/α → `gdn_recurrence` → out-projection →
+//! residual), and the layer-0 router projection over the true
+//! post-attention input (§5.1 barrier via ICB segments, the plan's R5
+//! fallback) — and `CB_B` the §5.3 expert-major block over the token's
+//! real routing selections: `route_select_sort`, the selected experts'
+//! `moe_gate_up_silu` (gathered once per iteration, §5.3 expert-major
+//! streaming), the weighted `moe_down`, and the residual add into the
+//! stream. Every GPU stage's output is verified against the CPU oracle
+//! (`kestrel_metal::cpu_ref::layer0_forward_cpu`, bitwise the real
+//! forward — pinned by the `row3_layer_stack` tests) per iteration
+//! (fail-open), and the unique-expert counts feed the session's §7.4
+//! `m_est` EMA. The remaining slice of the Days 9–12 row is the rest of
+//! the layer stack (layers 1..N incl. QSA + head) inside the ICBs; the
+//! committed tokens stay CPU-forward-exact either way.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -36,7 +43,7 @@ use kestrel_metal::EventSignal;
 #[cfg(target_os = "macos")]
 use kestrel_metal::two_cb::{EmbedParams, IterationFrame, SortParams, TwoCbLoop};
 #[cfg(target_os = "macos")]
-use kestrel_metal::{GpuBuffer, IndirectCommand, MetalRuntime};
+use kestrel_metal::{MetalRuntime, graph};
 use kestrel_shm::protocol::{
     Append, Checkpoint, DropSnapshot, Error as ErrorFrame, Fork, Generate, Hello, HelloAck,
     KIND_APPEND, KIND_CANCEL, KIND_CHECKPOINT, KIND_DROP_SNAPSHOT, KIND_ERROR, KIND_FORK,
@@ -310,167 +317,42 @@ impl Drop for DaemonThreads {
 
 /// macOS GPU decode loop (§1: the daemon is the sole `MTLDevice`
 /// owner; §6: the two-CB iteration lifecycle drives the per-iteration
-/// GPU dispatch). `CB_A` executes the first real dispatch chain of the
-/// model graph (Days 9–12 slice 3): the §5.7 `embed` of the committed
-/// token — staged into a GPU tokens buffer, §6 "consumes the next
-/// window's tokens from a GPU buffer" — followed (§5.1 barrier) by the
-/// layer-0 router projection consuming the GPU embed output. `CB_B`
-/// executes the §5.3 expert-major `route_select_sort` over the
-/// committed token's real routing selections, staged into GPU buffers
-/// per iteration. The loop's unique-expert count `U` feeds the
-/// session's §7.4 `m_est` EMA, and the GPU embed output is verified
-/// bitwise against the CPU forward's embedding row (fail-open).
+/// GPU dispatch). `CB_A` executes the model graph's layer-0 decode
+/// block (Days 9–12 remaining slice, layer-0 vertical): the §5.7
+/// `embed` of the committed token — staged into a GPU tokens buffer,
+/// §6 "consumes the next window's tokens from a GPU buffer" — then,
+/// behind §5.1 barrier segments, the §5.4 GDN attention chain over the
+/// staged pre-step state and the layer-0 router projection over the
+/// true post-attention input. `CB_B` executes the §5.3 expert-major
+/// block: `route_select_sort` over the committed token's real routing
+/// selections (staged per iteration), the selected experts'
+/// `moe_gate_up_silu`, the weighted `moe_down`, and the residual add.
+/// The loop's unique-expert count `U` feeds the session's §7.4 `m_est`
+/// EMA, and every stage output is verified against
+/// [`kestrel_metal::cpu_ref::layer0_forward_cpu`] (fail-open: any
+/// mismatch latches the loop off; the CPU forward path continues).
 /// Off macOS — or without a Metal device — the daemon serves the CPU
 /// forward path only ([`Daemon::gpu`] is `None`); any GPU failure
 /// latches the loop off (`gpu_errors`).
 #[cfg(target_os = "macos")]
 struct GpuLoop {
     two_cb: TwoCbLoop,
-    /// Staged `(expert, node, weight)` selections (one node, `top_k`).
-    sel_buf: GpuBuffer,
-    /// Expert-major output rows `(n_experts + 1) × 1` (verified against
-    /// the CPU oracle per iteration).
-    rows_buf: GpuBuffer,
-    /// Per-expert member counts (verified against the CPU oracle).
-    counts_buf: GpuBuffer,
-    /// In-kernel reduced unique-expert union `U` (§7.1).
-    summary_buf: GpuBuffer,
-    /// Staged committed token ids (one per node; §6 GPU tokens buffer).
-    token_buf: GpuBuffer,
-    /// `CB_A`'s embed output (`node_count × d_model` f32) — the router
-    /// GEMV's input and the bitwise verification target.
-    hidden_buf: GpuBuffer,
-    /// `CB_A`'s router-logit output (`n_experts` f32; verified against the
-    /// CPU dense GEMV over the CPU embedding row).
-    logits_buf: GpuBuffer,
-    /// ICB-bound weight buffers (embed table + layer-0 router) kept
-    /// alive for the loop's lifetime — the static ICB slots reference
-    /// them, so they must outlive every submitted iteration.
-    _weights_keepalive: Vec<GpuBuffer>,
-    n_experts: usize,
-    top_k: usize,
-    d_model: usize,
-    vocab: usize,
-    /// Staged decode-window width `W` (§7.3; 1 node while the daemon
-    /// commits one token per iteration — the buffer geometry is
-    /// parameterized so a later slice widens the window).
-    nodes: usize,
+    /// The layer-0 graph's buffers (§6 CB_A/CB_B bindings): staged
+    /// inputs (token ids, selections, pre-step state, gathered expert
+    /// weights), scratch the ICB commands sequence through, and the
+    /// layer-0 weight matrices the static slots reference — all kept
+    /// alive for the loop's lifetime. Declared after `two_cb` so the
+    /// buffers outlive the encoded ICBs at drop.
+    bufs: graph::Layer0Buffers,
+    /// Static graph geometry (§5.1 "encoded once at init"; the staged
+    /// decode window is one node while the daemon commits one token per
+    /// iteration — the geometry parameterizes a later slice's wider
+    /// window).
+    geom: graph::GraphGeom,
     /// Monotonic `E`/`E'` value for the next iteration (starts at 1).
     next_value: u64,
     /// The owning runtime — kept alive last (device/queue/library).
     rt: MetalRuntime,
-}
-
-/// Per-iteration GPU-side output verification (the fail-open contract):
-/// every committed iteration's outputs are checked against the CPU
-/// oracles before they influence any controller statistic.
-#[cfg(target_os = "macos")]
-impl GpuLoop {
-    /// Verify `CB_A`'s embed output bitwise against the CPU embedding row
-    /// of `token`, `CB_A`'s router logits against the CPU dense GEMV over
-    /// that row, and `CB_B`'s expert-major sort against the CPU oracle
-    /// over the staged `sel_bytes` (counts, members, union). Returns the
-    /// GPU's unique-expert union `U` on success.
-    ///
-    /// # Errors
-    /// A descriptive mismatch message — the caller latches the loop off
-    /// (fail-open; the CPU forward path continues).
-    fn verify_outputs(
-        &self,
-        weights: &ModelWeights,
-        token: u32,
-        params: &SortParams,
-        sel_bytes: &[u8],
-    ) -> Result<u32, String> {
-        // 1: the embed dispatch is a pure table-row copy — bitwise.
-        let row = weights
-            .embed
-            .row(usize::try_from(token).unwrap_or(usize::MAX));
-        let gpu_embed = self.rt.read_f32s(&self.hidden_buf, self.d_model);
-        for (i, (&g, &e)) in gpu_embed.iter().zip(row).enumerate() {
-            if g.to_bits() != e.to_bits() {
-                return Err(format!(
-                    "two-cb embed mismatch at dim {i}: gpu {g} vs cpu {e}"
-                ));
-            }
-        }
-        // 2: the router logits over the GPU embed output vs the CPU
-        // dense GEMV over the CPU embedding row (reassociation tolerance).
-        let gpu_logits = self.rt.read_f32s(&self.logits_buf, self.n_experts);
-        let want = kestrel_metal::cpu_ref::dense_gemv_cpu(
-            &weights.layers.first().expect("layer 0").moe.router.data,
-            self.n_experts,
-            self.d_model,
-            row,
-        );
-        for (i, (&g, &w)) in gpu_logits.iter().zip(&want).enumerate() {
-            if (g - w).abs() > 1e-2 {
-                return Err(format!(
-                    "two-cb router logit {i} mismatch: gpu {g} vs cpu {w}"
-                ));
-            }
-        }
-        // 3: the expert-major sort vs the CPU oracle (counts, members,
-        // union) — the same contract the kernel tests pin.
-        let staged_sels: Vec<kestrel_metal::RouteSel> = (0..self.nodes * self.top_k)
-            .map(|i| {
-                let o = i * 12;
-                kestrel_metal::RouteSel {
-                    expert: u32::from_le_bytes(sel_bytes[o..o + 4].try_into().expect("sel expert")),
-                    node: u32::from_le_bytes(sel_bytes[o + 4..o + 8].try_into().expect("sel node")),
-                    weight: f32::from_le_bytes(
-                        sel_bytes[o + 8..o + 12].try_into().expect("sel weight"),
-                    ),
-                }
-            })
-            .collect();
-        let mut oracle_rows = vec![
-            kestrel_metal::RouteMember {
-                node: 0,
-                weight: 0.0
-            };
-            (self.n_experts + 1) * self.nodes
-        ];
-        let mut oracle_counts = vec![0u32; self.n_experts + 1];
-        let mut oracle_unique = 0u32;
-        kestrel_metal::cpu_ref::route_select_sort_cpu(
-            &staged_sels,
-            params,
-            &mut oracle_rows,
-            &mut oracle_counts,
-            &mut oracle_unique,
-        );
-        let gpu_counts = self.rt.read_u32s(&self.counts_buf, self.n_experts + 1);
-        if gpu_counts != oracle_counts {
-            return Err(format!(
-                "two-cb sort counts mismatch: gpu {gpu_counts:?} vs oracle {oracle_counts:?}"
-            ));
-        }
-        let gpu_members = self
-            .rt
-            .read_u32s(&self.rows_buf, (self.n_experts + 1) * self.nodes * 2);
-        for (slot, count) in oracle_counts.iter().enumerate() {
-            for k in 0..*count as usize {
-                let idx = (slot * self.nodes + k) * 2;
-                let node = gpu_members[idx];
-                let weight = f32::from_bits(gpu_members[idx + 1]);
-                let want = &oracle_rows[slot * self.nodes + k];
-                if node != want.node || (weight - want.weight).abs() > 1e-6 {
-                    return Err(format!(
-                        "two-cb sort member (slot {slot}, k {k}) mismatch: gpu ({node}, {weight}) vs oracle ({}, {})",
-                        want.node, want.weight
-                    ));
-                }
-            }
-        }
-        let unique = self.rt.read_u32s(&self.summary_buf, 1)[0];
-        if usize::try_from(unique).unwrap_or(0) != usize::try_from(oracle_unique).unwrap_or(0) {
-            return Err(format!(
-                "two-cb unique-expert union mismatch: gpu {unique} vs oracle {oracle_unique}"
-            ));
-        }
-        Ok(unique)
-    }
 }
 
 /// Off macOS no Metal device exists; the daemon never builds a loop
@@ -479,110 +361,107 @@ impl GpuLoop {
 struct GpuLoop;
 
 /// Build the §6 two-CB loop for the daemon (macOS + device present):
-/// `CB_A` = the model graph's first two dispatches — the §5.7 `embed` of
-/// the committed token (argument-buffer params at Frame offset 36),
-/// then (§5.1 barrier) the layer-0 router projection whose input is the
-/// GPU embed output; `CB_B` = the expert-major sort whose params come
-/// from the argument buffer (offset 4). Returns the loop plus the `E`
-/// signal handle for the T1 gap thread.
+/// `CB_A` = the layer-0 decode block — the §5.7 `embed` of the
+/// committed token (argument-buffer params at Frame offset 36), the
+/// §5.4 GDN attention chain over the staged pre-step state, and the
+/// layer-0 router projection over the true post-attention input;
+/// `CB_B` = the §5.3 expert-major block over the token's real routing
+/// selections (sort → gathered expert compute → weighted down →
+/// residual). The command lists come from
+/// [`kestrel_metal::graph::build_layer0_graph`] — the exact structure
+/// the all-host `row3_layer_stack` tests pin. Returns the loop plus
+/// the `E` signal handle for the T1 gap thread; `None` without a
+/// device/compatible geometry (the CPU forward path serves instead).
 #[cfg(target_os = "macos")]
 fn build_gpu_loop(config: &ModelConfig, weights: &ModelWeights) -> Option<(GpuLoop, EventSignal)> {
+    use kestrel_core::forward::AttnWeights;
+    use kestrel_metal::graph::layer0_sizes;
+    // The graph mirrors the GDN layer-0 block (§5.4); a QSA layer 0
+    // waits for the full layer-stack slice (RoPE + paged attention).
+    if config.is_qsa_layer(0) {
+        return None;
+    }
+    let lw = weights.layers.first()?;
+    let gw = match &lw.attn {
+        AttnWeights::Gdn(g) => g,
+        AttnWeights::Qsa(_) => return None,
+    };
     let rt = MetalRuntime::new().ok()?;
-    let n_experts = config.n_experts;
-    let top_k = config.top_k;
-    let d_model = config.d_model;
-    let vocab = config.vocab;
+    let geom = graph::GraphGeom::from_config(config);
     // §5.3's sort runs one threadgroup of n_experts + 1 threads (the
     // Metal threadgroup limit is 1024); bigger geometries wait for the
     // multi-threadgroup kernel variant.
-    if n_experts == 0 || top_k == 0 || n_experts + 1 > 1024 || d_model == 0 || vocab == 0 {
+    if geom.n_experts == 0
+        || geom.top_k == 0
+        || geom.n_experts + 1 > 1024
+        || geom.d_model == 0
+        || geom.vocab == 0
+    {
         return None;
     }
-    let (arg_buf, _arg_len) = rt.new_frame_argument_buffer().ok()?;
-    let router = &weights.layers.first()?.moe.router;
-    let to_f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
-    let router_buf = rt.buffer_from_bytes(&to_f32_bytes(&router.data)).ok()?;
-    let embed_buf = rt
-        .buffer_from_bytes(&to_f32_bytes(&weights.embed.data))
-        .ok()?;
-    // Decode window: one node per iteration (B=1, §7.3 hybrid tree
-    // slices widen the staged buffers). The embed output doubles as the
-    // router GEMV's input (the layer-0 router consumes the layer-0
-    // input, §5.3).
-    let nodes = 1usize;
-    let token_buf = rt.buffer_zeroed(nodes * 4).ok()?;
-    let hidden_buf = rt.buffer_zeroed(nodes * d_model * 4).ok()?;
-    let logits_buf = rt.buffer_zeroed(n_experts * 4).ok()?;
-    let sel_buf = rt
-        .buffer_zeroed(top_k * core::mem::size_of::<kestrel_metal::RouteSel>())
-        .ok()?;
-    let rows_buf = rt
-        .buffer_zeroed((n_experts + 1) * core::mem::size_of::<kestrel_metal::RouteMember>())
-        .ok()?;
-    let counts_buf = rt.buffer_zeroed((n_experts + 1) * 4).ok()?;
-    let summary_buf = rt.buffer_zeroed(4).ok()?;
-
-    let mut mat_params = Vec::with_capacity(8);
-    mat_params.extend_from_slice(&u32::try_from(n_experts).unwrap_or(u32::MAX).to_le_bytes());
-    mat_params.extend_from_slice(&u32::try_from(d_model).unwrap_or(u32::MAX).to_le_bytes());
-
-    // CB_A (prologue) command 1: the §5.7 embed — its params window is
-    // the Frame's embed geometry at byte offset 36 (§5.1 argument
-    // buffer; no event wait, §6.1).
-    let embed_cmd = IndirectCommand::with_arg_offset(
-        "embed",
-        vec![embed_buf.clone(), token_buf.clone(), hidden_buf.clone()],
-        kestrel_metal::two_cb::EmbedParams::FRAME_OFFSET,
-        Vec::new(),
-        nodes * d_model,
-        32,
-        false,
-    );
-    // CB_A command 2: the router projection — depends on the embed
-    // output (§5.1 barrier; the segment split orders the dispatches).
-    let router_cmd = IndirectCommand::new(
-        "dense_gemv",
-        vec![router_buf.clone(), hidden_buf.clone(), logits_buf.clone()],
-        mat_params,
-        n_experts,
-        32,
-    );
-    let prologue = vec![embed_cmd, router_cmd];
-    // CB_B (layers + head): the §5.3 expert-major sort; its params are
-    // the argument buffer at byte offset 4 (§5.1 — per-iteration state
-    // flows only through the argument buffer, never a re-encode).
-    let layers = vec![IndirectCommand::with_arg_offset(
-        "route_select_sort",
-        vec![
-            sel_buf.clone(),
-            rows_buf.clone(),
-            counts_buf.clone(),
-            summary_buf.clone(),
-            arg_buf.clone(),
-        ],
-        SortParams::FRAME_OFFSET,
-        Vec::new(),
-        n_experts + 1,
-        n_experts + 1,
-        false,
-    )];
-    let (two_cb, event_signal) = TwoCbLoop::new(&rt, &prologue, &layers, &arg_buf).ok()?;
+    let s = layer0_sizes(&geom);
+    let zbuf = |n: usize| rt.buffer_zeroed(n).ok();
+    let to_f32 = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+    // Layer-0 weight matrices: the static ICB slots reference them, so
+    // they live in the loop's buffer bag for its whole lifetime.
+    let embed_table = rt.buffer_from_bytes(&to_f32(&weights.embed.data)).ok()?;
+    let wq = rt.buffer_from_bytes(&to_f32(&gw.wq.data)).ok()?;
+    let wk = rt.buffer_from_bytes(&to_f32(&gw.wk.data)).ok()?;
+    let wv = rt.buffer_from_bytes(&to_f32(&gw.wv.data)).ok()?;
+    let w_beta = rt.buffer_from_bytes(&to_f32(&gw.w_beta.data)).ok()?;
+    let w_alpha = rt.buffer_from_bytes(&to_f32(&gw.w_alpha.data)).ok()?;
+    let wo = rt.buffer_from_bytes(&to_f32(&gw.wo.data)).ok()?;
+    let norm_attn = rt.buffer_from_bytes(&to_f32(&lw.norm_attn)).ok()?;
+    let norm_moe = rt.buffer_from_bytes(&to_f32(&lw.norm_moe)).ok()?;
+    let router_w = rt.buffer_from_bytes(&to_f32(&lw.moe.router.data)).ok()?;
+    // Staged + scratch buffers (§6.2 gap-thread staging targets).
+    let bufs = graph::Layer0Buffers {
+        arg: zbuf(s.arg)?,
+        token: zbuf(s.token)?,
+        embed_table,
+        embed_out: zbuf(s.embed_out)?,
+        x: zbuf(s.x)?,
+        normed: zbuf(s.normed)?,
+        wq,
+        wk,
+        wv,
+        w_beta,
+        w_alpha,
+        wo,
+        norm_attn,
+        norm_moe,
+        router_w,
+        q: zbuf(s.q)?,
+        k: zbuf(s.k)?,
+        v: zbuf(s.v)?,
+        beta: zbuf(s.beta)?,
+        alpha: zbuf(s.alpha)?,
+        state: zbuf(s.state)?,
+        gdn_out: zbuf(s.gdn_out)?,
+        proj: zbuf(s.proj)?,
+        router_logits: zbuf(s.router_logits)?,
+        sel: zbuf(s.sel)?,
+        rows: zbuf(s.rows)?,
+        counts: zbuf(s.counts)?,
+        summary: zbuf(s.summary)?,
+        inter: zbuf(s.inter)?,
+        gate_stage: (0..geom.top_k)
+            .map(|_| zbuf(s.gate_up_slot))
+            .collect::<Option<Vec<_>>>()?,
+        up_stage: (0..geom.top_k)
+            .map(|_| zbuf(s.gate_up_slot))
+            .collect::<Option<Vec<_>>>()?,
+        down_stage: zbuf(s.down_stage)?,
+        moe_weights: zbuf(s.moe_weights)?,
+        moe_out: zbuf(s.moe_out)?,
+    };
+    let (prologue, layers) = graph::build_layer0_graph(&geom, &bufs);
+    let (two_cb, event_signal) = TwoCbLoop::new(&rt, &prologue, &layers, &bufs.arg).ok()?;
     Some((
         GpuLoop {
             two_cb,
-            sel_buf,
-            rows_buf,
-            counts_buf,
-            summary_buf,
-            token_buf,
-            hidden_buf,
-            logits_buf,
-            _weights_keepalive: vec![router_buf, embed_buf],
-            n_experts,
-            top_k,
-            d_model,
-            vocab,
-            nodes,
+            bufs,
+            geom,
             next_value: 1,
             rt,
         },
@@ -1046,21 +925,36 @@ impl Daemon {
         Ok(best.map(|(_, t)| t))
     }
 
-    /// Drive one §6 two-CB iteration for the just-committed token. The
-    /// loop stages the committed token id (§6 GPU tokens buffer) and the
-    /// real routing selections, writes the argument-buffer Frame (sort
-    /// window + embed window), has the T1 gap thread signal `E` (§6.2),
-    /// and submits `CB_A`/`CB_B` before waiting on the completion event.
-    ///
-    /// The GPU embed output is verified bitwise against the CPU forward's
-    /// embedding row (fail-open), and the GPU's unique-expert count `U`
-    /// folds into the session's §7.4 `m_est` EMA. The numeric forward stays the CPU
-    /// reference (batch-invariant, Axiom 5); the GPU path consumes the
-    /// real session data, produces the real controller statistic, and
-    /// runs the model graph's first dispatch chain (embed → layer-0
-    /// router) inside the static ICBs.
+    /// Little-endian f32 bytes (per-iteration staging payloads).
     #[cfg(target_os = "macos")]
-    fn drive_gpu_iteration(&mut self, sid: u64, gpu: &mut GpuLoop) -> Result<(), String> {
+    fn f32_le_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|f| f.to_le_bytes()).collect()
+    }
+
+    /// Drive one §6 two-CB iteration for the just-committed token. The
+    /// loop stages the decode window's inputs — the committed token id
+    /// (§6 GPU tokens buffer), the real layer-0 routing selections, the
+    /// pre-step committed GDN state (`pre_state`, captured before
+    /// `decode_step` committed it), and the selected experts' gate/up/
+    /// down matrices (§5.3 expert-major gather: each selected expert
+    /// streamed once, router-rank order) — writes the argument-buffer
+    /// Frame, has the T1 gap thread signal `E` (§6.2), and submits
+    /// `CB_A`/`CB_B` before waiting on the completion event.
+    ///
+    /// Every GPU stage output is then verified against
+    /// [`kestrel_metal::cpu_ref::layer0_forward_cpu`] — bitwise the real
+    /// forward's layer-0 computation (fail-open: any mismatch latches
+    /// the loop off) — and the GPU's unique-expert count `U` folds into
+    /// the session's §7.4 `m_est` EMA. The numeric forward stays the CPU
+    /// reference (batch-invariant, Axiom 5); the GPU path runs the real
+    /// model graph's layer-0 block inside the static ICBs.
+    #[cfg(target_os = "macos")]
+    fn drive_gpu_iteration(
+        &mut self,
+        sid: u64,
+        gpu: &mut GpuLoop,
+        pre_state: &[f32],
+    ) -> Result<(), String> {
         let staged = {
             let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
             let sel = session
@@ -1079,9 +973,11 @@ impl Daemon {
         if selections.is_empty() {
             return Ok(());
         }
-        if usize::try_from(token).is_ok_and(|t| t >= gpu.vocab) {
+        if usize::try_from(token).is_ok_and(|t| t >= gpu.geom.vocab) {
             return Err(format!("generate: staged token {token} out of vocab"));
         }
+        let lw = self.weights.layers.first().ok_or("generate: no layers")?;
+        let moe = &lw.moe;
         let value = gpu.next_value;
         gpu.next_value = gpu.next_value.wrapping_add(1).max(1);
         // Stage the decode window's nodes: one committed token id per
@@ -1089,10 +985,10 @@ impl Daemon {
         // buffer") and `top_k` selections per node; surplus slots get
         // u32::MAX (matches no routed expert, no shared id).
         gpu.rt
-            .write_buffer_bytes(&gpu.token_buf, &token.to_le_bytes());
-        let mut sel_bytes = Vec::with_capacity(gpu.nodes * gpu.top_k * 12);
-        for n in 0..gpu.nodes {
-            for i in 0..gpu.top_k {
+            .write_buffer_bytes(&gpu.bufs.token, &token.to_le_bytes());
+        let mut sel_bytes = Vec::with_capacity(gpu.geom.nodes * gpu.geom.top_k * 12);
+        for n in 0..gpu.geom.nodes {
+            for i in 0..gpu.geom.top_k {
                 // Node 0 carries the committed token's real selections;
                 // further nodes (future tree slices) stage empty for now.
                 let sel = if n == 0 { selections.get(i) } else { None };
@@ -1109,23 +1005,64 @@ impl Daemon {
                 }
             }
         }
-        gpu.rt.write_buffer_bytes(&gpu.sel_buf, &sel_bytes);
+        gpu.rt.write_buffer_bytes(&gpu.bufs.sel, &sel_bytes);
+        // Stage the pre-step GDN state (§8.3 committed state through the
+        // previous token); the recurrence updates the buffer in place
+        // and the verifier reads the post-state back.
+        gpu.rt
+            .write_buffer_bytes(&gpu.bufs.state, &Self::f32_le_bytes(pre_state));
+        // §5.3 expert-major gather: each selected expert's gate/up/down
+        // matrices stream into the staging buffers exactly once, in
+        // router-rank order; unselected slots stay zero with weight 0
+        // (their contribution is exactly 0 in the fixed-order reduce).
+        let d = gpu.geom.d_model;
+        let inter = gpu.geom.expert_inter;
+        let mut down_bytes = vec![0u8; gpu.geom.top_k * d * inter * 4];
+        let mut weight_bytes = Vec::with_capacity(gpu.geom.top_k * 4);
+        for k in 0..gpu.geom.top_k {
+            let picked = selections.get(k).and_then(|&(expert, weight)| {
+                usize::try_from(expert)
+                    .ok()
+                    .filter(|&e| e < gpu.geom.n_experts)
+                    .map(|e| (e, weight))
+            });
+            match picked {
+                Some((e, weight)) => {
+                    gpu.rt.write_buffer_bytes(
+                        &gpu.bufs.gate_stage[k],
+                        &Self::f32_le_bytes(&moe.gate[e].data),
+                    );
+                    gpu.rt.write_buffer_bytes(
+                        &gpu.bufs.up_stage[k],
+                        &Self::f32_le_bytes(&moe.up[e].data),
+                    );
+                    let off = k * d * inter * 4;
+                    down_bytes[off..off + d * inter * 4]
+                        .copy_from_slice(&Self::f32_le_bytes(&moe.down[e].data));
+                    weight_bytes.extend_from_slice(&weight.to_le_bytes());
+                }
+                None => weight_bytes.extend_from_slice(&0.0f32.to_le_bytes()),
+            }
+        }
+        gpu.rt.write_buffer_bytes(&gpu.bufs.down_stage, &down_bytes);
+        gpu.rt
+            .write_buffer_bytes(&gpu.bufs.moe_weights, &weight_bytes);
         let params = SortParams {
-            w: u32::try_from(gpu.nodes).unwrap_or(u32::MAX),
-            topk: u32::try_from(gpu.top_k).unwrap_or(u32::MAX),
-            n_experts: u32::try_from(gpu.n_experts).unwrap_or(u32::MAX),
-            shared: u32::try_from(gpu.n_experts).unwrap_or(u32::MAX),
+            w: u32::try_from(gpu.geom.nodes).unwrap_or(u32::MAX),
+            topk: u32::try_from(gpu.geom.top_k).unwrap_or(u32::MAX),
+            n_experts: u32::try_from(gpu.geom.n_experts).unwrap_or(u32::MAX),
+            shared: u32::MAX,
         };
         let embed = EmbedParams {
-            n_nodes: u32::try_from(gpu.nodes).unwrap_or(u32::MAX),
-            vocab: u32::try_from(gpu.vocab).unwrap_or(u32::MAX),
-            d_model: u32::try_from(gpu.d_model).unwrap_or(u32::MAX),
+            n_nodes: u32::try_from(gpu.geom.nodes).unwrap_or(u32::MAX),
+            vocab: u32::try_from(gpu.geom.vocab).unwrap_or(u32::MAX),
+            d_model: u32::try_from(gpu.geom.d_model).unwrap_or(u32::MAX),
         };
         let frame = IterationFrame::from_params(
             u32::try_from(value - 1).unwrap_or(u32::MAX),
             0,
             &params,
-            gpu.top_k,
+            gpu.geom.top_k,
             value,
             &embed,
         );
@@ -1138,12 +1075,21 @@ impl Daemon {
         if !gpu.two_cb.wait_iteration(value, 1_000) {
             return Err("two-cb iteration timed out (wedged GPU?)".to_string());
         }
-        // Fail-open verification: the GPU embed output must be bitwise
-        // identical to the CPU embedding row, the router logits must
-        // match the CPU dense GEMV, and the expert-major sort must agree
-        // with the CPU oracle (Axiom 5; any mismatch latches the loop
-        // off). Returns the verified unique-expert union `U`.
-        let unique = gpu.verify_outputs(&self.weights, token, &params, &sel_bytes)?;
+        // Fail-open verification: every stage output of the layer-0
+        // block — embed, projections, recurrence state, router, expert
+        // compute, residual — must match the CPU oracle (bitwise the
+        // real forward; Axiom 5; any mismatch latches the loop off).
+        // Returns the verified unique-expert union `U`.
+        let unique = graph::verify_layer0_outputs(
+            &gpu.rt,
+            &gpu.bufs,
+            &gpu.geom,
+            &self.config,
+            &self.weights,
+            token,
+            pre_state,
+            &selections,
+        )?;
         let session = self
             .sessions
             .get_mut(&sid)
@@ -1157,6 +1103,21 @@ impl Daemon {
         };
         session.gpu_iterations += 1;
         Ok(())
+    }
+
+    /// Drive the §6 two-CB iteration for the just-committed token and
+    /// latch the loop off on any failure (fail-open: the CPU forward
+    /// path continues serving; `gpu_errors` counts the latches).
+    #[cfg(target_os = "macos")]
+    fn run_gpu_iteration(&mut self, sid: u64, pre_state: &[f32]) {
+        let mut gpu = self.gpu.take();
+        if let Some(loop_) = gpu.as_mut()
+            && self.drive_gpu_iteration(sid, loop_, pre_state).is_err()
+        {
+            gpu = None;
+            self.gpu_errors += 1;
+        }
+        self.gpu = gpu;
     }
 
     /// Serve one control connection until EOF, error, or Shutdown.
@@ -1378,6 +1339,14 @@ impl Daemon {
                     break;
                 }
             };
+            // §6/§8.3: the GPU recurrence consumes the GDN layer-0 state
+            // *before* this token commits it (macOS only).
+            #[cfg(target_os = "macos")]
+            let pre_state: Vec<f32> = self
+                .sessions
+                .get(&sid)
+                .and_then(|s| s.fs.gdn_state(0).map(|g| g.to_vec()))
+                .unwrap_or_default();
             let dfa_state;
             {
                 let Some(session) = self.sessions.get_mut(&sid) else {
@@ -1401,21 +1370,12 @@ impl Daemon {
                 }
                 dfa_state = session.dfa_state;
             }
-            // §6 two-CB iteration (macOS + device): stage the token's
-            // real routing selections, signal E via T1, submit the
-            // static ICBs, fold the GPU's unique-expert count into the
-            // §7.4 m_est EMA. Any failure latches the loop off for the
-            // daemon's lifetime (fail-open; the CPU path continues).
+            // §6 two-CB iteration (macOS + device): stage the decode
+            // window, submit the static ICBs, verify every stage output
+            // against the CPU oracle, and fold `U` into `m_est`.
             #[cfg(target_os = "macos")]
             {
-                let mut gpu = self.gpu.take();
-                if let Some(loop_) = gpu.as_mut()
-                    && self.drive_gpu_iteration(sid, loop_).is_err()
-                {
-                    gpu = None;
-                    self.gpu_errors += 1;
-                }
-                self.gpu = gpu;
+                self.run_gpu_iteration(sid, &pre_state);
             }
             batch.push(token);
             generated += 1;
