@@ -303,6 +303,7 @@ struct PageCache {
 
 /// Stateful forward engine over one session: GDN layer states, paged KV
 /// with a dequant page cache, and the absolute position.
+#[derive(Debug)]
 pub struct ForwardState {
     config: ModelConfig,
     geom: GdnGeom,
@@ -314,6 +315,26 @@ pub struct ForwardState {
     pos: u32,
     /// Cache indexed by physical page id.
     page_cache: Vec<Option<PageCache>>,
+}
+
+/// Committed state of one [`ForwardState`], captured for snapshot /
+/// resume (the host-side content of the §8.2 snapshot object: GDN
+/// states, raw Q8 KV pages, block table, token position). Capture and
+/// resume are byte-exact: a resumed state continues generation with
+/// outputs identical to the original.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForwardCapture {
+    /// One committed state slice per GDN layer (ordinal order).
+    pub gdn_states: Vec<Vec<f32>>,
+    /// Raw Q8 page contents for every block-table entry, in table
+    /// order (position `i` of `table` references `kv_pages[i]`).
+    pub kv_pages: Vec<crate::kv::KvPageBytes>,
+    /// Block table: logical page `i` → capture-local page index.
+    pub table: Vec<u32>,
+    /// Committed KV length in tokens.
+    pub kv_len: u32,
+    /// Absolute position of the next token.
+    pub pos: u32,
 }
 
 impl ForwardState {
@@ -346,6 +367,12 @@ impl ForwardState {
     #[must_use]
     pub fn kv_len(&self) -> u32 {
         self.kv_len
+    }
+
+    /// Committed block-table pages (logical KV pages).
+    #[must_use]
+    pub fn kv_page_count(&self) -> usize {
+        self.table.len()
     }
 
     /// Committed GDN state of GDN-layer ordinal `layer`.
@@ -415,6 +442,75 @@ impl ForwardState {
     pub fn logits(&self, weights: &ModelWeights, hidden: &[f32]) -> Result<Vec<f32>, ForwardError> {
         let normed = rmsnorm(hidden, &weights.final_norm)?;
         Ok(weights.lm_head.matvec(&normed))
+    }
+
+    /// Capture the committed state (§8.2): GDN slices, raw Q8 pages,
+    /// block table, `kv_len`, `pos`. The dequant page cache is derived
+    /// state and is rebuilt lazily on resume, so it is not captured.
+    ///
+    /// # Panics
+    /// Panics if the block table references a page missing from the
+    /// store (internal invariant; never reachable through the public
+    /// append/decode API).
+    #[must_use]
+    pub fn capture(&self) -> ForwardCapture {
+        // Block-table entries are distinct physical pages within one
+        // session, so table order is a canonical page order; entries are
+        // renumbered 0..n against `kv_pages` (physical ids are local to
+        // a store and do not transfer).
+        let kv_pages = self
+            .table
+            .iter()
+            .map(|&id| self.kv.export_page(id).expect("block table page missing"))
+            .collect();
+        ForwardCapture {
+            gdn_states: self.gdn_states.clone(),
+            kv_pages,
+            table: (0..u32::try_from(self.table.len()).unwrap_or(u32::MAX)).collect(),
+            kv_len: self.kv_len,
+            pos: self.pos,
+        }
+    }
+
+    /// Resume from a [`ForwardState::capture`] of a state built from the
+    /// same [`ModelConfig`]: an independent copy that continues
+    /// generation with outputs identical to the captured state. The
+    /// plan's fork/branch `CoW` page sharing (§8.4) is a GPU-memory
+    /// optimization; host-side resume imports private page copies.
+    ///
+    /// # Panics
+    /// Panics when `capture` geometry disagrees with `config` (GDN slice
+    /// lengths, page byte counts) — captures only come from states built
+    /// from this config.
+    #[must_use]
+    pub fn resume(config: &ModelConfig, capture: &ForwardCapture) -> Self {
+        let mut state = Self::new(config);
+        assert_eq!(
+            capture.gdn_states.len(),
+            state.gdn_states.len(),
+            "capture GDN layer count != config layer count"
+        );
+        for (dst, src) in state.gdn_states.iter_mut().zip(&capture.gdn_states) {
+            assert_eq!(
+                dst.len(),
+                src.len(),
+                "capture GDN slice length != config geometry"
+            );
+            dst.clone_from(src);
+        }
+        state.table = capture
+            .kv_pages
+            .iter()
+            .map(|page| state.kv.import_page(page.clone()))
+            .collect();
+        assert_eq!(
+            state.table.len(),
+            capture.table.len(),
+            "capture table length must match imported page count"
+        );
+        state.kv_len = capture.kv_len;
+        state.pos = capture.pos;
+        state
     }
 
     /// GDN-layer ordinal of model layer `l` (count of GDN layers below
@@ -1283,6 +1379,81 @@ impl ModelWeights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Capture/resume is byte-exact: a resumed state continues the same
+    /// greedy generation as the original, bitwise (Axiom 5, §8.2).
+    #[test]
+    fn capture_resume_continues_bit_identically() {
+        let config = ModelConfig::for_test();
+        let weights = ModelWeights::for_config(&config, 0x63_61_70_75_72_65u64);
+        let prefix: Vec<u32> = (0..130u32)
+            .map(|t| (t * 7 + 3) % u32::try_from(config.vocab).unwrap_or(1))
+            .collect();
+        let mut original = ForwardState::new(&config);
+        let hidden = original
+            .prefill(&weights, &prefix, None)
+            .expect("prefill")
+            .pop()
+            .expect("hidden");
+
+        let capture = original.capture();
+        assert_eq!(capture.table.len(), 3, "130 tokens → 3 pages at 64/page");
+        assert_eq!(capture.kv_len, 130);
+        let mut resumed = ForwardState::resume(&config, &capture);
+        assert_eq!(resumed.pos(), 130);
+        assert_eq!(resumed.kv_len(), 130);
+
+        // Continue 8 greedy steps on both; outputs and committed state
+        // must match exactly (identical GDN slices and Q8 pages).
+        let mut a = hidden.clone();
+        let mut b = hidden.clone();
+        for _ in 0..8 {
+            let ta = argmax_u32(&original.logits(&weights, &a).expect("logits a"));
+            let tb = argmax_u32(&resumed.logits(&weights, &b).expect("logits b"));
+            assert_eq!(ta, tb, "resumed state must pick the same token");
+            a = original.decode_step(&weights, ta, None).expect("decode a");
+            b = resumed.decode_step(&weights, tb, None).expect("decode b");
+            assert_eq!(a, b, "hidden states diverge after resume");
+        }
+        let cap_a = original.capture();
+        let cap_b = resumed.capture();
+        assert_eq!(cap_a.gdn_states, cap_b.gdn_states);
+        assert_eq!(cap_a.kv_pages, cap_b.kv_pages);
+        assert_eq!(cap_a.kv_len, cap_b.kv_len);
+    }
+
+    /// Fork through capture/resume: the resumed copy answers like the
+    /// source until the histories diverge.
+    #[test]
+    fn resume_is_independent_of_source() {
+        let config = ModelConfig::for_test();
+        let weights = ModelWeights::for_config(&config, 41);
+        let prefix: Vec<u32> = (0..10u32)
+            .map(|t| (t * 13 + 1) % u32::try_from(config.vocab).unwrap_or(1))
+            .collect();
+        let mut src = ForwardState::new(&config);
+        src.prefill(&weights, &prefix, None).expect("prefill");
+        let mut forked = ForwardState::resume(&config, &src.capture());
+        // Appending to the fork must not disturb the source's pages.
+        let h_src = src.decode_step(&weights, 5, None).expect("src step");
+        let h_fork = forked.decode_step(&weights, 5, None).expect("fork step");
+        assert_eq!(h_src, h_fork);
+        let fork_cap = forked.capture();
+        assert_eq!(fork_cap.kv_len, 11);
+        assert_eq!(src.capture().kv_len, 11);
+    }
+
+    fn argmax_u32(v: &[f32]) -> u32 {
+        let mut best = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &x) in v.iter().enumerate() {
+            if x > best_v {
+                best_v = x;
+                best = i;
+            }
+        }
+        u32::try_from(best).unwrap_or(u32::MAX)
+    }
 
     #[test]
     fn rmsnorm_unit_gain_is_normalized() {
