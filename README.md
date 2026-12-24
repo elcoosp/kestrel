@@ -5,7 +5,7 @@ A Rust inference-engine workspace for Apple Silicon (see
 
 ## Status
 
-**All subsystems implemented and tested (125 tests)** against
+**All subsystems implemented and tested (130 tests)** against
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), with honestly documented
 scope limits instead of silent stubs:
 
@@ -15,11 +15,16 @@ scope limits instead of silent stubs:
   the full hybrid forward (`kestrel-core::forward`) end-to-end —
   chunked GDN prefill, sparse QSA attention, top-k MoE, per-layer
   routing traces, `lm_head` logits with grammar masking — verified
-  token-exact against a standalone forward run. The GPU (`kestrel-metal`)
-  fast path is implemented and GPU-tested but not yet wired into the
-  daemon's generation loop (the §12 Days 9–12 two-CB loop is the
-  remaining slice of that row); the T2 engram-gather thread joins the
-  worker set with the real Engram tier (Days 13–16), not a synthetic one.
+  token-exact against a standalone forward run. The §12 Days 9–12
+  two-CB iteration lifecycle is implemented on the real Metal API
+  (static ICBs executed via `executeCommandsInBuffer`, argument
+  buffers, `MTLSharedEvent` wait/signal) and the daemon drives one
+  iteration per committed token: CB_A the layer-0 router projection,
+  CB_B the §5.3 expert-major `route_select_sort` over the token's real
+  routing selections, whose unique-expert counts feed the §7.4 `m_est`
+  EMA. The full GPU model-graph decode (embed/QSA kernels inside the
+  ICBs) is the remaining slice of that row; the committed tokens stay
+  CPU-forward-exact either way.
 - `kestrel-convert` completes SafeTensors + `.q4m4`; ONNX/TensorFlow inputs
   return `Err(UnsupportedFormat)`.
 - Grammar masking covers token-level DFAs, literal sequences, and a
@@ -37,9 +42,9 @@ scope limits instead of silent stubs:
 | `kestrel-tokenizer` | Lexical tokenizer + BPE (`vocab.json`/`merges.txt` loader, u32 ids) | Implemented |
 | `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v2 persistence, dense+sparse rollback | Implemented |
 | `kestrel-sdk` | Client API (open/append/generate/grammar/pin/fork/rewind/checkpoint) + C ABI | Implemented |
-| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), indirect command buffers, CPU references incl. the GEMV lane model | Implemented (ICB executed sequentially; bindings gap documented) |
+| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (plane-split T8×256 `gemv_q4a64` + §5.3 `route_select_sort`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle (`two_cb`: static ICB variants, argument buffers, `MTLSharedEvent` wait/signal), CPU references incl. the GEMV lane model | Implemented |
 | `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
-| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads, real hybrid forward generation | Implemented |
+| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads, real hybrid forward generation, §6 two-CB decode loop per committed token (macOS; fail-open to CPU elsewhere) | Implemented |
 | `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s CPU + real-Metal GPU GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT) | Implemented |
 
 ## Build and test
@@ -65,6 +70,7 @@ cargo run --example client_demo -p kestrel-shm   # terminal 2
 cargo run -p kestrel-core --example row2_forward_gate   # Days 4–8 gate quantities
 cargo run -p kestrel-core --example row3_rho            # Days 9–12 ρ + D12 decision
 cargo run -p kestreld --example daemon_forward          # Days 9–12 slice 1: daemon ↔ real forward
+cargo run -p kestreld --example two_cb_loop             # Days 9–12 slice 2: §6 two-CB lifecycle per token
 ```
 
 ## Layout notes
