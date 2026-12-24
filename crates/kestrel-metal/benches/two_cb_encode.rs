@@ -44,12 +44,21 @@ struct EncodeStats {
 }
 
 #[cfg(target_os = "macos")]
-fn encode_gate() -> Result<EncodeStats, String> {
-    use kestrel_metal::two_cb::{IterationFrame, SortParams, TwoCbLoop};
-    use kestrel_metal::{GpuBuffer, IndirectCommand, MetalRuntime};
+struct GateLoop {
+    loop_: kestrel_metal::two_cb::TwoCbLoop,
+    signal: kestrel_metal::two_cb::EventSignal,
+    params: kestrel_metal::two_cb::SortParams,
+    embed_params: kestrel_metal::two_cb::EmbedParams,
+}
 
-    const ITERS: u32 = 64;
-    let rt = MetalRuntime::new().map_err(|e| e.to_string())?;
+/// Build the daemon-shaped loop the encode gate measures: `CB_A` = embed
+/// → (§5.1 barrier) → layer-0 router, `CB_B` = the §5.3 sort (§6, R5
+/// segments).
+#[cfg(target_os = "macos")]
+fn build_gate_loop(rt: &kestrel_metal::MetalRuntime) -> Result<GateLoop, String> {
+    use kestrel_metal::IndirectCommand;
+    use kestrel_metal::two_cb::{EmbedParams, SortParams, TwoCbLoop};
+
     let (n_experts, topk, d) = (256usize, 8usize, 64usize);
     let (arg_buf, _len) = rt.new_frame_argument_buffer().map_err(|e| e.to_string())?;
     let router: Vec<f32> = (0..n_experts * d)
@@ -59,6 +68,11 @@ fn encode_gate() -> Result<EncodeStats, String> {
     let router_buf = rt
         .buffer_from_bytes(&to_f32(&router))
         .map_err(|e| e.to_string())?;
+    let embed: Vec<f32> = (0..2 * d).map(|i| ((i % 17) as f32 - 8.0) / 3.0).collect();
+    let embed_buf = rt
+        .buffer_from_bytes(&to_f32(&embed))
+        .map_err(|e| e.to_string())?;
+    let token_buf = rt.buffer_zeroed(4).map_err(|e| e.to_string())?;
     let hidden_buf = rt.buffer_zeroed(d * 4).map_err(|e| e.to_string())?;
     let logits_buf = rt.buffer_zeroed(n_experts * 4).map_err(|e| e.to_string())?;
     let sel_buf = rt
@@ -74,28 +88,44 @@ fn encode_gate() -> Result<EncodeStats, String> {
     let mut mat_params = Vec::with_capacity(8);
     mat_params.extend_from_slice(&(n_experts as u32).to_le_bytes());
     mat_params.extend_from_slice(&(d as u32).to_le_bytes());
-    let prologue = vec![IndirectCommand {
-        kernel: "dense_gemv".to_string(),
-        buffers: vec![router_buf, hidden_buf.clone(), logits_buf],
-        params: mat_params,
-        threads: n_experts,
-        group_threads: 32,
-    }];
-    let layers = vec![IndirectCommand {
-        kernel: "route_select_sort".to_string(),
-        buffers: vec![
+    // The daemon's CB_A: the §5.7 embed (params window at Frame offset
+    // 36), then the dependent layer-0 router projection (§5.1 barrier —
+    // the segment split orders the dispatches, R5).
+    let prologue = vec![
+        IndirectCommand::with_arg_offset(
+            "embed",
+            vec![embed_buf, token_buf.clone(), hidden_buf.clone()],
+            kestrel_metal::two_cb::EmbedParams::FRAME_OFFSET,
+            Vec::new(),
+            d,
+            32,
+            false,
+        ),
+        IndirectCommand::new(
+            "dense_gemv",
+            vec![router_buf, hidden_buf.clone(), logits_buf],
+            mat_params,
+            n_experts,
+            32,
+        ),
+    ];
+    let layers = vec![IndirectCommand::with_arg_offset(
+        "route_select_sort",
+        vec![
             sel_buf.clone(),
             rows_buf,
             counts_buf,
             summary_buf,
             arg_buf.clone(),
         ],
-        params: Vec::new(),
-        threads: n_experts + 1,
-        group_threads: n_experts + 1,
-    }];
+        SortParams::FRAME_OFFSET,
+        Vec::new(),
+        n_experts + 1,
+        n_experts + 1,
+        false,
+    )];
     let (loop_, signal) =
-        TwoCbLoop::new(&rt, &prologue, &layers, &arg_buf).map_err(|e| e.to_string())?;
+        TwoCbLoop::new(rt, &prologue, &layers, &arg_buf).map_err(|e| e.to_string())?;
 
     let params = SortParams {
         w: 1,
@@ -103,28 +133,44 @@ fn encode_gate() -> Result<EncodeStats, String> {
         n_experts: n_experts as u32,
         shared: n_experts as u32,
     };
+    let embed_params = EmbedParams {
+        n_nodes: 1,
+        vocab: 2,
+        d_model: d as u32,
+    };
     let mut sels = Vec::with_capacity(topk * 12);
     for k in 0..topk {
         sels.extend_from_slice(&u32::try_from(k % n_experts).unwrap_or(0).to_le_bytes());
         sels.extend_from_slice(&0u32.to_le_bytes());
         sels.extend_from_slice(&0.5f32.to_le_bytes());
     }
-    let hidden: Vec<f32> = (0..d).map(|i| (i as f32) * 0.1).collect();
-    let mut hidden_bytes = Vec::with_capacity(d * 4);
-    for v in &hidden {
-        hidden_bytes.extend_from_slice(&v.to_le_bytes());
-    }
+    rt.write_buffer_bytes(&token_buf, &1u32.to_le_bytes());
     rt.write_buffer_bytes(&sel_buf, &sels);
-    rt.write_buffer_bytes(&hidden_buf, &hidden_bytes);
+    Ok(GateLoop {
+        loop_,
+        signal,
+        params,
+        embed_params,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn encode_gate() -> Result<EncodeStats, String> {
+    use kestrel_metal::two_cb::IterationFrame;
+
+    const ITERS: u32 = 64;
+    let rt = kestrel_metal::MetalRuntime::new().map_err(|e| e.to_string())?;
+    let gate = build_gate_loop(&rt)?;
+    let topk = gate.params.topk as usize;
 
     // Warm one iteration end-to-end so first-use pipeline compilation
     // is out of the measurement.
-    let frame = IterationFrame::from_params(0, 0, &params, topk, 1);
-    loop_.write_frame(&frame).map_err(|e| e.to_string())?;
-    signal.signal(1);
-    loop_.submit_iteration(1).map_err(|e| e.to_string())?;
+    let frame = IterationFrame::from_params(0, 0, &gate.params, topk, 1, &gate.embed_params);
+    gate.loop_.write_frame(&frame).map_err(|e| e.to_string())?;
+    gate.signal.signal(1);
+    gate.loop_.submit_iteration(1).map_err(|e| e.to_string())?;
     assert!(
-        loop_.wait_iteration(1, 5_000),
+        gate.loop_.wait_iteration(1, 5_000),
         "warm-up iteration must finish"
     );
 
@@ -133,20 +179,26 @@ fn encode_gate() -> Result<EncodeStats, String> {
     let t0 = std::time::Instant::now();
     for i in 1..ITERS {
         let value = u64::from(i) + 1;
-        let frame = IterationFrame::from_params(i, 0, &params, topk, value);
-        loop_.write_frame(&frame).map_err(|e| e.to_string())?;
-        loop_.submit_iteration(value).map_err(|e| e.to_string())?;
+        let frame =
+            IterationFrame::from_params(i, 0, &gate.params, topk, value, &gate.embed_params);
+        gate.loop_.write_frame(&frame).map_err(|e| e.to_string())?;
+        gate.loop_
+            .submit_iteration(value)
+            .map_err(|e| e.to_string())?;
         // Interleave: signal + wait keeps the queue drained so the
         // measurement never includes queue backpressure from previous
         // iterations.
-        signal.signal(value);
-        assert!(loop_.wait_iteration(value, 5_000), "bench iteration hung");
+        gate.signal.signal(value);
+        assert!(
+            gate.loop_.wait_iteration(value, 5_000),
+            "bench iteration hung"
+        );
     }
     let encode_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(ITERS);
     Ok(EncodeStats {
         encode_us,
         iterations: ITERS,
-        prologue_len: loop_.prologue_len(),
-        layers_len: loop_.layers_len(),
+        prologue_len: gate.loop_.prologue_len(),
+        layers_len: gate.loop_.layers_len(),
     })
 }
