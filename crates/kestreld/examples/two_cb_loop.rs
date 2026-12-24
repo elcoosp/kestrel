@@ -11,8 +11,10 @@
 //! iteration; the committed tokens are verified against the standalone
 //! CPU forward, fail-open on any mismatch.
 //!
-//! The loop attaches only for all-GDN geometries (the in-ICB QSA blocks
-//! are the next slice), so the demo runs the GDN-only stack config.
+//! The loop attaches for hybrid geometries too (the §5.5 QSA blocks are
+//! inside the ICBs), so the demo runs the full `for_test` hybrid shape:
+//! layer 3 is a QSA layer, driven by the same static ICBs per committed
+//! token.
 //!
 //! ```sh
 //! cargo run -p kestreld --example two_cb_loop
@@ -31,14 +33,10 @@ use kestrel_sdk::Client;
 use kestreld::{DEFAULT_WEIGHTS_SEED, Daemon};
 
 fn main() {
-    // All-GDN stack geometry (for_test dims): the decode-stack loop
-    // attaches for this on macOS; a hybrid config stays on the CPU
-    // forward until the QSA blocks land in the ICBs.
-    let mut config = ModelConfig::for_test();
-    config.n_layers = 2;
-    config.n_gdn_layers = 2;
-    config.n_qsa_layers = 0;
-    config.qsa_layer_mask = 0;
+    // Hybrid stack geometry (for_test dims, QSA at layer 3): the
+    // decode-stack loop attaches for this on macOS and drives the §5.5
+    // QSA blocks per committed token.
+    let config = ModelConfig::for_test();
     config.validate().expect("stack config");
     let dir = std::env::temp_dir().join(format!("kestrel-demo-twocb-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
