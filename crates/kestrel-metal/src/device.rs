@@ -50,6 +50,12 @@ mod imp {
         pub fn execute_indirect(&self, _commands: &[IndirectCommand]) -> Result<(), MetalError> {
             Err(MetalError::NoDevice)
         }
+
+        /// # Errors
+        /// Always [`MetalError::NoDevice`] off macOS.
+        pub fn new_frame_argument_buffer(&self) -> Result<(GpuBuffer, usize), MetalError> {
+            Err(MetalError::NoDevice)
+        }
     }
 
     impl Default for MetalRuntime {
@@ -411,22 +417,65 @@ mod imp {
         }
 
         /// Execute indirect commands: fills a real `MTLIndirectCommandBuffer`
-        /// (`MTLIndirectComputeCommand` slots with pipeline/buffers/grid),
-        /// then dispatches sequentially through a compute encoder — the
-        /// 0.3.x bindings expose no `executeCommandsInBuffer` on
-        /// `MTLCommandBuffer` (only MTL4 encoders), so the encoded ICB is
-        /// built and verified but execution takes the sequential path.
+        /// (§5.1 static ICB — baked pipelines/grids) and executes it
+        /// through `MTLComputeCommandEncoder::executeCommandsInBuffer:`
+        /// — the real indirect execution path (objc2-metal 0.3 exposes
+        /// it on the compute encoder; the 0.3.0-era note claiming only
+        /// MTL4 encoders have it was wrong and is fixed here).
         ///
         /// # Errors
         /// [`MetalError`] on ICB allocation or dispatch failure.
         pub fn execute_indirect(&self, commands: &[IndirectCommand]) -> Result<(), MetalError> {
-            use objc2_metal::{
-                MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
-                MTLIndirectCommandType, MTLIndirectComputeCommand,
-            };
+            use objc2_foundation::NSRange;
+            use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder};
             if commands.is_empty() {
                 return Ok(());
             }
+            let (icb, _params_keepalive) = self.encode_icb(commands)?;
+            let cb = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| MetalError::Dispatch("no command buffer".to_string()))?;
+            {
+                // SAFETY: the ICB was encoded from validated commands
+                // just above and is kept alive by `icb` for the encode;
+                // shared-storage CPU-filled ICBs execute in-range per
+                // the Metal ICB contract.
+                let encoder = cb
+                    .computeCommandEncoder()
+                    .ok_or_else(|| MetalError::Dispatch("no compute encoder".to_string()))?;
+                unsafe {
+                    encoder.executeCommandsInBuffer_withRange(&icb, NSRange::new(0, commands.len()))
+                };
+                encoder.endEncoding();
+            }
+            cb.commit();
+            cb.waitUntilCompleted();
+            Ok(())
+        }
+
+        /// Build one `MTLIndirectCommandBuffer` from `commands` (§5.1
+        /// static ICB encoding). Returns the ICB plus the static params
+        /// buffers its slots reference (the caller must keep them
+        /// alive as long as the ICB lives — the two-CB loop stores the
+        /// keepalive list).
+        ///
+        /// # Errors
+        /// [`MetalError`] on ICB allocation or pipeline failure.
+        pub fn encode_icb(
+            &self,
+            commands: &[IndirectCommand],
+        ) -> Result<
+            (
+                Retained<ProtocolObject<dyn objc2_metal::MTLIndirectCommandBuffer>>,
+                Vec<GpuBuffer>,
+            ),
+            MetalError,
+        > {
+            use objc2_metal::{
+                MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
+                MTLIndirectCommandType,
+            };
             let desc = MTLIndirectCommandBufferDescriptor::new();
             desc.setCommandTypes(MTLIndirectCommandType::ConcurrentDispatch);
             let icb = unsafe {
@@ -438,6 +487,7 @@ mod imp {
                     )
             }
             .ok_or_else(|| MetalError::Dispatch("ICB allocation failed".to_string()))?;
+            let mut keepalive = Vec::with_capacity(commands.len());
             for (i, cmd) in commands.iter().enumerate() {
                 let slot = unsafe { icb.indirectComputeCommandAtIndex(i) };
                 let pipeline = self.pipeline(&cmd.kernel)?;
@@ -449,36 +499,162 @@ mod imp {
                 let params_buf = self.buffer_from_bytes(&cmd.params)?;
                 let params_proto: &ProtocolObject<dyn MTLBuffer> = &params_buf;
                 unsafe { slot.setKernelBuffer_offset_atIndex(params_proto, 0, cmd.buffers.len()) };
+                keepalive.push(params_buf);
+                let tpb = cmd.tpb().max(1);
+                let groups = cmd.threads.div_ceil(tpb).max(1);
                 slot.concurrentDispatchThreadgroups_threadsPerThreadgroup(
                     MTLSize {
-                        width: cmd.threads.div_ceil(32).max(1),
+                        width: groups,
                         height: 1,
                         depth: 1,
                     },
                     MTLSize {
-                        width: 32,
+                        width: tpb,
                         height: 1,
                         depth: 1,
                     },
                 );
             }
-            // Sequential execution of the same commands (see doc note).
-            for cmd in commands {
-                let refs: Vec<&GpuBuffer> = cmd.buffers.iter().collect();
-                self.run_kernel(&cmd.kernel, &refs, &cmd.params, cmd.threads)?;
+            Ok((icb, keepalive))
+        }
+
+        /// The underlying device (shared-event / argument-encoder
+        /// construction in the two-CB lifecycle, [`crate::two_cb`]).
+        #[must_use]
+        pub fn device(&self) -> &Retained<ProtocolObject<dyn MTLDevice>> {
+            &self.device
+        }
+
+        /// The owning command queue (serial submission order, §6.1).
+        #[must_use]
+        pub fn queue(&self) -> Retained<ProtocolObject<dyn MTLCommandQueue>> {
+            self.queue.clone()
+        }
+
+        /// Build the §5.1 argument-buffer encoder for one
+        /// [`crate::two_cb::IterationFrame`]: eight constant arguments
+        /// (six `UInt`, one `ULong`, one `UInt`) laid out in index
+        /// order, so `SortParams` sits contiguously at bytes 4..20 and
+        /// a static ICB command can bind the buffer at that offset.
+        ///
+        /// # Errors
+        /// [`MetalError::Dispatch`] on encoder creation failure.
+        pub fn new_frame_argument_encoder(
+            &self,
+        ) -> Result<
+            (
+                Retained<ProtocolObject<dyn objc2_metal::MTLArgumentEncoder>>,
+                usize,
+            ),
+            MetalError,
+        > {
+            use objc2_foundation::NSArray;
+            use objc2_metal::{
+                MTLArgumentDescriptor, MTLArgumentEncoder, MTLBindingAccess, MTLDataType,
+            };
+            let mk = |index: usize, ty: MTLDataType| {
+                let d = MTLArgumentDescriptor::argumentDescriptor();
+                d.setIndex(index);
+                d.setDataType(ty);
+                d.setAccess(MTLBindingAccess::ReadOnly);
+                d
+            };
+            let descs = [
+                mk(0, MTLDataType::UInt),  // frame_index
+                mk(1, MTLDataType::UInt),  // window_w      ─ SortParams
+                mk(2, MTLDataType::UInt),  // top_k         ─ (bytes 4..20)
+                mk(3, MTLDataType::UInt),  // n_experts     ─
+                mk(4, MTLDataType::UInt),  // shared_expert ─
+                mk(5, MTLDataType::UInt),  // sel_count
+                mk(6, MTLDataType::ULong), // event_value
+                mk(7, MTLDataType::UInt),  // logits_slot
+            ];
+            let arr = NSArray::from_retained_slice(&descs);
+            let encoder = self
+                .device
+                .newArgumentEncoderWithArguments(&arr)
+                .ok_or_else(|| MetalError::Dispatch("argument encoder failed".to_string()))?;
+            let len = usize::try_from(encoder.encodedLength())
+                .map_err(|_| MetalError::Dispatch("encoder length overflow".to_string()))?;
+            Ok((encoder, len))
+        }
+
+        /// Allocate the §5.1 argument buffer sized for one
+        /// [`crate::two_cb::IterationFrame`]: encoder-declared
+        /// constants, shared storage (the host writes per-iteration
+        /// state; kernels read it inside static ICB slots). Returns
+        /// the buffer and its encoded length.
+        ///
+        /// # Errors
+        /// [`MetalError`] on encoder or allocation failure.
+        pub fn new_frame_argument_buffer(&self) -> Result<(GpuBuffer, usize), MetalError> {
+            let (_encoder, len) = self.new_frame_argument_encoder()?;
+            let buf = self
+                .device
+                .newBufferWithLength_options(
+                    len.max(64),
+                    objc2_metal::MTLResourceOptions::StorageModeShared,
+                )
+                .ok_or_else(|| MetalError::Dispatch("argument buffer failed".to_string()))?;
+            Ok((buf, len))
+        }
+
+        /// Write host bytes into a shared-storage buffer (per-iteration
+        /// staging, §6.2). Panics if `bytes` exceeds the buffer length
+        /// (caller contract, like slice indexing).
+        pub fn write_buffer_bytes(&self, buf: &GpuBuffer, bytes: &[u8]) {
+            let len = usize::try_from(buf.length()).unwrap_or(0);
+            assert!(
+                bytes.len() <= len,
+                "write {} B into {} B buffer",
+                bytes.len(),
+                len
+            );
+            if bytes.is_empty() {
+                return;
             }
-            Ok(())
+            let dst = buf.contents().cast::<u8>();
+            // SAFETY: contents() yields at least `bytes.len()` writable
+            // bytes (checked above); the regions do not overlap.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_mut_ptr(), bytes.len()) };
+        }
+
+        /// Copy `n` u32s out of a buffer.
+        #[must_use]
+        pub fn read_u32s(&self, buf: &GpuBuffer, n: usize) -> Vec<u32> {
+            let mut out = vec![0u32; n];
+            let src = buf.contents().as_ptr().cast::<u32>();
+            // SAFETY: buffer holds at least n u32s by caller contract.
+            unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n) };
+            out
         }
     }
 }
 
-/// One indirect compute command: kernel + buffers + params + thread count.
+/// One indirect compute command: kernel + buffers + params + thread
+/// count. `group_threads` is the threadgroup width (§5.2's kernels use
+/// the 32-lane simdgroup default; §5.3's `route_select_sort` uses one
+/// threadgroup of `n_experts + 1` threads for its barrier reduction).
 #[derive(Debug)]
 pub struct IndirectCommand {
     pub kernel: String,
     pub buffers: Vec<GpuBuffer>,
     pub params: Vec<u8>,
     pub threads: usize,
+    pub group_threads: usize,
+}
+
+impl IndirectCommand {
+    /// Effective threadgroup width (0/absent → the 32-lane default).
+    /// Only the macOS ICB encoder dispatches with it.
+    #[cfg(target_os = "macos")]
+    fn tpb(&self) -> usize {
+        if self.group_threads == 0 {
+            32
+        } else {
+            self.group_threads
+        }
+    }
 }
 
 /// A live `mmap` backing one no-copy section buffer. Dropping unmaps
@@ -589,6 +765,7 @@ mod gpu_tests {
             buffers: vec![w_buf, x_buf, y_buf.clone()],
             params,
             threads: rows,
+            group_threads: 32,
         }])
         .unwrap();
         let gpu = rt.read_f32s(&y_buf, rows);
