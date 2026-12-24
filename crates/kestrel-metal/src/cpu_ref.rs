@@ -326,6 +326,209 @@ pub fn route_select_sort_cpu(
         .unwrap_or(u32::MAX);
 }
 
+/// CPU mirror of the whole layer-0 decode block the two-CB graph
+/// executes on the GPU (§6 `CB_A`/`CB_B`, Days 9–12 remaining slice):
+/// embed row → `RMSNorm` over the `norm_attn` gains → fused q/k/v/β/α projections →
+/// sigmoid squash → delta-rule step over the staged pre-step state →
+/// out-projection → residual → `RMSNorm` over the `norm_moe` gains → router logits →
+/// per-selected-expert `silu(gate·h)·(up·h)` → weighted `down` →
+/// residual. Every primitive is the exact `kestrel-core` operation the
+/// real forward runs (`rmsnorm`, `Matrix::matvec`,
+/// `delta_rule_step`), in the same order, so the result is bitwise the
+/// model's layer-0 computation (pinned by the `row3_layer_stack`
+/// oracle test against a single-layer `ForwardState::decode_step`).
+///
+/// `pre_state` is the GDN layer-0 state **before** the token is
+/// committed (the daemon stages it into the GPU state buffer before
+/// `CB_A`); `selections` are the real routing selections the forward
+/// recorded for layer 0 (`(expert, normalized weight)` in router-rank
+/// order) — the same pairs staged into the sort and the expert
+/// gather. The GPU verification compares every readable stage against
+/// this oracle (fail-open, Axiom 5).
+///
+/// # Errors
+/// A token outside the config vocab, a QSA layer 0 (no GDN block to
+/// mirror), or weights that disagree with `config`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer0Oracle {
+    /// The committed token's embedding row (the embed dispatch's
+    /// bitwise target).
+    pub embed_row: Vec<f32>,
+    /// Fused q/k/v projections over the normed embed row.
+    pub q: Vec<f32>,
+    /// k projection.
+    pub k: Vec<f32>,
+    /// v projection.
+    pub v: Vec<f32>,
+    /// Squashed β (`sigmoid(wβ·h)`), per v-head.
+    pub beta: Vec<f32>,
+    /// Squashed α (`sigmoid(wα·h)`), per v-head.
+    pub alpha: Vec<f32>,
+    /// GDN layer-0 state after the delta-rule step.
+    pub post_state: Vec<f32>,
+    /// Recurrence output `Sᵀq` per v-head.
+    pub gdn_out: Vec<f32>,
+    /// Out-projection `wo·gdn_out`.
+    pub proj: Vec<f32>,
+    /// Post-attention hidden (`embed_row + proj`).
+    pub post_attention: Vec<f32>,
+    /// The router/`MoE` input `rmsnorm(post_attention, norm_moe)`.
+    pub router_input: Vec<f32>,
+    /// Layer-0 router logits over [`Self::router_input`].
+    pub router_logits: Vec<f32>,
+    /// `silu(gate·h)·(up·h)` per staged slot (router-rank order).
+    pub gate_up: Vec<Vec<f32>>,
+    /// Weighted expert-major `MoE` output.
+    pub moe_out: Vec<f32>,
+    /// Layer-0 output hidden (`post_attention + moe_out`) — the value
+    /// the real forward's residual stream carries into layer 1.
+    pub post_moe: Vec<f32>,
+}
+
+/// The `MoE` expert-compute half of the layer-0 mirror (§5.3): the
+/// staged selections' `silu(gate·h)·(up·h)` per slot and the weighted,
+/// fixed-expert-order `down` reduction. Returns the per-slot
+/// intermediates (the GPU `inter` buffer's verification targets) and
+/// the summed `MoE` output.
+///
+/// # Errors
+/// A selection expert outside `config.n_experts`.
+pub fn moe_expert_compute_cpu(
+    config: &kestrel_core::ModelConfig,
+    moe: &kestrel_core::forward::MoEWeights,
+    router_input: &[f32],
+    selections: &[(u32, f32)],
+) -> Result<(Vec<Vec<f32>>, Vec<f32>), String> {
+    let d_model = config.d_model;
+    let inter = config.expert_inter;
+    let mut gate_up = Vec::with_capacity(selections.len());
+    let mut moe_out = vec![0.0f32; d_model];
+    for &(expert, weight) in selections {
+        let expert_idx = usize::try_from(expert).unwrap_or(usize::MAX);
+        if expert_idx >= config.n_experts {
+            return Err(format!(
+                "layer-0 mirror: selection expert {expert} out of range"
+            ));
+        }
+        let act = moe_gate_up_silu_cpu(
+            &moe.gate[expert_idx].data,
+            &moe.up[expert_idx].data,
+            d_model,
+            inter,
+            router_input,
+        );
+        gate_up.push(act.clone());
+        let down_out = moe.down[expert_idx].matvec(&act);
+        for (out_v, down_v) in moe_out.iter_mut().zip(down_out) {
+            *out_v += weight * down_v;
+        }
+    }
+    Ok((gate_up, moe_out))
+}
+
+/// Compute the [`Layer0Oracle`] mirror for one committed token.
+///
+/// # Errors
+/// See the struct docs.
+pub fn layer0_forward_cpu(
+    config: &kestrel_core::ModelConfig,
+    weights: &kestrel_core::forward::ModelWeights,
+    token: u32,
+    pre_state: &[f32],
+    selections: &[(u32, f32)],
+) -> Result<Layer0Oracle, String> {
+    use kestrel_core::forward::AttnWeights;
+    weights
+        .validate(config)
+        .map_err(|e| format!("layer-0 mirror: {e}"))?;
+    let vocab = config.vocab;
+    if usize::try_from(token).is_ok_and(|t| t >= vocab) {
+        return Err(format!(
+            "layer-0 mirror: token {token} out of vocab {vocab}"
+        ));
+    }
+    let layer0 = weights
+        .layers
+        .first()
+        .ok_or("layer-0 mirror: model has no layers")?;
+    let gw = match &layer0.attn {
+        AttnWeights::Gdn(g) => g,
+        AttnWeights::Qsa(_) => {
+            return Err("layer-0 mirror: layer 0 is a QSA layer; the two-CB \
+                        graph mirrors the GDN block"
+                .to_string());
+        }
+    };
+    let geom = kestrel_core::GdnGeom::from_config(config);
+    if pre_state.len() != geom.state_elems() {
+        return Err(format!(
+            "layer-0 mirror: pre-state holds {} elems, geometry needs {}",
+            pre_state.len(),
+            geom.state_elems()
+        ));
+    }
+    let embed_row = weights
+        .embed
+        .row(usize::try_from(token).unwrap_or(usize::MAX))
+        .to_vec();
+    let normed = kestrel_core::forward::rmsnorm(&embed_row, &layer0.norm_attn)
+        .map_err(|e| format!("layer-0 mirror: {e}"))?;
+    let gdn_q = gw.wq.matvec(&normed);
+    let gdn_k = gw.wk.matvec(&normed);
+    let gdn_v = gw.wv.matvec(&normed);
+    let squash = |raw: Vec<f32>| {
+        raw.iter()
+            .map(|&raw_v| 1.0 / (1.0 + (-raw_v).exp()))
+            .collect::<Vec<f32>>()
+    };
+    let beta = squash(gw.w_beta.matvec(&normed));
+    let alpha = squash(gw.w_alpha.matvec(&normed));
+    let mut state = pre_state.to_vec();
+    let gdn_out = kestrel_core::delta_rule_step(
+        &mut state,
+        &geom,
+        &kestrel_core::GdnInput {
+            q: gdn_q.clone(),
+            k: gdn_k.clone(),
+            v: gdn_v.clone(),
+            beta: beta.clone(),
+            alpha: alpha.clone(),
+        },
+    );
+    let proj_out = gw.wo.matvec(&gdn_out);
+    let post_attention: Vec<f32> = embed_row
+        .iter()
+        .zip(&proj_out)
+        .map(|(a, b)| a + b)
+        .collect();
+    let router_input = kestrel_core::forward::rmsnorm(&post_attention, &layer0.norm_moe)
+        .map_err(|e| format!("layer-0 mirror: {e}"))?;
+    let router_logits = layer0.moe.router.matvec(&router_input);
+    let (gate_up, moe_out) =
+        moe_expert_compute_cpu(config, &layer0.moe, &router_input, selections)?;
+    let mut post_moe = post_attention.clone();
+    for (x, m) in post_moe.iter_mut().zip(&moe_out) {
+        *x += *m;
+    }
+    Ok(Layer0Oracle {
+        embed_row,
+        q: gdn_q,
+        k: gdn_k,
+        v: gdn_v,
+        beta,
+        alpha,
+        post_state: state,
+        gdn_out,
+        proj: proj_out,
+        post_attention,
+        router_input,
+        router_logits,
+        gate_up,
+        moe_out,
+        post_moe,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
