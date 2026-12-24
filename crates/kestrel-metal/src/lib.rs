@@ -9,14 +9,19 @@
 //! double as the correctness oracle and the no-device fallback.
 //! The legacy [`IndirectCommandBuffer`] state machine above is kept for
 //! API compatibility; real execution goes through
-//! [`device::MetalRuntime::execute_indirect`].
+//! [`device::MetalRuntime::execute_indirect`] (real
+//! `executeCommandsInBuffer` on a compute encoder) and the §6
+//! two-command-buffer iteration lifecycle in [`two_cb`] (static ICB
+//! variants + argument buffers + `MTLSharedEvent` gating).
 
 pub mod cpu_ref;
 pub mod device;
+pub mod two_cb;
 
 pub use device::{GpuBuffer, IndirectCommand, MetalError, MetalRuntime};
 #[cfg(target_os = "macos")]
 pub use device::{Q4m4GpuWeights, SectionMapping};
+pub use two_cb::{EventSignal, IterationFrame, RouteMember, RouteSel, SortParams, TwoCbLoop};
 
 // # GPU Kernel Management
 //
