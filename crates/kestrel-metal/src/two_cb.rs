@@ -17,13 +17,25 @@
 //! buffers and then signals `E` through [`EventSignal`]. Dynamic state
 //! flows **only** through the argument buffer (§5.1/§6.6 "never by
 //! re-encoding"): the ICBs are encoded once at [`TwoCbLoop::new`] and
-//! reused for every iteration.
+//! reused for every iteration. `CB_A`'s command list starts with the
+//! §5.7 `embed` dispatch (params window at Frame offset 36,
+//! [`EmbedParams::FRAME_OFFSET`]); a command with
+//! [`IndirectCommand::barrier_before`] starts a new ICB segment that
+//! the command encoder orders after its predecessor (§5.1 barrier, R5
+//! fallback — objc2-metal binds only the concurrent in-ICB dispatch).
 //!
 //! Off macOS no Metal device exists; every entry point reports
 //! [`MetalError::NoDevice`] and no `TwoCbLoop` is ever constructed
 //! (the CPU references in [`crate::cpu_ref`] apply instead).
 
 use crate::device::{GpuBuffer, IndirectCommand, MetalError};
+
+#[cfg(target_os = "macos")]
+use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "macos")]
+use objc2_metal::{
+    MTLBuffer, MTLCommandQueue, MTLDevice, MTLIndirectCommandBuffer, MTLSharedEvent,
+};
 
 /// One staged `(expert, node, weight)` routing selection (§5.3
 /// `route_select_sort` input; node-major, rank order preserved).
@@ -91,11 +103,53 @@ impl SortParams {
     }
 }
 
+/// Per-iteration embed dispatch geometry (§6 `CB_A` "embed + layers 0–1";
+/// §5.7 "embed (tree nodes)"), read by the `embed` kernel. Embedded
+/// inside [`IterationFrame`] at byte offset [`EmbedParams::FRAME_OFFSET`]
+/// (the previously-reserved tail), so one static ICB `embed` command
+/// binds the argument buffer at that offset — the frame changes, the
+/// ICB never re-encodes (§5.1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct EmbedParams {
+    /// Active tree nodes (`W`; the staged `tokens` buffer holds one id
+    /// per node, §6 "consumes the next window's tokens from a GPU
+    /// buffer").
+    pub n_nodes: u32,
+    /// Embedding-table row count (bounds predicate).
+    pub vocab: u32,
+    /// Embedding width `d_model`.
+    pub d_model: u32,
+}
+
+impl EmbedParams {
+    /// Byte offset of `EmbedParams` inside [`IterationFrame::as_bytes`].
+    pub const FRAME_OFFSET: usize = 36;
+
+    /// Decode the geometry from a 64-byte frame buffer.
+    ///
+    /// # Panics
+    /// Panics if `frame` is shorter than 48 bytes (the caller stages
+    /// whole 64-byte frames, like slice indexing).
+    #[must_use]
+    pub fn from_frame(frame: &[u8]) -> Self {
+        let read = |off: usize| -> u32 {
+            u32::from_le_bytes(frame[off..off + 4].try_into().expect("frame slice"))
+        };
+        Self {
+            n_nodes: read(Self::FRAME_OFFSET),
+            vocab: read(Self::FRAME_OFFSET + 4),
+            d_model: read(Self::FRAME_OFFSET + 8),
+        }
+    }
+}
+
 /// The §6.5 per-iteration `Frame{args, logits slot, event value}` —
 /// the entire dynamic state of one iteration. 64 B (four 16 B lines).
 ///
 /// The fields up to `sel_count` are also the kernel-visible
-/// `SortParams` window (offset 4..20).
+/// `SortParams` window (offset 4..20); the tail 36..48 is the embed
+/// window ([`EmbedParams`]); 48..64 stays reserved.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct IterationFrame {
@@ -116,12 +170,19 @@ pub struct IterationFrame {
     /// Logits slot this iteration's head output lands in (§2.3
     /// `logits` region; slice-2 wiring with the full head graph).
     pub logits_slot: u32,
+    /// Embed window (offset 36..48): active tree nodes and the
+    /// embedding-table geometry the `embed` dispatch reads.
+    pub node_count: u32,
+    /// Embed window: embedding-table rows (vocab).
+    pub embed_vocab: u32,
+    /// Embed window: embedding width `d_model`.
+    pub embed_d_model: u32,
     /// Reserved for future per-iteration state (zeroed).
-    pub reserved: [u8; 28],
+    pub reserved: [u8; 16],
 }
 
 impl IterationFrame {
-    /// Frame for one iteration from the sort geometry.
+    /// Frame for one iteration from the sort and embed geometry.
     ///
     /// The `sel_count as u32` cast is bounded by construction: a
     /// window's selection count is `W × top_k`, both u32 geometry
@@ -133,6 +194,7 @@ impl IterationFrame {
         params: &SortParams,
         sel_count: usize,
         event_value: u64,
+        embed: &EmbedParams,
     ) -> Self {
         Self {
             frame_index,
@@ -143,7 +205,10 @@ impl IterationFrame {
             sel_count: sel_count as u32,
             event_value,
             logits_slot,
-            reserved: [0; 28],
+            node_count: embed.n_nodes,
+            embed_vocab: embed.vocab,
+            embed_d_model: embed.d_model,
+            reserved: [0; 16],
         }
     }
 
@@ -159,12 +224,15 @@ impl IterationFrame {
             (12, self.n_experts),
             (16, self.shared_expert),
             (20, self.sel_count),
+            (36, self.node_count),
+            (40, self.embed_vocab),
+            (44, self.embed_d_model),
         ] {
             b[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
         b[24..32].copy_from_slice(&self.event_value.to_le_bytes());
         b[32..36].copy_from_slice(&self.logits_slot.to_le_bytes());
-        b[36..64].copy_from_slice(&self.reserved);
+        b[48..64].copy_from_slice(&self.reserved);
         b
     }
 
@@ -212,25 +280,30 @@ impl EventSignal {
 /// gap thread.
 #[cfg(target_os = "macos")]
 pub struct TwoCbLoop {
-    /// Gating event `E` — CB_B waits on it before executing layers.
+    /// Gating event `E` — `CB_B` waits on it before executing layers.
     event: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
     /// `E` as the protocol `encodeWaitForEvent` takes.
     event_proto: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLEvent>>,
-    /// Completion event `E'` — CB_B's last command signals it (§2.4).
+    /// Completion event `E'` — `CB_B`'s last command signals it (§2.4).
     done: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
     /// `E'` as the protocol `encodeSignalEvent` takes.
     done_proto: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLEvent>>,
-    /// Prologue ICB (embed + L0–1 slot), encoded once (§6.6).
-    icb_prologue: objc2::rc::Retained<
-        objc2::runtime::ProtocolObject<dyn objc2_metal::MTLIndirectCommandBuffer>,
-    >,
-    /// Layer-stack ICB (L2..N + head slot), encoded once (§6.6).
-    icb_layers: objc2::rc::Retained<
-        objc2::runtime::ProtocolObject<dyn objc2_metal::MTLIndirectCommandBuffer>,
-    >,
-    /// Command counts baked into each ICB.
-    prologue_len: usize,
-    layers_len: usize,
+    /// Prologue ICBs (embed + L0–1 slot), encoded once (§6.6). The
+    /// command list is segmented at [`IndirectCommand::barrier_before`]
+    /// boundaries (§5.1 "dependent dispatches use barriers"): objc2-metal
+    /// 0.3.2 binds only the *concurrent* in-ICB dispatch (which ignores
+    /// ICB barriers), so a dependent command starts a new ICB segment and
+    /// the compute command encoder orders the segments — the plan's R5
+    /// fallback ("per-layer barrier flags") until the serial
+    /// `dispatchThreadgroups` ICB command is bound.
+    prologue_icbs: Vec<objc2::rc::Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>>,
+    /// Layer-stack ICB segments (L2..N + head slot), encoded once (§6.6).
+    layers_icbs: Vec<objc2::rc::Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>>,
+    /// Command counts of each prologue segment (parallel to
+    /// `prologue_icbs`).
+    prologue_lens: Vec<usize>,
+    /// Command counts of each layer segment (parallel to `layers_icbs`).
+    layers_lens: Vec<usize>,
     /// The §5.1 argument buffer (encoder-declared Frame constants).
     arg_buffer: GpuBuffer,
     /// Encoder over `arg_buffer` (write path for `write_frame`).
@@ -245,11 +318,13 @@ pub struct TwoCbLoop {
 
 #[cfg(target_os = "macos")]
 impl TwoCbLoop {
-    /// Encode both ICB variants once (§6.6) and build the event pair +
-    /// argument buffer. `prologue` becomes CB_A's ICB, `layers`
-    /// CB_B's; every command in `layers` that wants per-iteration
-    /// state binds `arg_buf` (its bytes change via [`Self::write_frame`],
-    /// the ICB never re-encodes).
+    /// Encode the ICB variants once (§6.6) and build the event pair +
+    /// argument buffer. `prologue` becomes `CB_A`'s command list, `layers`
+    /// `CB_B`'s; every command in `layers` that wants per-iteration state
+    /// binds `arg_buf` (its bytes change via [`Self::write_frame`], the
+    /// ICB never re-encodes). Command lists with
+    /// [`IndirectCommand::barrier_before`] commands are split into ICB
+    /// segments that the command encoders execute in order (§5.1, R5).
     ///
     /// # Errors
     /// [`MetalError::NoDevice`] without a device; pipeline/ICB errors
@@ -262,7 +337,6 @@ impl TwoCbLoop {
     ) -> Result<(Self, EventSignal), MetalError> {
         use objc2::rc::Retained;
         use objc2::runtime::ProtocolObject;
-        use objc2_metal::{MTLIndirectCommandBuffer, MTLSharedEvent};
 
         let device = rt.device();
         let event = device.newSharedEvent().ok_or(MetalError::NoDevice)?;
@@ -273,39 +347,39 @@ impl TwoCbLoop {
         let done_proto = unsafe {
             Retained::cast_unchecked::<ProtocolObject<dyn objc2_metal::MTLEvent>>(done.clone())
         };
-        let (icb_prologue, _ka_prologue) = rt.encode_icb(prologue)?;
-        let (icb_layers, _ka_layers) = rt.encode_icb(layers)?;
+        let (prologue_icbs, prologue_lens, prologue_ka) = rt.encode_icb_segments(prologue)?;
+        let (layers_icbs, layers_lens, layers_ka) = rt.encode_icb_segments(layers)?;
         let (arg_encoder, arg_bytes) = rt.new_frame_argument_encoder()?;
         Ok((
             Self {
-                event,
+                event: event.clone(),
                 event_proto,
                 done,
                 done_proto,
-                icb_prologue,
-                icb_layers,
-                prologue_len: prologue.len(),
-                layers_len: layers.len(),
+                prologue_icbs,
+                layers_icbs,
+                prologue_lens,
+                layers_lens,
                 arg_buffer: arg_buf.clone(),
                 arg_encoder,
                 arg_bytes,
-                _params_keepalive: Vec::new(),
+                _params_keepalive: [prologue_ka, layers_ka].concat(),
                 queue: rt.queue(),
             },
             EventSignal { event },
         ))
     }
 
-    /// Command count of the prologue ICB (CB_A).
+    /// Total command count of the prologue ICBs (`CB_A`).
     #[must_use]
     pub fn prologue_len(&self) -> usize {
-        self.prologue_len
+        self.prologue_lens.iter().sum()
     }
 
-    /// Command count of the layer-stack ICB (CB_B).
+    /// Total command count of the layer-stack ICBs (`CB_B`).
     #[must_use]
     pub fn layers_len(&self) -> usize {
-        self.layers_len
+        self.layers_lens.iter().sum()
     }
 
     /// Argument-buffer capacity in bytes.
@@ -333,41 +407,49 @@ impl TwoCbLoop {
     /// This is the ONLY per-iteration CPU-visible state change — the
     /// ICBs are static.
     ///
+    /// The 64-byte frame image lands at argument 0's data (buffer
+    /// offset 0) and covers the sort window (4..20), the embed window
+    /// (36..48) and the reserved tail. The bound is the argument
+    /// buffer's real allocation — the encoder's `encodedLength` only
+    /// covers declared arguments, not the reserved tail the kernels
+    /// read through their own bindings.
+    ///
     /// # Errors
-    /// [`MetalError::Dispatch`] when the frame exceeds the encoded
-    /// argument-buffer length.
+    /// [`MetalError::Dispatch`] when the frame exceeds the argument
+    /// buffer allocation.
     pub fn write_frame(&self, frame: &IterationFrame) -> Result<(), MetalError> {
         use objc2_metal::MTLArgumentEncoder;
-        if self.arg_bytes < 64 {
+        let buf_len = self.arg_buffer.length();
+        if buf_len < 64 {
             return Err(MetalError::Dispatch(format!(
-                "argument buffer holds {} B, frame needs 64 B",
-                self.arg_bytes
+                "argument buffer holds {buf_len} B, frame needs 64 B"
             )));
         }
         // SAFETY: setArgumentBuffer aims the encoder at our shared
         // buffer (offset 0); constantDataAtIndex is valid only after
-        // it and stays within `arg_bytes` (checked above).
+        // it and stays within the buffer (checked above).
         unsafe {
             self.arg_encoder
-                .setArgumentBuffer_offset(&self.arg_buffer, 0);
+                .setArgumentBuffer_offset(Some(&*self.arg_buffer), 0);
         }
         let bytes = frame.as_bytes();
         // SAFETY: constantDataAtIndex(0) is the first constant's region
         // inside the argument buffer; the frame (64 B) fits (checked).
         let dst = unsafe { self.arg_encoder.constantDataAtIndex(0) };
-        // SAFETY: dst is writable for arg_bytes and does not overlap
-        // the stack-local `bytes`.
+        // SAFETY: dst is writable for 64 B and does not overlap the
+        // stack-local `bytes`.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>().as_mut_ptr(), 64);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>().as_ptr(), 64);
         }
         Ok(())
     }
 
-    /// Submit one iteration (§6): CB_A commits immediately (§6.1);
-    /// CB_B begins with `encodeWaitForEvent(E, value)` (§6.3), executes
-    /// the layer ICB, then `encodeSignalEvent(E', value)` as its last
+    /// Submit one iteration (§6): `CB_A` commits immediately (§6.1);
+    /// `CB_B` begins with `encodeWaitForEvent(E, value)` (§6.3), executes
+    /// the layer ICBs, then `encodeSignalEvent(E', value)` as its last
     /// command (§2.4 guaranteed publication). Both on the same serial
-    /// queue.
+    /// queue. Within one command buffer the ICB segments execute in
+    /// order — the segment boundary is the §5.1 barrier (R5 fallback).
     ///
     /// # Errors
     /// [`MetalError`] on queue/encoder failure.
@@ -375,45 +457,46 @@ impl TwoCbLoop {
         use objc2_foundation::NSRange;
         use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder};
 
-        // CB_A(i+1): embed + L0–1 — no event wait (§6.1).
+        // CB_A(i+1): embed, then the dependent prologue commands — no
+        // event wait (§6.1). The embed ICB completes before the next
+        // segment is executed (encoder ordering; §5.1 barrier).
         let cb_a = self
             .queue
             .commandBuffer()
             .ok_or_else(|| MetalError::Dispatch("no command buffer".to_string()))?;
-        {
-            // SAFETY: the ICB was encoded from validated commands at
-            // construction and stays alive for the loop's lifetime.
-            let enc = cb_a
-                .computeCommandEncoder()
-                .ok_or_else(|| MetalError::Dispatch("no compute encoder".to_string()))?;
-            unsafe {
-                enc.executeCommandsInBuffer_withRange(
-                    &self.icb_prologue,
-                    NSRange::new(0, self.prologue_len),
-                );
+        for (icb, len) in self.prologue_icbs.iter().zip(&self.prologue_lens) {
+            {
+                // SAFETY: the ICB was encoded from validated commands
+                // at construction and stays alive for the loop's
+                // lifetime.
+                let enc = cb_a
+                    .computeCommandEncoder()
+                    .ok_or_else(|| MetalError::Dispatch("no compute encoder".to_string()))?;
+                unsafe {
+                    enc.executeCommandsInBuffer_withRange(icb, NSRange::new(0, *len));
+                }
+                enc.endEncoding();
             }
-            enc.endEncoding();
         }
         cb_a.commit();
 
-        // CB_B(i): wait E(value) → layers ICB → signal E'(value) (§6.3).
+        // CB_B(i): wait E(value) → layers ICBs → signal E'(value) (§6.3).
         let cb_b = self
             .queue
             .commandBuffer()
             .ok_or_else(|| MetalError::Dispatch("no command buffer".to_string()))?;
         cb_b.encodeWaitForEvent_value(&self.event_proto, value);
-        {
-            // SAFETY: as above for the layer-stack ICB.
-            let enc = cb_b
-                .computeCommandEncoder()
-                .ok_or_else(|| MetalError::Dispatch("no compute encoder".to_string()))?;
-            unsafe {
-                enc.executeCommandsInBuffer_withRange(
-                    &self.icb_layers,
-                    NSRange::new(0, self.layers_len),
-                );
+        for (icb, len) in self.layers_icbs.iter().zip(&self.layers_lens) {
+            {
+                // SAFETY: as above for the layer-stack ICB segment.
+                let enc = cb_b
+                    .computeCommandEncoder()
+                    .ok_or_else(|| MetalError::Dispatch("no compute encoder".to_string()))?;
+                unsafe {
+                    enc.executeCommandsInBuffer_withRange(icb, NSRange::new(0, *len));
+                }
+                enc.endEncoding();
             }
-            enc.endEncoding();
         }
         cb_b.encodeSignalEvent_value(&self.done_proto, value);
         cb_b.commit();
@@ -495,11 +578,18 @@ mod tests {
             n_experts: 256,
             shared: 256,
         };
-        let f = IterationFrame::from_params(11, 2, &p, 24, 0x12_34_56_78_9a_bc_de_f0);
+        let embed = EmbedParams {
+            n_nodes: 1,
+            vocab: 512,
+            d_model: 64,
+        };
+        let f = IterationFrame::from_params(11, 2, &p, 24, 0x12_34_56_78_9a_bc_de_f0, &embed);
         let bytes = f.as_bytes();
         assert_eq!(bytes.len(), 64);
         let back = SortParams::from_frame(&bytes);
         assert_eq!(back, p);
+        let embed_back = EmbedParams::from_frame(&bytes);
+        assert_eq!(embed_back, embed);
         assert_eq!(f.event_value(), 0x12_34_56_78_9a_bc_de_f0);
         // Line isolation: the Frame's u64 sits on its own 8-byte field
         // at offset 24 (the §2.2 line-isolated header pattern).
