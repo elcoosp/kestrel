@@ -20,6 +20,8 @@ jobs:
         run: cargo test --workspace --locked
       - name: Row 2 forward gate bench
         run: cargo test -p kestrel-core --bench row2_forward --locked
+      - name: Row 3 daemon forward bench
+        run: cargo test -p kestreld --bench row3_daemon_forward --locked
       - name: Deny
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -61,3 +63,5 @@ jobs:
         run: cargo test -p kestreld --bench row1_gemv --locked
       - name: Row 2 forward gate bench
         run: cargo test -p kestrel-core --bench row2_forward --locked
+      - name: Row 3 daemon forward bench
+        run: cargo test -p kestreld --bench row3_daemon_forward --locked
