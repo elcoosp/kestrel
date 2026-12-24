@@ -18,6 +18,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      - name: Row 2 forward gate bench
+        run: cargo test -p kestrel-core --bench row2_forward --locked
       - name: Deny
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -57,3 +59,5 @@ jobs:
         run: cargo test --workspace --locked
       - name: Row 1 GEMV gate bench
         run: cargo test -p kestreld --bench row1_gemv --locked
+      - name: Row 2 forward gate bench
+        run: cargo test -p kestrel-core --bench row2_forward --locked
