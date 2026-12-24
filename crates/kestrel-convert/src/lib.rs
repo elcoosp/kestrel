@@ -592,12 +592,10 @@ fn align16k(n: usize) -> usize {
 #[must_use]
 pub fn write_q4m4_bytes(config: &kestrel_core::ModelConfig, tensors: &[Q4m4Tensor]) -> Vec<u8> {
     let cfg_hash = config.config_hash();
-    let mut payloads: Vec<Vec<u8>> = Vec::new();
     let mut offsets: Vec<u32> = Vec::new();
     let mut cursor = DATA_START;
     for t in tensors {
         offsets.push(u32::try_from(cursor).unwrap_or(u32::MAX));
-        payloads.push(t.payload.clone());
         cursor += align16k(t.payload.len().max(1));
     }
     let total_len = cursor;
@@ -627,7 +625,6 @@ pub fn write_q4m4_bytes(config: &kestrel_core::ModelConfig, tensors: &[Q4m4Tenso
     }
     let digest: [u8; 32] = Sha256::digest(&out[DATA_START..]).into();
     out[64..96].copy_from_slice(&digest);
-    let _ = &payloads;
     out
 }
 
