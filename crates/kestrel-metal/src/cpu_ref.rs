@@ -529,6 +529,215 @@ pub fn layer0_forward_cpu(
     })
 }
 
+/// Per-layer mirror of the decode stack: one GDN layer block (§5.4
+/// attention chain + §5.3 expert block) exactly as the real forward's
+/// `decode_step` runs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StackLayerOracle {
+    /// Fused q/k/v projections over the normed stream.
+    pub q: Vec<f32>,
+    /// k projection.
+    pub k: Vec<f32>,
+    /// v projection.
+    pub v: Vec<f32>,
+    /// Squashed β (`sigmoid(wβ·h)`), per v-head.
+    pub beta: Vec<f32>,
+    /// Squashed α (`sigmoid(wα·h)`), per v-head.
+    pub alpha: Vec<f32>,
+    /// This layer's GDN state after the delta-rule step.
+    pub post_state: Vec<f32>,
+    /// Recurrence output `Sᵀq` per v-head.
+    pub gdn_out: Vec<f32>,
+    /// Out-projection `wo·gdn_out`.
+    pub proj: Vec<f32>,
+    /// The router/`MoE` input `rmsnorm(post_attention, norm_moe)`.
+    pub router_input: Vec<f32>,
+    /// This layer's router logits over [`Self::router_input`].
+    pub router_logits: Vec<f32>,
+    /// `silu(gate·h)·(up·h)` per staged slot (router-rank order).
+    pub gate_up: Vec<Vec<f32>>,
+    /// Weighted expert-major `MoE` output.
+    pub moe_out: Vec<f32>,
+    /// The residual stream after this layer — layer `l+1`'s attention
+    /// input, and the final layer's is the head input.
+    pub post_moe: Vec<f32>,
+}
+
+/// Full decode-stack mirror for one committed token (§5.7 "30 × GDN
+/// layer + `MoE`" + §5.6 head): the embed row, every layer's GDN block
+/// chained through the residual stream, and the final
+/// `rmsnorm(final_norm)` + `lm_head` logits — bitwise
+/// [`kestrel_core::forward::ForwardState::decode_step`] +
+/// [`kestrel_core::forward::ForwardState::logits`] for GDN-only
+/// geometries (pinned by the `row3_layer_stack` tests). This is the
+/// verification target for the §6 stack graph's GPU stages (fail-open,
+/// Axiom 5).
+///
+/// # Errors
+/// A QSA layer anywhere in the stack (the in-ICB QSA blocks are the
+/// next slice), a token outside the config vocab, per-layer state or
+/// selection counts that disagree with the config, a pre-state slice
+/// with the wrong element count, a selection expert outside
+/// `n_experts`, or weights that disagree with `config`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StackOracle {
+    /// The committed token's embedding row (the embed dispatch's
+    /// bitwise target).
+    pub embed_row: Vec<f32>,
+    /// One mirror per model layer, in stack order.
+    pub layers: Vec<StackLayerOracle>,
+    /// The §5.6 head output `lm_head · rmsnorm(final_norm, hidden)`.
+    pub logits: Vec<f32>,
+}
+
+/// One GDN layer's mirror (the per-layer body of
+/// [`decode_stack_cpu`]): attention chain + `MoE` block over the
+/// incoming stream `x`, exactly as the real forward's layer pass runs.
+///
+/// # Errors
+/// A QSA layer, a selection expert outside `n_experts`, or a norm
+/// shape mismatch.
+fn stack_layer_cpu(
+    config: &kestrel_core::ModelConfig,
+    lw: &kestrel_core::forward::LayerWeights,
+    l: usize,
+    x: &[f32],
+    pre_state: &[f32],
+    selections: &[(u32, f32)],
+) -> Result<StackLayerOracle, String> {
+    use kestrel_core::forward::AttnWeights;
+    let gw = match &lw.attn {
+        AttnWeights::Gdn(g) => g,
+        AttnWeights::Qsa(_) => {
+            return Err(format!("stack mirror: layer {l} is a QSA layer"));
+        }
+    };
+    let geom = kestrel_core::GdnGeom::from_config(config);
+    if pre_state.len() != geom.state_elems() {
+        return Err(format!(
+            "stack mirror: layer-{l} pre-state holds {} elems, geometry needs {}",
+            pre_state.len(),
+            geom.state_elems()
+        ));
+    }
+    let normed = kestrel_core::forward::rmsnorm(x, &lw.norm_attn)
+        .map_err(|e| format!("stack mirror: layer {l}: {e}"))?;
+    let gdn_q = gw.wq.matvec(&normed);
+    let gdn_k = gw.wk.matvec(&normed);
+    let gdn_v = gw.wv.matvec(&normed);
+    let squash = |raw: Vec<f32>| {
+        raw.iter()
+            .map(|&raw_v| 1.0 / (1.0 + (-raw_v).exp()))
+            .collect::<Vec<f32>>()
+    };
+    let beta = squash(gw.w_beta.matvec(&normed));
+    let alpha = squash(gw.w_alpha.matvec(&normed));
+    let mut state = pre_state.to_vec();
+    let gdn_out = kestrel_core::delta_rule_step(
+        &mut state,
+        &geom,
+        &kestrel_core::GdnInput {
+            q: gdn_q.clone(),
+            k: gdn_k.clone(),
+            v: gdn_v.clone(),
+            beta: beta.clone(),
+            alpha: alpha.clone(),
+        },
+    );
+    let proj_out = gw.wo.matvec(&gdn_out);
+    let mut post_attention = x.to_vec();
+    for (x_v, p) in post_attention.iter_mut().zip(&proj_out) {
+        *x_v += *p;
+    }
+    let router_input = kestrel_core::forward::rmsnorm(&post_attention, &lw.norm_moe)
+        .map_err(|e| format!("stack mirror: layer {l}: {e}"))?;
+    let router_logits = lw.moe.router.matvec(&router_input);
+    let (gate_up, moe_out) = moe_expert_compute_cpu(config, &lw.moe, &router_input, selections)
+        .map_err(|e| format!("stack mirror: layer {l}: {e}"))?;
+    let mut post_moe = post_attention;
+    for (x_v, m) in post_moe.iter_mut().zip(&moe_out) {
+        *x_v += *m;
+    }
+    Ok(StackLayerOracle {
+        q: gdn_q,
+        k: gdn_k,
+        v: gdn_v,
+        beta,
+        alpha,
+        post_state: state,
+        gdn_out,
+        proj: proj_out,
+        router_input,
+        router_logits,
+        gate_up,
+        moe_out,
+        post_moe,
+    })
+}
+
+/// Compute the [`StackOracle`] mirror for one committed token over the
+/// whole layer stack.
+///
+/// # Errors
+/// See the struct docs.
+pub fn decode_stack_cpu(
+    config: &kestrel_core::ModelConfig,
+    weights: &kestrel_core::forward::ModelWeights,
+    token: u32,
+    pre_states: &[Vec<f32>],
+    selections: &[Vec<(u32, f32)>],
+) -> Result<StackOracle, String> {
+    if config.n_qsa_layers != 0 {
+        return Err(format!(
+            "stack mirror: config holds {} QSA layers; the in-ICB QSA \
+             blocks are the next layer-stack slice",
+            config.n_qsa_layers
+        ));
+    }
+    weights
+        .validate(config)
+        .map_err(|e| format!("stack mirror: {e}"))?;
+    let vocab = config.vocab;
+    if usize::try_from(token).is_ok_and(|t| t >= vocab) {
+        return Err(format!("stack mirror: token {token} out of vocab {vocab}"));
+    }
+    if pre_states.len() != config.n_gdn_layers {
+        return Err(format!(
+            "stack mirror: {} pre-state slices for {} GDN layers",
+            pre_states.len(),
+            config.n_gdn_layers
+        ));
+    }
+    if selections.len() != config.n_layers {
+        return Err(format!(
+            "stack mirror: {} selection sets for {} layers",
+            selections.len(),
+            config.n_layers
+        ));
+    }
+    let embed_row = weights
+        .embed
+        .row(usize::try_from(token).unwrap_or(usize::MAX))
+        .to_vec();
+    let mut x = embed_row.clone();
+    let mut layers = Vec::with_capacity(config.n_layers);
+    for (l, lw) in weights.layers.iter().enumerate() {
+        let layer = stack_layer_cpu(config, lw, l, &x, &pre_states[l], &selections[l])?;
+        x.clone_from(&layer.post_moe);
+        layers.push(layer);
+    }
+    // §5.6 head: the same final norm + `lm_head` the real forward's
+    // `ForwardState::logits` runs over the post-stack hidden.
+    let normed = kestrel_core::forward::rmsnorm(&x, &weights.final_norm)
+        .map_err(|e| format!("stack mirror: head: {e}"))?;
+    let logits = weights.lm_head.matvec(&normed);
+    Ok(StackOracle {
+        embed_row,
+        layers,
+        logits,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
