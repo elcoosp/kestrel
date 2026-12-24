@@ -243,6 +243,24 @@ pub fn sample_mask_cpu(logits: &mut [f32], mask: &[u8]) {
     }
 }
 
+/// CPU reference of the §5.7 `embed` dispatch (§6 `CB_A` prologue):
+/// `hidden[node * d_model + i] = table[tokens[node] * d_model + i]`,
+/// one row per active node in node order. Out-of-range ids (never
+/// produced by the daemon — the forward validates tokens before
+/// staging) yield a zero row, matching the kernel's bounds predicate.
+#[must_use]
+pub fn embed_cpu(table: &[f32], tokens: &[u32], vocab: usize, d_model: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; tokens.len() * d_model];
+    for (node, &t) in tokens.iter().enumerate() {
+        let dst = &mut out[node * d_model..(node + 1) * d_model];
+        if (t as usize) < vocab {
+            let src = &table[t as usize * d_model..(t as usize + 1) * d_model];
+            dst.copy_from_slice(src);
+        }
+    }
+    out
+}
+
 /// CPU oracle of the §5.3 `route_select_sort` kernel: counting sort of
 /// the staged `(node, expert)` pairs into expert-major rows so every
 /// expert appears exactly once as a group (errata E6), members in node
