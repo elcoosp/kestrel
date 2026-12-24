@@ -275,6 +275,42 @@ kernel void engram_fuse(device const float* table [[buffer(0)]],
 
 struct VecParams { uint n; };
 
+// RMSNorm with gains (§5.4 norm-folded prologue, reference form):
+// y[i] = x[i] / sqrt(mean(x²) + ε) · g[i]. The mean reduces in fixed
+// ascending order (Axiom 5 determinism) and the ε matches
+// kestrel_core::forward::rmsnorm exactly.
+kernel void rmsnorm(device const float* x [[buffer(0)]],
+                    device const float* gain [[buffer(1)]],
+                    device float* y [[buffer(2)]],
+                    constant VecParams& p [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (i >= p.n) return;
+    float ss = 0.0f;
+    for (uint k = 0u; k < p.n; k++) {
+        ss += x[k] * x[k];
+    }
+    float inv = 1.0f / sqrt(ss / float(p.n) + 1e-6f);
+    y[i] = x[i] * inv * gain[i];
+}
+
+// Sigmoid squash, in place (§5.4: raw β/α projections through the
+// sigmoid; 1/(1+e^-x) matches kestrel_core::forward's sigmoid_vec).
+kernel void sigmoid(device float* v [[buffer(0)]],
+                    constant VecParams& p [[buffer(1)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (i >= p.n) return;
+    v[i] = 1.0f / (1.0f + exp(-v[i]));
+}
+
+// Residual stream add, in place: x[i] += y[i].
+kernel void residual_add(device float* x [[buffer(0)]],
+                         device const float* y [[buffer(1)]],
+                         constant VecParams& p [[buffer(2)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i >= p.n) return;
+    x[i] += y[i];
+}
+
 kernel void mtp_block(device const float* a [[buffer(0)]],
                       device const float* b [[buffer(1)]],
                       device float* out [[buffer(2)]],
