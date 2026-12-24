@@ -3,9 +3,10 @@
 //! frames + SHM E2A ring + `kestrel_core::forward`), measured next to
 //! the same loop against a standalone `ForwardState`. The plan's
 //! "raw decode ≥ 40 tok/s" exit gate is the M4 GPU gate: the §6 two-CB
-//! lifecycle now drives one GPU iteration per committed token (macOS
-//! job), while the full GPU model-graph decode (embed/QSA kernels
-//! inside the ICBs) is the row's remaining slice — so this bench pins
+//! lifecycle now drives one GPU iteration per committed token with `CB_A`
+//! = `embed` → (barrier) → layer-0 router (macOS job), while the QSA +
+//! GDN layer-stack kernels inside the ICBs are the row's remaining
+//! slice — so this bench pins
 //! the CPU-reference seam: the daemon path must track the standalone
 //! path and never fall back to hash-embedding scoring. Run with
 //! `cargo bench -p kestreld --bench row3_daemon_forward` or
