@@ -1,17 +1,18 @@
 //! Runnable demo of the §12 Days 9–12 two-CB seam (§6 lifecycle): the
 //! daemon's generation loop drives the static-ICB + argument-buffer +
 //! `MTLSharedEvent` iteration per committed token — `CB_A` the model
-//! graph's layer-0 decode block (the §5.7 `embed` of the committed
-//! token, the §5.4 GDN attention chain over the staged pre-step state,
-//! and the layer-0 router projection over the true post-attention
-//! input), `CB_B` the §5.3 expert-major block over the token's real
-//! routing selections (`route_select_sort`, the gathered experts'
-//! `moe_gate_up_silu`, the weighted `moe_down`, the residual add) —
-//! and the GPU's unique-expert counts feed the session's §7.4 `m_est`
-//! EMA. Every stage output is verified against the CPU oracle
-//! (bitwise the real forward) per iteration; the committed tokens are
-//! verified against the standalone CPU forward, fail-open on any
-//! mismatch.
+//! graph's decode-stack prologue (the §5.7 `embed` of the committed
+//! token, then the **full layer blocks** — §5.4 GDN attention chain and
+//! §5.3 expert-major block — of layers 0..1 chained through the shared
+//! residual stream), `CB_B` the remaining full layer blocks (layers
+//! 2..N) plus the §5.6 head (final `RMSNorm` + `lm_head`), behind the
+//! `encodeWaitForEvent(E)` the submit encodes. Every stage output is
+//! verified against the CPU oracle (bitwise the real forward) per
+//! iteration; the committed tokens are verified against the standalone
+//! CPU forward, fail-open on any mismatch.
+//!
+//! The loop attaches only for all-GDN geometries (the in-ICB QSA blocks
+//! are the next slice), so the demo runs the GDN-only stack config.
 //!
 //! ```sh
 //! cargo run -p kestreld --example two_cb_loop
@@ -30,7 +31,15 @@ use kestrel_sdk::Client;
 use kestreld::{DEFAULT_WEIGHTS_SEED, Daemon};
 
 fn main() {
-    let config = ModelConfig::for_test();
+    // All-GDN stack geometry (for_test dims): the decode-stack loop
+    // attaches for this on macOS; a hybrid config stays on the CPU
+    // forward until the QSA blocks land in the ICBs.
+    let mut config = ModelConfig::for_test();
+    config.n_layers = 2;
+    config.n_gdn_layers = 2;
+    config.n_qsa_layers = 0;
+    config.qsa_layer_mask = 0;
+    config.validate().expect("stack config");
     let dir = std::env::temp_dir().join(format!("kestrel-demo-twocb-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let shm = format!("/kestrel-demo-twocb-{}", std::process::id());
