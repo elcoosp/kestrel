@@ -168,7 +168,9 @@ pub struct IterationFrame {
     /// The `E`/`E'` event value gating this iteration.
     pub event_value: u64,
     /// Logits slot this iteration's head output lands in (§2.3
-    /// `logits` region; slice-2 wiring with the full head graph).
+    /// `logits` region). The decode-stack slice's head writes the
+    /// graph's logits buffer; the multi-slot §2.3 region ring wiring
+    /// lands with the tree-window slice.
     pub logits_slot: u32,
     /// Embed window (offset 36..48): active tree nodes and the
     /// embedding-table geometry the `embed` dispatch reads.
