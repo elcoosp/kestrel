@@ -5,7 +5,7 @@ A Rust inference-engine workspace for Apple Silicon (see
 
 ## Status
 
-**All subsystems implemented and tested (142 tests)** against
+**All subsystems implemented and tested (148 tests)** against
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), with honestly documented
 scope limits instead of silent stubs:
 
@@ -20,25 +20,31 @@ scope limits instead of silent stubs:
   (static ICBs executed via `executeCommandsInBuffer`, argument
   buffers, `MTLSharedEvent` wait/signal) and the daemon drives one
   iteration per committed token over the model graph's **decode stack**
-  (`kestrel-metal::graph`, GDN stack + head slice, all-GDN geometries):
+  (`kestrel-metal::graph`, the full **hybrid** decode stack — GDN and
+  QSA blocks per the hybrid mask):
   `CB_A` the §5.7 `embed` of the committed token staged into the §6
-  GPU tokens buffer plus the **full layer blocks** 0..1 — the §5.4 GDN
-  attention chain over the staged pre-step state (RMSNorm → fused
-  in-projections → sigmoid β/α → `gdn_recurrence` → out-projection →
-  residual, §5.1 barriers via ICB segments — the plan's R5 fallback)
-  and the §5.3 expert-major block per layer, chained through the
-  shared residual stream so layer 1 consumes layer 0's post-MoE
-  output; `CB_B` the remaining full layer blocks (layers 2..N) plus
-  the §5.6 head — final `RMSNorm` + `lm_head` into the logits buffer —
-  behind the `encodeWaitForEvent(E)` the submit encodes. Every stage
-  output of every layer is verified against the CPU oracle
+  GPU tokens buffer plus the **full layer blocks** 0..1 — per layer
+  either the §5.4 GDN attention chain over the staged pre-step state
+  (RMSNorm → fused in-projections → sigmoid β/α → `gdn_recurrence` →
+  out-projection → residual) or the §5.5 QSA block (`qkv_rope_append`
+  rope + Q8 append into the staged KV slots → `qsa_block_select` page
+  scoring → `qsa_select_pages` top-8 selection → `flash_decode_sparse`
+  gathered softmax with Q8 dequant inline → `fd_reduce_oproj` fused
+  o-proj + residual), each closed by the §5.3 expert-major block,
+  chained through the shared residual stream so layer 1 consumes
+  layer 0's post-MoE output; `CB_B` the remaining full layer blocks
+  (layers 2..N) plus the §5.6 head — final `RMSNorm` + `lm_head` into
+  the logits buffer — behind the `encodeWaitForEvent(E)` the submit
+  encodes. Per-iteration QSA state (rope position, committed KV
+  length) flows through the Frame's QSA window (offset 48). Every
+  stage output of every layer is verified against the CPU oracle
   (`cpu_ref::decode_stack_cpu`, bitwise the real forward — pinned by
-  the `row3_layer_stack` tests) per iteration (fail-open), and the
-  per-layer unique-expert counts (layer 0's into the EMA) feed the
-  §7.4 `m_est`. The remaining slice of the row is the §5.5 QSA blocks
-  (`qkv_rope_append`, `qsa_block_select`, `flash_decode_sparse`,
-  `fd_reduce_oproj`) inside the same stack for hybrid geometries; the
-  committed tokens stay CPU-forward-exact either way.
+  the `row3_layer_stack` GDN tests and the `row3_hybrid_stack` hybrid
+  tests) per iteration (fail-open), and the per-layer unique-expert
+  counts (layer 0's into the EMA) feed the §7.4 `m_est`. The fix the
+  hybrid mirror surfaced: the forward's QSA attention now softmaxes
+  per head (§5.5 flash-decode semantics) instead of jointly across
+  heads. The committed tokens stay CPU-forward-exact either way.
 - `kestrel-convert` completes SafeTensors + `.q4m4`; ONNX/TensorFlow inputs
   return `Err(UnsupportedFormat)`.
 - Grammar masking covers token-level DFAs, literal sequences, and a
@@ -56,9 +62,9 @@ scope limits instead of silent stubs:
 | `kestrel-tokenizer` | Lexical tokenizer + BPE (`vocab.json`/`merges.txt` loader, u32 ids) | Implemented |
 | `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v2 persistence, dense+sparse rollback | Implemented |
 | `kestrel-sdk` | Client API (open/append/generate/grammar/pin/fork/rewind/checkpoint) + C ABI | Implemented |
-| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, §5.4 `gdn_recurrence`, §5.3 `route_select_sort` + expert compute, plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle with the decode-stack graph (`graph`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows, `MTLSharedEvent` wait/signal) covering the full GDN layer stack + §5.6 head, CPU references incl. the layer-0 and full-stack forward mirrors | Implemented |
+| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, §5.4 `gdn_recurrence`, §5.5 `qkv_rope_append`/`qsa_block_select`/`qsa_select_pages`/`flash_decode_sparse`/`fd_reduce_oproj`, §5.3 `route_select_sort` + expert compute, plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle with the decode-stack graph (`graph`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows incl. the QSA window at offset 48, `MTLSharedEvent` wait/signal) covering the full **hybrid** layer stack + §5.6 head, CPU references incl. the layer-0, GDN-stack and hybrid-stack forward mirrors | Implemented |
 | `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
-| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads, real hybrid forward generation, §6 two-CB decode loop per committed token driving the full GDN decode stack + head inside the static ICBs (macOS, all-GDN geometries; fail-open to CPU elsewhere and for hybrid geometries) | Implemented |
+| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads, real hybrid forward generation, §6 two-CB decode loop per committed token driving the full hybrid decode stack (GDN + §5.5 QSA blocks) + head inside the static ICBs (macOS; fail-open to CPU elsewhere or on any GPU failure) | Implemented |
 | `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s CPU + real-Metal GPU GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT) | Implemented |
 
 ## Build and test
@@ -84,7 +90,7 @@ cargo run --example client_demo -p kestrel-shm   # terminal 2
 cargo run -p kestrel-core --example row2_forward_gate   # Days 4–8 gate quantities
 cargo run -p kestrel-core --example row3_rho            # Days 9–12 ρ + D12 decision
 cargo run -p kestreld --example daemon_forward          # Days 9–12 slice 1: daemon ↔ real forward
-cargo run -p kestreld --example two_cb_loop             # Days 9–12 remaining slice: §6 decode stack (GDN layers + head) per token
+cargo run -p kestreld --example two_cb_loop             # Days 9–12 remaining slice: §6 hybrid decode stack (GDN + QSA layers + head) per token
 ```
 
 ## Layout notes
