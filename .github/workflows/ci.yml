@@ -24,6 +24,8 @@ jobs:
         run: cargo test -p kestreld --bench row3_daemon_forward --locked
       - name: Row 3 two-CB CPU encode gate bench
         run: cargo test -p kestrel-metal --bench two_cb_encode --locked
+      - name: Row 3 layer-0 decode graph (structure + layer-0 oracle pins)
+        run: cargo test -p kestrel-metal --test row3_layer_stack --locked
       - name: Deny
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -69,3 +71,5 @@ jobs:
         run: cargo test -p kestreld --bench row3_daemon_forward --locked
       - name: Row 3 two-CB CPU encode gate bench
         run: cargo test -p kestrel-metal --bench two_cb_encode --locked
+      - name: Row 3 layer-0 decode graph (device tests run when a device exists)
+        run: cargo test -p kestrel-metal --test row3_layer_stack --locked
