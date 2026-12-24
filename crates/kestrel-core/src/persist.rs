@@ -5,7 +5,13 @@
 //! `config_hash[32]`, `token_chain_hash[32]`, `payload_len` u64, `payload`,
 //! `sha256(payload)[32]`. Payload: `tier` u32, `gdn` `stride` u32, `kv_len` u32,
 //! `last3[3]` u32, `dfa` u32, `rng[8]` u32, `config_hash[32]`, `parent` flag u8 +
-//! `parent[32]` (if set), `gdn` f32 elements, `kv` page count u32 + page ids.
+//! `parent[32]` (if set), `gdn` f32 elements, `kv` page count u32 + page ids;
+//! **v2 appends** the token chain (`count` u32 + tokens u32) so a restart
+//! can replay the chain through the real forward and resume with the
+//! exact committed state (KV page contents are still not persisted —
+//! replay recomputes them deterministically; §8.5's page-copy restore is
+//! the Days 24–26 row). v1 files (no token chain) load with an empty
+//! chain; consumers fall back to the `last3` boundary.
 
 use std::io::{Read, Write};
 
@@ -14,7 +20,9 @@ use sha2::{Digest, Sha256};
 use crate::{ChaCha12State, GpuSlice, PageId, Snapshot, SnapshotId, Tier};
 
 const MAGIC: &[u8; 4] = b"KPFX";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// Oldest payload layout [`load_snapshot`] accepts.
+const MIN_VERSION: u32 = 1;
 const HEADER_LEN: usize = 4 + 4 + 4 + 32 + 32 + 8;
 
 /// Why persistence failed.
@@ -107,7 +115,9 @@ fn get_u32(data: &[u8], off: &mut usize, what: &'static str) -> Result<u32, Pers
     Ok(v)
 }
 
-/// Serialize `snap` for `path` (tokens only feed the content key).
+/// Serialize `snap` for `path`: the payload carries the snapshot state
+/// plus the token chain (v2) that restore replays; `tokens` also feed
+/// the content key (§8.5).
 ///
 /// # Errors
 /// Propagates I/O failures writing the file.
@@ -152,6 +162,12 @@ pub fn save_snapshot(
     for p in &snap.kv_pages {
         payload.extend_from_slice(&p.0);
     }
+    // v2: the token chain, so restore can replay the exact prefix
+    // through the forward (§8.5 snapshot lives by its token chain).
+    put_len_u32(&mut payload, tokens.len())?;
+    for t in tokens {
+        put_u32(&mut payload, *t);
+    }
     let checksum: [u8; 32] = Sha256::digest(&payload).into();
     let key = snapshot_key(&snap.config_hash, tokens);
 
@@ -171,12 +187,12 @@ pub fn save_snapshot(
 }
 
 /// Parse + validate the fixed file header; returns
-/// `(payload_end_offset, expected_payload_sha256)`.
+/// `(payload_end_offset, expected_payload_sha256, version)`.
 ///
 /// # Panics
 /// The `try_into().unwrap()` calls cannot fire: the length check runs
 /// before any fixed-size slice is taken.
-fn parse_header(bytes: &[u8]) -> Result<(usize, [u8; 32]), PersistError> {
+fn parse_header(bytes: &[u8]) -> Result<(usize, [u8; 32], u32), PersistError> {
     if bytes.len() < HEADER_LEN + 32 {
         return Err(PersistError::Truncated("header"));
     }
@@ -184,7 +200,7 @@ fn parse_header(bytes: &[u8]) -> Result<(usize, [u8; 32]), PersistError> {
         return Err(PersistError::BadMagic);
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if version != VERSION {
+    if !(MIN_VERSION..=VERSION).contains(&version) {
         return Err(PersistError::UnsupportedVersion(version));
     }
     let payload_len = usize::try_from(u64::from_le_bytes(bytes[76..84].try_into().unwrap()))
@@ -199,10 +215,20 @@ fn parse_header(bytes: &[u8]) -> Result<(usize, [u8; 32]), PersistError> {
         return Err(PersistError::TrailingBytes);
     }
     let expect: [u8; 32] = bytes[payload_end..payload_end + 32].try_into().unwrap();
-    Ok((payload_end, expect))
+    Ok((payload_end, expect, version))
 }
 
-/// Load and verify a `.kpfx` snapshot.
+/// A loaded `.kpfx`: the snapshot state plus the persisted token chain
+/// (empty for v1 files, which carried only the `last3` boundary).
+#[derive(Debug)]
+pub struct LoadedSnapshot {
+    /// Snapshot state (GDN, KV length, provenance).
+    pub snapshot: Snapshot,
+    /// Token chain to replay through the forward on adoption.
+    pub tokens: Vec<u32>,
+}
+
+/// Load and verify a `.kpfx` snapshot, including the v2 token chain.
 ///
 /// # Panics
 /// Internal fixed-size conversions are bounds-checked before use; no
@@ -211,10 +237,10 @@ fn parse_header(bytes: &[u8]) -> Result<(usize, [u8; 32]), PersistError> {
 /// # Errors
 /// [`PersistError::ChecksumMismatch`] on corruption, plus magic/version/
 /// truncation errors; see enum.
-pub fn load_snapshot(path: &std::path::Path) -> Result<Snapshot, PersistError> {
+pub fn load_snapshot(path: &std::path::Path) -> Result<LoadedSnapshot, PersistError> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?.read_to_end(&mut bytes)?;
-    let (payload_end, expect) = parse_header(&bytes)?;
+    let (payload_end, expect, version) = parse_header(&bytes)?;
     let payload = &bytes[HEADER_LEN..payload_end];
     let actual: [u8; 32] = Sha256::digest(payload).into();
     if expect != actual {
@@ -274,29 +300,41 @@ pub fn load_snapshot(path: &std::path::Path) -> Result<Snapshot, PersistError> {
         kv_pages.push(PageId(id));
         off = end;
     }
+    // v2 token chain; v1 files end here (empty chain, last3 fallback).
+    let mut tokens = Vec::new();
+    if version >= 2 {
+        let n_tokens = get_u32(payload, &mut off, "token count")? as usize;
+        tokens = Vec::with_capacity(n_tokens);
+        for _ in 0..n_tokens {
+            tokens.push(get_u32(payload, &mut off, "token")?);
+        }
+    }
     if off != payload.len() {
         return Err(PersistError::TrailingBytes);
     }
-    Ok(Snapshot {
-        tier,
-        parent,
-        gdn_state: GpuSlice { data, stride },
-        kv_len,
-        kv_pages,
-        pending_replay: crate::ReplayRef::default(),
-        last3,
-        dfa,
-        rng: ChaCha12State {
-            s0: rng_words[0],
-            s1: rng_words[1],
-            s2: rng_words[2],
-            s3: rng_words[3],
-            s4: rng_words[4],
-            s5: rng_words[5],
-            s6: rng_words[6],
-            s7: rng_words[7],
+    Ok(LoadedSnapshot {
+        snapshot: Snapshot {
+            tier,
+            parent,
+            gdn_state: GpuSlice { data, stride },
+            kv_len,
+            kv_pages,
+            pending_replay: crate::ReplayRef::default(),
+            last3,
+            dfa,
+            rng: ChaCha12State {
+                s0: rng_words[0],
+                s1: rng_words[1],
+                s2: rng_words[2],
+                s3: rng_words[3],
+                s4: rng_words[4],
+                s5: rng_words[5],
+                s6: rng_words[6],
+                s7: rng_words[7],
+            },
+            config_hash,
         },
-        config_hash,
+        tokens,
     })
 }
 
@@ -324,14 +362,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("snap.kpfx");
         let snap = sample();
-        save_snapshot(&path, &snap, &[1, 2, 3]).unwrap();
+        let chain = [1u32, 2, 3, 4, 5, 6, 7];
+        save_snapshot(&path, &snap, &chain).unwrap();
         let back = load_snapshot(&path).unwrap();
-        assert_eq!(back.gdn_state, snap.gdn_state);
-        assert_eq!((back.kv_len, back.kv_pages.len(), back.dfa), (999, 2, 4));
-        assert_eq!(back.last3, [11, 22, 33]);
-        assert_eq!(back.rng.s3, 77);
-        assert_eq!(back.parent, snap.parent);
-        assert_eq!(back.config_hash, [9u8; 32]);
+        assert_eq!(back.snapshot.gdn_state, snap.gdn_state);
+        assert_eq!(
+            (
+                back.snapshot.kv_len,
+                back.snapshot.kv_pages.len(),
+                back.snapshot.dfa
+            ),
+            (999, 2, 4)
+        );
+        assert_eq!(back.snapshot.last3, [11, 22, 33]);
+        assert_eq!(back.snapshot.rng.s3, 77);
+        assert_eq!(back.snapshot.parent, snap.parent);
+        assert_eq!(back.snapshot.config_hash, [9u8; 32]);
+        assert_eq!(back.tokens, chain, "v2 persists the replayable chain");
         // Corrupt one payload byte → checksum mismatch, never silent data.
         let mut bytes = std::fs::read(&path).unwrap();
         let mid = bytes.len() / 2;
@@ -341,6 +388,81 @@ mod tests {
             load_snapshot(&path),
             Err(PersistError::ChecksumMismatch)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1 files (no token chain) still load: empty chain, snapshot intact.
+    /// The v1 payload is hand-serialized here because the chain is inside
+    /// the v2 payload body (not trailing it).
+    #[test]
+    fn v1_files_load_with_empty_chain() {
+        let dir = std::env::temp_dir().join(format!("kestrel-kpfx-v1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snap-v1.kpfx");
+        let snap = sample();
+        let mut payload: Vec<u8> = Vec::new();
+        put_u32(&mut payload, tier_to_u32(&snap.tier));
+        put_u32(
+            &mut payload,
+            u32::try_from(snap.gdn_state.stride).unwrap_or(u32::MAX),
+        );
+        put_u32(&mut payload, snap.kv_len);
+        for v in snap.last3 {
+            put_u32(&mut payload, v);
+        }
+        put_u32(&mut payload, snap.dfa);
+        for v in [
+            snap.rng.s0,
+            snap.rng.s1,
+            snap.rng.s2,
+            snap.rng.s3,
+            snap.rng.s4,
+            snap.rng.s5,
+            snap.rng.s6,
+            snap.rng.s7,
+        ] {
+            put_u32(&mut payload, v);
+        }
+        payload.extend_from_slice(&snap.config_hash);
+        payload.push(0); // no parent
+        put_u32(
+            &mut payload,
+            u32::try_from(snap.gdn_state.data.len()).unwrap_or(u32::MAX),
+        );
+        for x in &snap.gdn_state.data {
+            payload.extend_from_slice(&x.to_le_bytes());
+        }
+        put_u32(
+            &mut payload,
+            u32::try_from(snap.kv_pages.len()).unwrap_or(u32::MAX),
+        );
+        for p in &snap.kv_pages {
+            payload.extend_from_slice(&p.0);
+        }
+        let checksum: [u8; 32] = Sha256::digest(&payload).into();
+        let key = snapshot_key(&snap.config_hash, &[1, 2, 3]);
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(MAGIC).unwrap();
+        file.write_all(&1u32.to_le_bytes()).unwrap(); // v1
+        file.write_all(&u32::try_from(HEADER_LEN).unwrap_or(u32::MAX).to_le_bytes())
+            .unwrap();
+        file.write_all(&snap.config_hash).unwrap();
+        file.write_all(&key).unwrap();
+        file.write_all(
+            &u64::try_from(payload.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        )
+        .unwrap();
+        file.write_all(&payload).unwrap();
+        file.write_all(&checksum).unwrap();
+        drop(file);
+
+        let back = load_snapshot(&path).unwrap();
+        assert!(back.tokens.is_empty(), "v1 carries no chain");
+        assert_eq!(back.snapshot.gdn_state, snap.gdn_state);
+        assert_eq!(back.snapshot.kv_pages, snap.kv_pages);
+        assert_eq!(back.snapshot.last3, [11, 22, 33]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
