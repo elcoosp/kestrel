@@ -1,17 +1,19 @@
 //! Row 3 decode-stack CPU-encode gate bench (`docs/ARCHITECTURE.md`
 //! §12, Days 9–12: "CPU encode ≤ 200 µs"): the per-iteration CPU cost
-//! of the §6 two-CB loop over the **full decode-stack graph** —
-//! `CB_A` = embed + the full layer blocks 0..1 (§5.4 attention chain →
-//! §5.3 expert block, chained through the residual stream), `CB_B` =
-//! the remaining layer blocks + the §5.6 head — plus the one-time
-//! init cost of encoding the stack ICBs (§6.6 "encoded once at init";
-//! the static command list grows with the layer count, the
-//! per-iteration cost does not). The gate measures only CPU-side work:
-//! argument-buffer Frame write + `CB_A`/`CB_B` submit (encode +
-//! commit, GPU wait excluded). Off macOS no device exists and the gate
-//! cannot run; CI's macos job reports it. Run with `cargo bench -p
-//! kestrel-metal --bench stack_encode` or `cargo test --benches -p
-//! kestrel-metal`.
+//! of the §6 two-CB loop over the **full hybrid decode-stack graph** —
+//! `CB_A` = embed + the full layer blocks 0..1 (a §5.4 GDN block and a
+//! §5.5 QSA block — `qkv_rope_append` → `qsa_block_select` →
+//! `qsa_select_pages` → `flash_decode_sparse` → `fd_reduce_oproj` —
+//! each closed by the §5.3 expert block, chained through the residual
+//! stream), `CB_B` = the remaining layer blocks + the §5.6 head — plus
+//! the one-time init cost of encoding the stack ICBs (§6.6 "encoded
+//! once at init"; the static command list grows with the layer count,
+//! the per-iteration cost does not). The gate measures only CPU-side
+//! work: argument-buffer Frame write (QSA window included) +
+//! `CB_A`/`CB_B` submit (encode + commit, GPU wait excluded). Off
+//! macOS no device exists and the gate cannot run; CI's macos job
+//! reports it. Run with `cargo bench -p kestrel-metal --bench
+//! stack_encode` or `cargo test --benches -p kestrel-metal`.
 
 fn main() {
     #[cfg(target_os = "macos")]
@@ -58,25 +60,26 @@ struct StackEncodeStats {
     init_encode_ms: f64,
 }
 
-/// Daemon-shaped decode-stack geometry for the gate (the `for_test` GDN
-/// dims; `n_layers = 2` puts both full blocks in `CB_A` and the head
-/// alone in `CB_B` — the §6 split).
+/// Daemon-shaped hybrid decode-stack geometry for the gate (the
+/// `for_test` dims; `n_layers = 2` with a QSA layer 1 puts a full GDN
+/// block and a full §5.5 QSA block in `CB_A` and the head alone in
+/// `CB_B` — the §6 split over the hybrid mask).
 #[cfg(target_os = "macos")]
 fn stack_gate_config() -> kestrel_core::ModelConfig {
     let mut config = kestrel_core::ModelConfig::for_test();
     config.d_model = 64;
     config.vocab = 2;
     config.n_layers = 2;
-    config.n_gdn_layers = 2;
-    config.n_qsa_layers = 0;
-    config.qsa_layer_mask = 0;
+    config.n_gdn_layers = 1;
+    config.n_qsa_layers = 1;
+    config.qsa_layer_mask = 1 << 1;
     config.n_experts = 256;
     config.top_k = 8;
     config.expert_inter = 64;
     config.gdn_v_heads = 8;
     config.gdn_qk_heads = 4;
     config.gdn_head_dim = 16;
-    config.validate().expect("stack gate config");
+    config.validate().expect("hybrid stack gate config");
     config
 }
 
@@ -118,8 +121,10 @@ fn stack_encode_gate() -> Result<StackEncodeStats, String> {
     };
 
     // Warm one iteration end-to-end so first-use pipeline compilation
-    // is out of the measurement.
-    let frame = IterationFrame::from_params(0, 0, &params, g.top_k, 1, &embed_params);
+    // is out of the measurement. The QSA window rides the Frame (the
+    // decode position == the committed KV length at staging time).
+    let mut frame = IterationFrame::from_params(0, 0, &params, g.top_k, 1, &embed_params);
+    frame.set_qsa_window(1, 1);
     loop_.write_frame(&frame).map_err(|e| e.to_string())?;
     signal.signal(1);
     loop_.submit_iteration(1).map_err(|e| e.to_string())?;
@@ -133,7 +138,8 @@ fn stack_encode_gate() -> Result<StackEncodeStats, String> {
     let t1 = std::time::Instant::now();
     for i in 1..ITERS {
         let value = u64::from(i) + 1;
-        let frame = IterationFrame::from_params(i, 0, &params, g.top_k, value, &embed_params);
+        let mut frame = IterationFrame::from_params(i, 0, &params, g.top_k, value, &embed_params);
+        frame.set_qsa_window(u64::from(i), u64::from(i));
         loop_.write_frame(&frame).map_err(|e| e.to_string())?;
         loop_.submit_iteration(value).map_err(|e| e.to_string())?;
         // Interleave: signal + wait keeps the queue drained so the
