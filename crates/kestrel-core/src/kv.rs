@@ -36,6 +36,19 @@ pub fn dequantize_q8a32(q: &[i8], scales: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// Raw contents of one physical page, exported/imported by
+/// [`PagedKv::export_page`]/[`PagedKv::import_page`] so a snapshot can
+/// move KV state between stores byte-exactly (§8.2 snapshot object).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvPageBytes {
+    /// Quantized K+V bytes: `page_tokens` × `n_qsa` × `kv_elems`.
+    pub data: Vec<i8>,
+    /// Per-group Q8A32 scales parallel to `data`.
+    pub scales: Vec<f32>,
+    /// Physical tokens written into this page (max over sharers).
+    pub filled: usize,
+}
+
 #[derive(Debug)]
 struct Page {
     /// Quantized K+V bytes: `tokens` × `qsa_layers` × `kv_elems`.
@@ -251,6 +264,49 @@ impl PagedKv {
         (k, v)
     }
 
+    /// Export one physical page's raw contents (bytes, scales, fill
+    /// level) for a snapshot capture; `None` if `id` is unknown.
+    #[must_use]
+    pub fn export_page(&self, id: u32) -> Option<KvPageBytes> {
+        self.pages.get(id as usize).map(|p| KvPageBytes {
+            data: p.data.clone(),
+            scales: p.scales.clone(),
+            filled: p.filled,
+        })
+    }
+
+    /// Import exported page bytes as a fresh physical page (refcount 1)
+    /// and return its new id. The source store is untouched, so import
+    /// builds an independent copy (host-side snapshot resume; the plan's
+    /// `CoW` page sharing is a GPU-memory optimization, §8.4).
+    ///
+    /// # Panics
+    /// Panics if `page.data`/`page.scales` lengths disagree with this
+    /// store's geometry (capture came from a different config).
+    pub fn import_page(&mut self, page: KvPageBytes) -> u32 {
+        let elems = self.page_tokens * self.n_qsa * self.kv_elems();
+        let layout_scales = self.page_tokens * self.n_qsa * 2 * self.groups_per_block();
+        assert_eq!(
+            page.data.len(),
+            elems,
+            "page data len {} != store geometry {elems}",
+            page.data.len()
+        );
+        assert_eq!(
+            page.scales.len(),
+            layout_scales,
+            "page scales len {} != store geometry {layout_scales}",
+            page.scales.len()
+        );
+        self.pages.push(Page {
+            data: page.data,
+            scales: page.scales,
+            filled: page.filled,
+            refcount: 1,
+        });
+        u32::try_from(self.pages.len() - 1).unwrap_or(u32::MAX)
+    }
+
     /// Mean-pooled K for one logical page of one QSA layer over the
     /// tokens present in this session (`kv_heads × head_dim`).
     #[must_use]
@@ -396,5 +452,57 @@ mod tests {
         }
         let best = kv.select_pages(&table, len, 0, &[1.0, 0.0, 0.0, 0.0], 1);
         assert_eq!(best, vec![0]);
+    }
+
+    #[test]
+    fn export_import_preserves_page_bytes() {
+        let mut src = store();
+        let (mut table, mut len) = (Vec::new(), 0u32);
+        for t in 0..6u32 {
+            kv_append(&mut src, &mut table, &mut len, t);
+        }
+        // Move every page into an independent store; contents identical.
+        let mut dst = store();
+        let mut moved = Vec::new();
+        for (i, &id) in table.iter().enumerate() {
+            let bytes = src.export_page(id).expect("page exists");
+            assert_eq!(
+                bytes.filled,
+                if i == 0 { 4 } else { 2 },
+                "fill level preserved"
+            );
+            moved.push(dst.import_page(bytes));
+        }
+        // Physical ids are store-local (fresh store also allocates 0..n);
+        // the byte read-back below proves the independent copy.
+        for pos in 0..6u32 {
+            let (k_src, v_src) = src.read_token(&table, pos);
+            let (k_dst, v_dst) = dst.read_token(&moved, pos);
+            assert_eq!(k_src, k_dst);
+            assert_eq!(v_src, v_dst);
+        }
+        // Import continues appending correctly (next token lands on the
+        // fresh page and CoW does not touch the source store).
+        kv_append(&mut dst, &mut moved, &mut len, 99);
+        assert_eq!(len, 7);
+        let (k, _) = dst.read_token(&moved, 6);
+        assert_eq!(k[0], 99.0);
+    }
+
+    fn kv_append(kv: &mut PagedKv, table: &mut Vec<u32>, len: &mut u32, t: u32) {
+        kv.append_token(table, len, &[t as f32; 4], &[t as f32 * 2.0; 4]);
+    }
+
+    #[test]
+    fn import_rejects_foreign_geometry() {
+        let mut kv = PagedKv::with_dims(1, 1, 4, 4);
+        let foreign = KvPageBytes {
+            data: vec![0; 8],
+            scales: vec![0.0; 2],
+            filled: 0,
+        };
+        let err =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kv.import_page(foreign)));
+        assert!(err.is_err(), "mismatched page geometry must panic");
     }
 }
