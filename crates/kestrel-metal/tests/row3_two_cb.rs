@@ -156,7 +156,9 @@ fn row3_frame_layout_embeds_sort_params() {
         node_count: 1,
         embed_vocab: 512,
         embed_d_model: 64,
-        reserved: [0; 16],
+        qsa_pos: 0,
+        qsa_kv_len: 0,
+        reserved: [0; 8],
     };
     let bytes = frame.as_bytes();
     assert_eq!(bytes.len(), 64, "frame is 64 B (four 16 B lines)");
