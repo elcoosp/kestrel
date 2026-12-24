@@ -49,6 +49,83 @@ pub struct KvPageBytes {
     pub filled: usize,
 }
 
+/// Committed Q8 KV view of one QSA layer in compact per-slot layout
+/// (§5.5 decode-graph staging): the raw quantized slots the paged store
+/// holds for the layer, rebuilt per position, plus the per-page running
+/// K sums the §5.5 `qsa_block_select` page scoring consumes
+/// (mean-pooled K = sum / committed count). This is the exact view the
+/// daemon stages into the GPU KV buffers and the CPU oracle reads — one
+/// structure, one source of truth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QsaLayerKv {
+    /// KV heads of the layer's KV geometry.
+    pub kv_heads: usize,
+    /// Head dim of the layer's KV geometry.
+    pub head_dim: usize,
+    /// Tokens per KV page.
+    pub page_tokens: usize,
+    /// Quantized K per committed slot: `kv_len × kv_half` bytes
+    /// (`kv_half` = `kv_heads × head_dim`), slot = absolute position.
+    pub k_data: Vec<i8>,
+    /// Per-32-group Q8A32 scales parallel to `k_data` (`kv_len × groups`).
+    pub k_scales: Vec<f32>,
+    /// Quantized V per committed slot: `kv_len × kv_half` bytes.
+    pub v_data: Vec<i8>,
+    /// Per-32-group Q8A32 scales parallel to `v_data`.
+    pub v_scales: Vec<f32>,
+    /// Per-page running K sum over the page's committed slots (commit
+    /// order), flat `[page][kv_half]` over the committed pages.
+    pub page_k_sum: Vec<f32>,
+    /// Committed slot count per logical page (commit order).
+    pub page_counts: Vec<u32>,
+    /// Committed KV length in slots (tokens).
+    pub kv_len: u32,
+}
+
+impl QsaLayerKv {
+    /// K (or V) elements per slot (`kv_heads × head_dim`).
+    #[must_use]
+    pub fn kv_half(&self) -> usize {
+        self.kv_heads * self.head_dim
+    }
+
+    /// Q8A32 scale groups per slot (`ceil(kv_half / 32)`).
+    #[must_use]
+    pub fn k_groups(&self) -> usize {
+        self.kv_half().div_ceil(32)
+    }
+
+    /// Dequantized K of committed slot `slot` (`kv_half` values) — the
+    /// exact values attention consumes (`flash_decode_sparse` dequants
+    /// inline; Axiom 5).
+    ///
+    /// # Panics
+    /// Panics if `slot >= kv_len` (caller contract, like slice indexing).
+    #[must_use]
+    pub fn k_dequant(&self, slot: usize) -> Vec<f32> {
+        let half = self.kv_half();
+        let g = self.k_groups();
+        dequantize_q8a32(
+            &self.k_data[slot * half..(slot + 1) * half],
+            &self.k_scales[slot * g..(slot + 1) * g],
+        )
+    }
+
+    /// Dequantized V of committed slot `slot`.
+    ///
+    /// # Panics
+    /// Panics if `slot >= kv_len` (caller contract, like slice indexing).
+    #[must_use]
+    pub fn v_dequant(&self, slot: usize) -> Vec<f32> {
+        let half = self.kv_half();
+        let g = self.k_groups();
+        dequantize_q8a32(
+            &self.v_data[slot * half..(slot + 1) * half],
+            &self.v_scales[slot * g..(slot + 1) * g],
+        )
+    }
+}
+
 #[derive(Debug)]
 struct Page {
     /// Quantized K+V bytes: `tokens` × `qsa_layers` × `kv_elems`.
@@ -305,6 +382,68 @@ impl PagedKv {
             refcount: 1,
         });
         u32::try_from(self.pages.len() - 1).unwrap_or(u32::MAX)
+    }
+
+    /// Export one QSA layer's committed KV in the compact per-slot
+    /// [`QsaLayerKv`] layout (§5.5 decode-graph staging): the raw Q8
+    /// bytes and scales of slots `0..len`, plus each committed page's
+    /// running K sum (slot-ascending accumulation — the same order the
+    /// forward's page cache builds, so the values are bitwise identical)
+    /// and committed counts. This is the exact view the daemon stages
+    /// into the GPU KV buffers and the decode-stack CPU oracle reads.
+    #[must_use]
+    pub fn export_layer_kv(&self, table: &[u32], len: u32, qsa_layer: usize) -> QsaLayerKv {
+        let half = self.half();
+        let groups = self.groups_per_block();
+        let pt = self.page_tokens;
+        let kv_len = len as usize;
+        let mut k_data = vec![0i8; kv_len * half];
+        let mut k_scales = vec![0.0f32; kv_len * groups];
+        let mut v_data = vec![0i8; kv_len * half];
+        let mut v_scales = vec![0.0f32; kv_len * groups];
+        for pos in 0..kv_len {
+            let slot = pos % pt;
+            let page = &self.pages[table[pos / pt] as usize];
+            let off = self.token_offset(slot, qsa_layer);
+            k_data[pos * half..(pos + 1) * half].copy_from_slice(&page.data[off..off + half]);
+            k_scales[pos * groups..(pos + 1) * groups]
+                .copy_from_slice(&page.scales[self.scale_range(slot, qsa_layer, 0)]);
+            v_data[pos * half..(pos + 1) * half]
+                .copy_from_slice(&page.data[off + half..off + 2 * half]);
+            v_scales[pos * groups..(pos + 1) * groups]
+                .copy_from_slice(&page.scales[self.scale_range(slot, qsa_layer, 1)]);
+        }
+        let mut page_k_sum = vec![0.0f32; table.len() * half];
+        let mut page_counts = vec![0u32; table.len()];
+        for (p, &id) in table.iter().enumerate() {
+            let start = p * pt;
+            let count = kv_len.saturating_sub(start).min(pt);
+            page_counts[p] = u32::try_from(count).unwrap_or(u32::MAX);
+            let page = &self.pages[id as usize];
+            let sum = &mut page_k_sum[p * half..(p + 1) * half];
+            for slot in 0..count {
+                let off = self.token_offset(slot, qsa_layer);
+                let deq = dequantize_q8a32(
+                    &page.data[off..off + half],
+                    &page.scales[self.scale_range(slot, qsa_layer, 0)],
+                );
+                for (s, x) in sum.iter_mut().zip(&deq) {
+                    *s += *x;
+                }
+            }
+        }
+        QsaLayerKv {
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            page_tokens: pt,
+            k_data,
+            k_scales,
+            v_data,
+            v_scales,
+            page_k_sum,
+            page_counts,
+            kv_len: len,
+        }
     }
 
     /// Mean-pooled K for one logical page of one QSA layer over the
