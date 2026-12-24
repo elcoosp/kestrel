@@ -1,45 +1,60 @@
-//! The §6/§5.7 layer-0 decode graph of the two-CB iteration lifecycle
+//! The §6/§5.7 decode graphs of the two-CB iteration lifecycle
 //! (§12 Days 9–12 remaining slice: "the rest of the GPU model-graph
-//! decode … inside the ICBs", layer-0 vertical slice).
+//! decode … inside the ICBs").
 //!
 //! [`build_layer0_graph`] turns the model geometry plus the staged
-//! buffers into the two static command lists the §6 loop encodes once:
+//! buffers into the two static command lists the §6 loop encodes once
+//! (the layer-0 vertical slice); [`build_decode_stack_graph`] carries
+//! the **full hybrid stack** — every layer's §5.4 GDN block or §5.5
+//! QSA block per the hybrid mask, chained through the shared residual
+//! stream, closed by the §5.6 head:
 //!
 //! - **`CB_A`** (§6.1, no CPU wait): the §5.7 `embed` of the window's
-//!   tokens → `RMSNorm` over the `norm_attn` gains → the five fused GDN in-projections
-//!   (q/k/v/β/α, §5.4) → sigmoid β/α → [`gdn_recurrence`] over the
-//!   staged pre-step state → out-projection → residual add →
-//!   `RMSNorm` over the `norm_moe` gains → the layer-0 router projection over the true
-//!   post-attention input.
-//! - **`CB_B`** (§6.3, gated by `E`): the §5.3 expert-major
-//!   `route_select_sort` over the staged routing selections → the
-//!   selected experts' `moe_gate_up_silu` (per slot, into the shared
-//!   intermediate) → `moe_down` (weighted, fixed expert order) →
-//!   residual add into the residual stream.
+//!   tokens → the **full layer blocks** 0..[`StackGeom::cb_a_layers`].
+//! - **`CB_B`** (§6.3, gated by `E`): the remaining full layer blocks
+//!   plus the §5.6 head — final `RMSNorm` + `lm_head` into the logits
+//!   buffer.
+//!
+//! A GDN layer block is `RMSNorm` → the five fused GDN in-projections
+//! → sigmoid β/α → [`gdn_recurrence`] over the staged pre-step state →
+//! out-projection → residual; a QSA layer block is `RMSNorm` → the
+//! q/k/v projections → [`qkv_rope_append`] (rope + Q8 append into the
+//! staged KV slots) → [`qsa_block_select`] (page scoring) →
+//! [`qsa_select_pages`] (top-`SELECT_PAGES` selection, §5.1 barrier
+//! split) → [`flash_decode_sparse`] (gathered softmax, Q8 dequant
+//! inline) → [`fd_reduce_oproj`] (fused `o_proj` + residual). Every
+//! layer closes with the §5.3 expert-major block.
 //!
 //! Independent dispatchs share one ICB segment (concurrent dispatch);
 //! dependent dispatchs start a new segment (`IndirectCommand::
 //! barrier_before`, the §5.1 barrier / R5 fallback). Per-model geometry
 //! is baked into static params buffers; per-iteration state flows only
 //! through the argument-buffer Frame windows (embed: offset 36, sort:
-//! offset 4) and the staged buffers — the ICBs are never re-encoded
-//! (§5.1, §6.6).
+//! offset 4, QSA: offset 48) and the staged buffers — the ICBs are
+//! never re-encoded (§5.1, §6.6).
 //!
 //! The builder is pure over the buffer handles, so the structure tests
 //! run on every host against the exact command lists the macOS daemon
-//! encodes. Off macOS [`Layer0Buffers::placeholder`] provides the
-//! handle bag; on device the daemon allocates real buffers of the same
+//! encodes. Off macOS [`StackBuffers::placeholder`] /
+//! [`Layer0Buffers::placeholder`] provide the handle bags; on device
+//! the daemon allocates real buffers of the same [`stack_sizes`] /
 //! [`layer0_sizes`] geometry.
 //!
 //! [`gdn_recurrence`]: crate::cpu_ref::gdn_recurrence_cpu
+//! [`qkv_rope_append`]: crate::cpu_ref::qkv_rope_append_cpu
+//! [`qsa_block_select`]: crate::cpu_ref::qsa_block_select_cpu
+//! [`qsa_select_pages`]: crate::cpu_ref::qsa_block_select_cpu
+//! [`flash_decode_sparse`]: crate::cpu_ref::flash_decode_sparse_cpu
+//! [`fd_reduce_oproj`]: crate::cpu_ref::fd_reduce_oproj_cpu
 
 use crate::device::IndirectCommand;
-use crate::two_cb::{EmbedParams, SortParams};
+use crate::two_cb::{EmbedParams, QsaParams, SortParams};
 use kestrel_core::GdnGeom;
 
 /// Layer-0 decode-graph geometry (static per model; the window width
-/// `nodes` is the staged decode-window size, §7.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `nodes` is the staged decode-window size, §7.3). `PartialEq` only —
+/// the `RoPE` θ is an `f32` (no `Eq`).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GraphGeom {
     /// Residual-stream width.
     pub d_model: usize,
@@ -56,6 +71,22 @@ pub struct GraphGeom {
     pub nodes: usize,
     /// GDN layer geometry (§5.4).
     pub gdn: GdnGeom,
+    /// QSA layer geometry (§5.5): query heads.
+    pub qsa_heads: usize,
+    /// QSA KV heads (the GQA group is `qsa_heads / qsa_kv_heads`).
+    pub qsa_kv_heads: usize,
+    /// QSA head dim.
+    pub qsa_head_dim: usize,
+    /// Tokens per KV page (§3 64-token pages; the block-select grid).
+    pub page_tokens: usize,
+    /// Committed KV slots the per-layer QSA KV staging buffers hold
+    /// (the config's context bound — the §3 QSA KV pool sizing).
+    pub max_slots: usize,
+    /// Hybrid mask: bit `l` set = model layer `l` is a QSA layer
+    /// ([`kestrel_core::ModelConfig::qsa_layer_mask`]).
+    pub qsa_mask: u64,
+    /// `RoPE` base frequency θ (§0.3; the `qkv_rope_append` rotation).
+    pub rope_theta: f32,
 }
 
 impl GraphGeom {
@@ -71,6 +102,13 @@ impl GraphGeom {
             expert_inter: config.expert_inter,
             nodes: 1,
             gdn: GdnGeom::from_config(config),
+            qsa_heads: config.qsa_heads,
+            qsa_kv_heads: config.qsa_kv_heads,
+            qsa_head_dim: config.qsa_head_dim,
+            page_tokens: config.page_tokens,
+            max_slots: config.max_context,
+            qsa_mask: config.qsa_layer_mask,
+            rope_theta: config.rope_theta,
         }
     }
 
@@ -84,6 +122,30 @@ impl GraphGeom {
     #[must_use]
     pub fn v_total(&self) -> usize {
         self.gdn.v_heads * self.gdn.head_dim
+    }
+
+    /// QSA query width (`qsa_heads × qsa_head_dim`).
+    #[must_use]
+    pub fn qsa_q_total(&self) -> usize {
+        self.qsa_heads * self.qsa_head_dim
+    }
+
+    /// QSA K (or V) width per token (`qsa_kv_heads × qsa_head_dim`).
+    #[must_use]
+    pub fn qsa_kv_half(&self) -> usize {
+        self.qsa_kv_heads * self.qsa_head_dim
+    }
+
+    /// Q8A32 scale groups per QSA KV slot.
+    #[must_use]
+    pub fn qsa_kv_groups(&self) -> usize {
+        self.qsa_kv_half().div_ceil(32)
+    }
+
+    /// KV pages the staging buffers hold (the block-select grid bound).
+    #[must_use]
+    pub fn qsa_npages_max(&self) -> usize {
+        self.max_slots.div_ceil(self.page_tokens.max(1))
     }
 }
 
@@ -296,19 +358,15 @@ impl Layer0Buffers {
 }
 
 /// Decode-stack geometry (§6 layer lifecycle over the whole model
-/// stack, Days 9–12 remaining slice "the rest of the layer stack
-/// (layers 1..N incl. QSA + head) inside the ICBs"). Slice 1 of the
-/// slice map: the **GDN stack + head** — every layer is the §5.4 GDN
-/// block and the §5.6 head closes the stack; the in-ICB QSA blocks
-/// (`qkv_rope_append`, `qsa_block_select`, `flash_decode_sparse`,
-/// `fd_reduce_oproj`, §5.5) are the next slice, and
-/// [`StackGeom::from_config`] refuses QSA-bearing configs so the graph
-/// never encodes a partial stack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// stack, Days 9–12 remaining slice). The stack carries **hybrid
+/// geometries**: every layer is the §5.4 GDN block or the §5.5 QSA
+/// block per the hybrid mask, and the §5.6 head closes the stack —
+/// the two-CB loop attaches for the plan's real 30×GDN + 10×QSA shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StackGeom {
-    /// Per-layer decode geometry (the layer-0 geometry, §5.4/§5.3).
+    /// Per-layer decode geometry (§5.4/§5.3/§5.5).
     pub graph: GraphGeom,
-    /// Model layer count (every layer a GDN block in this slice).
+    /// Model layer count (GDN or QSA per the hybrid mask).
     pub n_layers: usize,
 }
 
@@ -316,16 +374,19 @@ impl StackGeom {
     /// Geometry of `config` for the decode-stack graph.
     ///
     /// # Errors
-    /// [`StackGeom`] covers the GDN stack + head; a config with QSA
-    /// layers is refused until the QSA kernels land in the ICBs (the
-    /// next slice) — the daemon stays on the CPU forward for hybrid
-    /// geometries instead of encoding a partial stack.
+    /// A QSA KV width that is not a multiple of 32 (the in-kernel Q8A32
+    /// quantize reduces one 32-lane threadgroup per scale group — the
+    /// store's grouping requires the slot width to divide evenly), or a
+    /// config that fails structural validation.
     pub fn from_config(config: &kestrel_core::ModelConfig) -> Result<Self, String> {
-        if config.n_qsa_layers != 0 {
+        config
+            .validate()
+            .map_err(|e| format!("decode-stack graph: {e}"))?;
+        let half = config.qsa_kv_heads * config.qsa_head_dim;
+        if config.n_qsa_layers != 0 && half % 32 != 0 {
             return Err(format!(
-                "decode-stack graph: config holds {} QSA layers; the GDN \
-                 stack + head slice requires an all-GDN geometry",
-                config.n_qsa_layers
+                "decode-stack graph: QSA KV width {half} is not a multiple of \
+                 32; the in-kernel Q8A32 quantize needs whole scale groups"
             ));
         }
         Ok(Self {
@@ -334,20 +395,101 @@ impl StackGeom {
         })
     }
 
-    /// Layers `CB_A` carries (§6 diagram: embed · L0–L1 — the first
+    /// Layers `CB_A` carries (§6 diagram: embed · L0–1 — the first
     /// **full** layer blocks; `CB_B` carries layers 2..N + head, §6.3).
     #[must_use]
     pub fn cb_a_layers(&self) -> usize {
         self.n_layers.min(2)
     }
+
+    /// Whether model layer `layer` is a QSA layer (the hybrid mask).
+    #[must_use]
+    pub fn is_qsa_layer(&self, layer: usize) -> bool {
+        layer < 64 && (self.graph.qsa_mask >> layer) & 1 == 1
+    }
 }
 
-/// Byte sizes of one stack layer's buffers (the layer-0 set minus the
-/// shared embed/stream buffers — those live once on [`StackBuffers`]).
+/// Byte sizes of one stack GDN layer's buffers (the layer-0 set minus
+/// the shared embed/stream buffers — those live once on
+/// [`StackBuffers`]).
 pub type StackLayerSizes = Layer0Sizes;
 
+/// Byte sizes of one stack QSA layer's buffers (§5.5): the four QSA
+/// weight matrices, the projection/attention scratch, the staged Q8 KV
+/// slots + per-page selection state, and the §5.3 expert scratch (the
+/// same shape a GDN layer's expert half uses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QsaLayerSizes {
+    /// QSA weight matrices (`wq`/`wk`/`wv` projections, `wo` out-proj).
+    pub wq: usize,
+    /// `wk` (`kv_half × d_model`).
+    pub wk: usize,
+    /// `wv` (`kv_half × d_model`).
+    pub wv: usize,
+    /// `wo` (`d_model × q_total`).
+    pub wo: usize,
+    /// Norm gains (`d_model` f32; `norm_attn` and `norm_moe`).
+    pub norm: usize,
+    /// Layer router weights (`n_experts × d_model` f32).
+    pub router_w: usize,
+    /// Shared `RMSNorm` scratch (the `norm_attn` and `norm_moe`
+    /// outputs sequence through it).
+    pub normed: usize,
+    /// q projection (`nodes × q_total`).
+    pub q: usize,
+    /// k projection (`nodes × kv_half`).
+    pub k: usize,
+    /// v projection (`nodes × kv_half`).
+    pub v: usize,
+    /// `RoPE`'d q (`nodes × q_total`).
+    pub q_rope: usize,
+    /// Attention output (`nodes × q_total`).
+    pub attn_out: usize,
+    /// Staged Q8 K slots (`max_slots × kv_half` bytes; slot `kv_len`
+    /// is the self slot the `qkv_rope_append` dispatch writes).
+    pub k_q8: usize,
+    /// Per-slot Q8 scales (`max_slots × groups` f32).
+    pub kv_scales: usize,
+    /// Per-page running K sums (`npages_max × kv_half` f32).
+    pub page_k_sum: usize,
+    /// Committed slot count per page (`npages_max` u32).
+    pub page_counts: usize,
+    /// Page scores (`npages_max` f32).
+    pub scores: usize,
+    /// Selected page ids (`SELECT_PAGES` u32).
+    pub sel_pages: usize,
+    /// Layer router logits (`n_experts` f32).
+    pub router_logits: usize,
+    /// Staged selections (`nodes × top_k` `RouteSel`).
+    pub sel: usize,
+    /// Expert-major sort rows (`(n_experts + 1) × nodes` members).
+    pub rows: usize,
+    /// Per-expert member counts.
+    pub counts: usize,
+    /// In-kernel unique-expert union `U` (§7.1).
+    pub summary: usize,
+    /// Shared `MoE` intermediate (`nodes × top_k × expert_inter`).
+    pub inter: usize,
+    /// One gathered gate/up matrix per slot (`expert_inter × d_model`).
+    pub gate_up_slot: usize,
+    /// Gathered down matrices (`top_k × d_model × expert_inter`).
+    pub down_stage: usize,
+    /// Gathered router weights (`top_k` f32).
+    pub moe_weights: usize,
+    /// `MoE` output (`nodes × d_model`).
+    pub moe_out: usize,
+}
+
+impl QsaLayerSizes {
+    /// Per-slot staging buffer size (gate/up matrices, f32 bytes).
+    #[must_use]
+    pub fn slot(&self) -> usize {
+        self.gate_up_slot
+    }
+}
+
 /// Byte sizes of every decode-stack buffer for `geom` (shared buffers
-/// plus the per-layer [`StackLayerSizes`] set).
+/// plus the per-layer GDN and QSA size sets).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StackSizes {
     /// §5.1 argument buffer (the Frame windows live here).
@@ -372,15 +514,21 @@ pub struct StackSizes {
     pub logits: usize,
     /// The head norm's output scratch (`nodes × d_model`).
     pub normed_head: usize,
-    /// Per-layer buffer sizes (one bag per model layer).
-    pub layer: StackLayerSizes,
+    /// Per-GDN-layer buffer sizes (one bag per GDN layer, ordinal order).
+    pub gdn_layer: StackLayerSizes,
+    /// Per-QSA-layer buffer sizes (one bag per QSA layer, ordinal order).
+    pub qsa_layer: QsaLayerSizes,
 }
 
-/// Byte size of every decode-stack buffer for `geom` (4 bytes per f32).
+/// Byte sizes of every decode-stack buffer for `geom` (4 bytes per f32,
+/// 1 byte per Q8 slot element).
 #[must_use]
 pub fn stack_sizes(geom: &StackGeom) -> StackSizes {
     let g = &geom.graph;
     let f = |elems: usize| elems * 4;
+    let kv_half = g.qsa_kv_half();
+    let groups = g.qsa_kv_groups();
+    let npages = g.qsa_npages_max();
     StackSizes {
         arg: 64,
         token: f(g.nodes),
@@ -391,7 +539,37 @@ pub fn stack_sizes(geom: &StackGeom) -> StackSizes {
         lm_head: f(g.vocab * g.d_model),
         logits: f(g.vocab),
         normed_head: f(g.nodes * g.d_model),
-        layer: layer0_sizes(g),
+        gdn_layer: layer0_sizes(g),
+        qsa_layer: QsaLayerSizes {
+            wq: f(g.qsa_q_total() * g.d_model),
+            wk: f(kv_half * g.d_model),
+            wv: f(kv_half * g.d_model),
+            wo: f(g.d_model * g.qsa_q_total()),
+            norm: f(g.d_model),
+            router_w: f(g.n_experts * g.d_model),
+            normed: f(g.nodes * g.d_model),
+            q: f(g.nodes * g.qsa_q_total()),
+            k: f(g.nodes * kv_half),
+            v: f(g.nodes * kv_half),
+            q_rope: f(g.nodes * g.qsa_q_total()),
+            attn_out: f(g.nodes * g.qsa_q_total()),
+            k_q8: g.max_slots * kv_half,
+            kv_scales: f(g.max_slots * groups),
+            page_k_sum: f(npages * kv_half),
+            page_counts: npages * 4,
+            scores: f(npages),
+            sel_pages: kestrel_core::forward::SELECT_PAGES * 4,
+            router_logits: f(g.n_experts),
+            sel: g.nodes * g.top_k * core::mem::size_of::<crate::RouteSel>(),
+            rows: (g.n_experts + 1) * g.nodes * core::mem::size_of::<crate::RouteMember>(),
+            counts: (g.n_experts + 1) * 4,
+            summary: 4,
+            inter: f(g.nodes * g.top_k * g.expert_inter),
+            gate_up_slot: f(g.expert_inter * g.d_model),
+            down_stage: f(g.top_k * g.d_model * g.expert_inter),
+            moe_weights: f(g.top_k),
+            moe_out: f(g.nodes * g.d_model),
+        },
     }
 }
 
@@ -434,6 +612,51 @@ pub struct StackLayerBuffers {
     pub moe_out: crate::GpuBuffer,
 }
 
+/// One stack QSA layer's buffer handles (§5.5): the four QSA weight
+/// matrices, gains, router weights, the projection/attention scratch,
+/// the staged Q8 KV slots + per-page selection state, and the §5.3
+/// expert scratch — the exact [`stack_sizes`] geometry the static ICB
+/// slots bind.
+#[derive(Debug, Clone)]
+pub struct QsaLayerBuffers {
+    pub wq: crate::GpuBuffer,
+    pub wk: crate::GpuBuffer,
+    pub wv: crate::GpuBuffer,
+    pub wo: crate::GpuBuffer,
+    pub norm_attn: crate::GpuBuffer,
+    pub norm_moe: crate::GpuBuffer,
+    pub router_w: crate::GpuBuffer,
+    pub normed: crate::GpuBuffer,
+    pub q: crate::GpuBuffer,
+    pub k: crate::GpuBuffer,
+    pub v: crate::GpuBuffer,
+    pub q_rope: crate::GpuBuffer,
+    pub attn_out: crate::GpuBuffer,
+    /// Staged Q8 K slots (slot `kv_len` = the self slot the
+    /// `qkv_rope_append` dispatch writes).
+    pub k_q8: crate::GpuBuffer,
+    pub k_scales: crate::GpuBuffer,
+    pub v_q8: crate::GpuBuffer,
+    pub v_scales: crate::GpuBuffer,
+    pub page_k_sum: crate::GpuBuffer,
+    pub page_counts: crate::GpuBuffer,
+    pub scores: crate::GpuBuffer,
+    pub sel_pages: crate::GpuBuffer,
+    pub router_logits: crate::GpuBuffer,
+    pub sel: crate::GpuBuffer,
+    pub rows: crate::GpuBuffer,
+    pub counts: crate::GpuBuffer,
+    pub summary: crate::GpuBuffer,
+    pub inter: crate::GpuBuffer,
+    /// One gathered gate matrix per routed slot.
+    pub gate_stage: Vec<crate::GpuBuffer>,
+    /// One gathered up matrix per routed slot.
+    pub up_stage: Vec<crate::GpuBuffer>,
+    pub down_stage: crate::GpuBuffer,
+    pub moe_weights: crate::GpuBuffer,
+    pub moe_out: crate::GpuBuffer,
+}
+
 /// The decode-stack buffer bag ([`build_decode_stack_graph`] binds
 /// these into the static ICB slots). On macOS the daemon fills every
 /// field with a real shared `MTLBuffer` via
@@ -452,8 +675,67 @@ pub struct StackBuffers {
     pub lm_head: crate::GpuBuffer,
     pub logits: crate::GpuBuffer,
     pub normed_head: crate::GpuBuffer,
-    /// One buffer bag per model layer, in stack order.
-    pub layers: Vec<StackLayerBuffers>,
+    /// One GDN-layer bag per GDN layer, ordinal order.
+    pub gdn_layers: Vec<StackLayerBuffers>,
+    /// One QSA-layer bag per QSA layer, ordinal order.
+    pub qsa_layers: Vec<QsaLayerBuffers>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl QsaLayerBuffers {
+    /// Zeroed per-layer handle bag of the [`QsaLayerSizes`] geometry
+    /// (off-macOS `GpuBuffer` is a byte placeholder; no device ever
+    /// binds these).
+    #[must_use]
+    pub fn placeholder(geom: &GraphGeom) -> Self {
+        let s = qsa_sizes(geom);
+        let z = |n: usize| vec![0u8; n];
+        Self {
+            wq: z(s.wq),
+            wk: z(s.wk),
+            wv: z(s.wv),
+            wo: z(s.wo),
+            norm_attn: z(s.norm),
+            norm_moe: z(s.norm),
+            router_w: z(s.router_w),
+            normed: z(s.normed),
+            q: z(s.q),
+            k: z(s.k),
+            v: z(s.v),
+            q_rope: z(s.q_rope),
+            attn_out: z(s.attn_out),
+            k_q8: z(s.k_q8),
+            k_scales: z(s.kv_scales),
+            v_q8: z(s.k_q8),
+            v_scales: z(s.kv_scales),
+            page_k_sum: z(s.page_k_sum),
+            page_counts: z(s.page_counts),
+            scores: z(s.scores),
+            sel_pages: z(s.sel_pages),
+            router_logits: z(s.router_logits),
+            sel: z(s.sel),
+            rows: z(s.rows),
+            counts: z(s.counts),
+            summary: z(s.summary),
+            inter: z(s.inter),
+            gate_stage: (0..geom.top_k).map(|_| z(s.gate_up_slot)).collect(),
+            up_stage: (0..geom.top_k).map(|_| z(s.gate_up_slot)).collect(),
+            down_stage: z(s.down_stage),
+            moe_weights: z(s.moe_weights),
+            moe_out: z(s.moe_out),
+        }
+    }
+}
+
+/// [`QsaLayerSizes`] of one QSA layer for `geom` (the per-layer slice
+/// of [`stack_sizes`], exposed for the placeholder bags).
+#[must_use]
+pub fn qsa_sizes(geom: &GraphGeom) -> QsaLayerSizes {
+    let g = StackGeom {
+        graph: *geom,
+        n_layers: 1,
+    };
+    stack_sizes(&g).qsa_layer
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -502,10 +784,12 @@ impl StackLayerBuffers {
 #[cfg(not(target_os = "macos"))]
 impl StackBuffers {
     /// Zeroed handle bag of the [`stack_sizes`] geometry for the whole
-    /// stack (off-macOS `GpuBuffer` is a byte placeholder).
+    /// stack (off-macOS `GpuBuffer` is a byte placeholder): one GDN bag
+    /// per GDN layer and one QSA bag per QSA layer, ordinal order.
     #[must_use]
     pub fn placeholder(geom: &StackGeom) -> Self {
         let s = stack_sizes(geom);
+        let n_gdn = geom.n_layers - count_qsa(geom);
         Self {
             arg: vec![0u8; s.arg],
             token: vec![0u8; s.token],
@@ -516,11 +800,25 @@ impl StackBuffers {
             lm_head: vec![0u8; s.lm_head],
             logits: vec![0u8; s.logits],
             normed_head: vec![0u8; s.normed_head],
-            layers: (0..geom.n_layers)
+            gdn_layers: (0..n_gdn)
                 .map(|_| StackLayerBuffers::placeholder(&geom.graph))
+                .collect(),
+            qsa_layers: (0..count_qsa(geom))
+                .map(|_| QsaLayerBuffers::placeholder(&geom.graph))
                 .collect(),
         }
     }
+}
+
+/// Number of QSA layers in the stack geometry (hybrid-mask popcount
+/// over the model's layer span).
+fn count_qsa(geom: &StackGeom) -> usize {
+    let span = if geom.n_layers >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << geom.n_layers) - 1
+    };
+    usize::try_from((u128::from(geom.graph.qsa_mask) & span).count_ones()).unwrap_or(0)
 }
 
 /// `MatParams{rows, cols, padded_cols}` — the dense GEMV geometry. The
@@ -638,8 +936,11 @@ impl Layer0Buffers {
 }
 
 impl StackBuffers {
-    fn layer_bufs(&self, layer: usize) -> LayerBufs<'_> {
-        let l = &self.layers[layer];
+    /// GDN-layer bag view for GDN-layer `ordinal` (count of GDN layers
+    /// below it in the model stack).
+    fn gdn_layer_bufs(&self, geom: &StackGeom, model_layer: usize) -> LayerBufs<'_> {
+        let ordinal = (0..model_layer).filter(|&i| !geom.is_qsa_layer(i)).count();
+        let l = &self.gdn_layers[ordinal];
         LayerBufs {
             wq: &l.wq,
             wk: &l.wk,
@@ -755,6 +1056,80 @@ fn gdn_attention_commands(
     block
 }
 
+/// The §5.3 expert-block bindings every layer kind shares (the `MoE`
+/// scratch the `route_select_sort` → `moe_gate_up_silu` → `moe_down` →
+/// residual chain sequences through) plus the residual stream.
+struct ExpertBufs<'a> {
+    normed: &'a crate::GpuBuffer,
+    sel: &'a crate::GpuBuffer,
+    rows: &'a crate::GpuBuffer,
+    counts: &'a crate::GpuBuffer,
+    summary: &'a crate::GpuBuffer,
+    inter: &'a crate::GpuBuffer,
+    gate_stage: &'a [crate::GpuBuffer],
+    up_stage: &'a [crate::GpuBuffer],
+    down_stage: &'a crate::GpuBuffer,
+    moe_weights: &'a crate::GpuBuffer,
+    moe_out: &'a crate::GpuBuffer,
+    x: &'a crate::GpuBuffer,
+    arg: &'a crate::GpuBuffer,
+}
+
+impl LayerBufs<'_> {
+    fn expert(&self) -> ExpertBufs<'_> {
+        ExpertBufs {
+            normed: self.normed,
+            sel: self.sel,
+            rows: self.rows,
+            counts: self.counts,
+            summary: self.summary,
+            inter: self.inter,
+            gate_stage: self.gate_stage,
+            up_stage: self.up_stage,
+            down_stage: self.down_stage,
+            moe_weights: self.moe_weights,
+            moe_out: self.moe_out,
+            x: self.x,
+            arg: self.arg,
+        }
+    }
+}
+
+/// The shared post-attention router prelude of every layer block:
+/// `RMSNorm` over the `norm_moe` gains → the layer's router projection
+/// over the true post-attention input (§5.3).
+fn router_prelude(
+    geom: &GraphGeom,
+    x: &crate::GpuBuffer,
+    norm_moe: &crate::GpuBuffer,
+    normed: &crate::GpuBuffer,
+    router_w: &crate::GpuBuffer,
+    router_logits: &crate::GpuBuffer,
+) -> Vec<IndirectCommand> {
+    let d = geom.d_model;
+    let nodes = geom.nodes;
+    let mut block = Vec::with_capacity(2);
+    let mut cmd = IndirectCommand::new(
+        "rmsnorm",
+        vec![x.clone(), norm_moe.clone(), normed.clone()],
+        vec_params(d),
+        nodes * d,
+        32,
+    );
+    cmd.barrier_before = true;
+    block.push(cmd);
+    let mut cmd = IndirectCommand::new(
+        "dense_gemv",
+        vec![router_w.clone(), normed.clone(), router_logits.clone()],
+        mat_params(geom.n_experts, d),
+        nodes * geom.n_experts,
+        32,
+    );
+    cmd.barrier_before = true;
+    block.push(cmd);
+    block
+}
+
 /// The post-recurrence commands of one GDN layer: out-projection →
 /// residual into the stream — `x = embed_out + proj` when `embed_out`
 /// is given (layer 0, the §5.6/`MTP` residual primitive over the
@@ -840,6 +1215,367 @@ fn attn_block(
     block
 }
 
+/// Borrowed view of one QSA layer's buffer handles (§5.5 block + §5.3
+/// expert block) — the bindings [`qsa_block`] sequences through.
+struct QsaBufs<'a> {
+    wq: &'a crate::GpuBuffer,
+    wk: &'a crate::GpuBuffer,
+    wv: &'a crate::GpuBuffer,
+    wo: &'a crate::GpuBuffer,
+    norm_attn: &'a crate::GpuBuffer,
+    norm_moe: &'a crate::GpuBuffer,
+    router_w: &'a crate::GpuBuffer,
+    normed: &'a crate::GpuBuffer,
+    q: &'a crate::GpuBuffer,
+    k: &'a crate::GpuBuffer,
+    v: &'a crate::GpuBuffer,
+    q_rope: &'a crate::GpuBuffer,
+    attn_out: &'a crate::GpuBuffer,
+    k_q8: &'a crate::GpuBuffer,
+    k_scales: &'a crate::GpuBuffer,
+    v_q8: &'a crate::GpuBuffer,
+    v_scales: &'a crate::GpuBuffer,
+    page_k_sum: &'a crate::GpuBuffer,
+    page_counts: &'a crate::GpuBuffer,
+    scores: &'a crate::GpuBuffer,
+    sel_pages: &'a crate::GpuBuffer,
+    router_logits: &'a crate::GpuBuffer,
+    sel: &'a crate::GpuBuffer,
+    rows: &'a crate::GpuBuffer,
+    counts: &'a crate::GpuBuffer,
+    summary: &'a crate::GpuBuffer,
+    inter: &'a crate::GpuBuffer,
+    gate_stage: &'a [crate::GpuBuffer],
+    up_stage: &'a [crate::GpuBuffer],
+    down_stage: &'a crate::GpuBuffer,
+    moe_weights: &'a crate::GpuBuffer,
+    moe_out: &'a crate::GpuBuffer,
+    x: &'a crate::GpuBuffer,
+    arg: &'a crate::GpuBuffer,
+}
+
+impl QsaBufs<'_> {
+    fn expert(&self) -> ExpertBufs<'_> {
+        ExpertBufs {
+            normed: self.normed,
+            sel: self.sel,
+            rows: self.rows,
+            counts: self.counts,
+            summary: self.summary,
+            inter: self.inter,
+            gate_stage: self.gate_stage,
+            up_stage: self.up_stage,
+            down_stage: self.down_stage,
+            moe_weights: self.moe_weights,
+            moe_out: self.moe_out,
+            x: self.x,
+            arg: self.arg,
+        }
+    }
+}
+
+impl StackBuffers {
+    /// QSA-layer bag view for QSA-layer `model_layer` (count of QSA
+    /// layers below it in the model stack).
+    fn qsa_layer_bufs(&self, geom: &StackGeom, model_layer: usize) -> QsaBufs<'_> {
+        let ordinal = (0..model_layer).filter(|&i| geom.is_qsa_layer(i)).count();
+        let l = &self.qsa_layers[ordinal];
+        QsaBufs {
+            wq: &l.wq,
+            wk: &l.wk,
+            wv: &l.wv,
+            wo: &l.wo,
+            norm_attn: &l.norm_attn,
+            norm_moe: &l.norm_moe,
+            router_w: &l.router_w,
+            normed: &l.normed,
+            q: &l.q,
+            k: &l.k,
+            v: &l.v,
+            q_rope: &l.q_rope,
+            attn_out: &l.attn_out,
+            k_q8: &l.k_q8,
+            k_scales: &l.k_scales,
+            v_q8: &l.v_q8,
+            v_scales: &l.v_scales,
+            page_k_sum: &l.page_k_sum,
+            page_counts: &l.page_counts,
+            scores: &l.scores,
+            sel_pages: &l.sel_pages,
+            router_logits: &l.router_logits,
+            sel: &l.sel,
+            rows: &l.rows,
+            counts: &l.counts,
+            summary: &l.summary,
+            inter: &l.inter,
+            gate_stage: &l.gate_stage,
+            up_stage: &l.up_stage,
+            down_stage: &l.down_stage,
+            moe_weights: &l.moe_weights,
+            moe_out: &l.moe_out,
+            x: &self.x,
+            arg: &self.arg,
+        }
+    }
+}
+
+/// `QsaAppendParams{q_total, kv_half, head_dim, theta}` — the
+/// `qkv_rope_append` geometry (theta as native f32 bits).
+fn qsa_append_params(geom: &GraphGeom) -> Vec<u8> {
+    let mut b = Vec::with_capacity(16);
+    for v in [geom.qsa_q_total(), geom.qsa_kv_half(), geom.qsa_head_dim] {
+        b.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    b.extend_from_slice(&geom.rope_theta.to_bits().to_le_bytes());
+    b
+}
+
+/// `QsaSelectParams{heads, kv_heads, head_dim, page_tokens}` — the
+/// `qsa_block_select` geometry.
+fn qsa_select_params(geom: &GraphGeom) -> Vec<u8> {
+    let mut b = Vec::with_capacity(16);
+    for v in [
+        geom.qsa_heads,
+        geom.qsa_kv_heads,
+        geom.qsa_head_dim,
+        geom.page_tokens,
+    ] {
+        b.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    b
+}
+
+/// `QsaSelArgs{sel_pages, npages_max, page_tokens}` — the
+/// `qsa_select_pages` geometry.
+fn qsa_sel_args_params(geom: &GraphGeom) -> Vec<u8> {
+    let mut b = Vec::with_capacity(12);
+    for v in [
+        kestrel_core::forward::SELECT_PAGES,
+        geom.qsa_npages_max(),
+        geom.page_tokens,
+    ] {
+        b.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    b
+}
+
+/// `QsaFlashParams{heads, kv_heads, head_dim, page_tokens, sel_pages}`
+/// — the `flash_decode_sparse` geometry.
+fn qsa_flash_params(geom: &GraphGeom) -> Vec<u8> {
+    let mut b = Vec::with_capacity(20);
+    for v in [
+        geom.qsa_heads,
+        geom.qsa_kv_heads,
+        geom.qsa_head_dim,
+        geom.page_tokens,
+        kestrel_core::forward::SELECT_PAGES,
+    ] {
+        b.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    b
+}
+
+/// `FdReduceParams{q_total, d_model, mode}` — the `fd_reduce_oproj`
+/// geometry (`mode 1` = layer 0 initializes the stream from the
+/// pristine embed row).
+fn fd_reduce_params(geom: &GraphGeom, mode: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(12);
+    for v in [geom.qsa_q_total(), geom.d_model, usize::from(mode != 0)] {
+        b.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    b
+}
+
+/// One QSA layer's §5.5 attention block over `stream` (the layer's
+/// residual-stream input): `RMSNorm` over the `norm_attn` gains → the
+/// q/k/v projections → [`qkv_rope_append`] (rope at the Frame's QSA
+/// window position + Q8 append into the staged KV slots) →
+/// [`qsa_block_select`] (page scoring over the staged per-page K sums)
+/// → [`qsa_select_pages`] (top-`SELECT_PAGES` selection behind a §5.1
+/// barrier) → [`flash_decode_sparse`] (gathered softmax attention, Q8
+/// dequant inline) → [`fd_reduce_oproj`] (fused `o_proj` + residual into
+/// the stream), then the shared §5.3 router prelude. The three dynamic
+/// kernels bind the argument buffer at the Frame's QSA window (offset
+/// 48) — the ICB is never re-encoded (§5.1, §6.6).
+///
+/// [`qkv_rope_append`]: crate::cpu_ref::qkv_rope_append_cpu
+/// [`qsa_block_select`]: crate::cpu_ref::qsa_block_select_cpu
+/// [`qsa_select_pages`]: crate::cpu_ref::qsa_block_select_cpu
+/// [`flash_decode_sparse`]: crate::cpu_ref::flash_decode_sparse_cpu
+/// [`fd_reduce_oproj`]: crate::cpu_ref::fd_reduce_oproj_cpu
+fn qsa_attention_commands(
+    geom: &GraphGeom,
+    qb: &QsaBufs<'_>,
+    stream: &crate::GpuBuffer,
+    embed_out: Option<&crate::GpuBuffer>,
+) -> Vec<IndirectCommand> {
+    let d = geom.d_model;
+    let nodes = geom.nodes;
+    let (q_total, kv_half) = (geom.qsa_q_total(), geom.qsa_kv_half());
+    let mut block = Vec::with_capacity(9);
+    let mut cmd = IndirectCommand::new(
+        "rmsnorm",
+        vec![stream.clone(), qb.norm_attn.clone(), qb.normed.clone()],
+        vec_params(d),
+        nodes * d,
+        32,
+    );
+    cmd.barrier_before = true;
+    block.push(cmd);
+    // The three projections read the shared normed buffer and write
+    // disjoint outputs — mutually independent (one segment).
+    for (w, out, rows) in [
+        (qb.wq, qb.q, q_total),
+        (qb.wk, qb.k, kv_half),
+        (qb.wv, qb.v, kv_half),
+    ] {
+        let mut cmd = IndirectCommand::new(
+            "dense_gemv",
+            vec![w.clone(), qb.normed.clone(), out.clone()],
+            mat_params(rows, d),
+            nodes * rows,
+            32,
+        );
+        cmd.barrier_before = true;
+        block.push(cmd);
+    }
+    block.extend(qsa_dynamic_kernel_commands(geom, qb));
+    // §5.5 fd_reduce_oproj: fused `o_proj` + residual into the stream
+    // (mode 1 for a QSA layer 0: initialize from the pristine embed
+    // row — the same primitive the GDN path's mtp_block covers).
+    let embed_buf = embed_out.unwrap_or(qb.x);
+    let mut cmd = IndirectCommand::new(
+        "fd_reduce_oproj",
+        vec![
+            qb.attn_out.clone(),
+            qb.wo.clone(),
+            qb.x.clone(),
+            embed_buf.clone(),
+        ],
+        fd_reduce_params(geom, u32::from(embed_out.is_some())),
+        nodes * d,
+        32,
+    );
+    cmd.barrier_before = true;
+    block.push(cmd);
+    block
+}
+
+/// The four §5.5 dispatches that consume per-iteration state through
+/// the Frame's QSA window (offset 48): `qkv_rope_append` (rope + Q8
+/// append into the staged KV slots), `qsa_block_select` (page scoring),
+/// `qsa_select_pages` (top-`SELECT_PAGES` selection) and
+/// `flash_decode_sparse` (gathered softmax attention, Q8 dequant
+/// inline) — each behind a §5.1 barrier, static params baked, the ICB
+/// never re-encoded (§5.1, §6.6).
+fn qsa_dynamic_kernel_commands(geom: &GraphGeom, qb: &QsaBufs<'_>) -> Vec<IndirectCommand> {
+    let mut block = Vec::with_capacity(4);
+    // One 32-thread threadgroup per K group, per V group, then the q
+    // elements; params window = the Frame's QSA window.
+    let append_tgs = 2 * (geom.qsa_kv_half() / 32) + geom.qsa_q_total().div_ceil(32);
+    let cmd = IndirectCommand::with_arg_offset(
+        "qkv_rope_append",
+        vec![
+            qb.q.clone(),
+            qb.k.clone(),
+            qb.v.clone(),
+            qb.q_rope.clone(),
+            qb.k_q8.clone(),
+            qb.k_scales.clone(),
+            qb.v_q8.clone(),
+            qb.v_scales.clone(),
+            qb.arg.clone(),
+        ],
+        QsaParams::FRAME_OFFSET,
+        qsa_append_params(geom),
+        append_tgs * 32,
+        32,
+        true,
+    );
+    block.push(cmd);
+    // One thread per logical page scores q · ΣK / count over the staged
+    // per-page K sums + the self slot.
+    let cmd = IndirectCommand::with_arg_offset(
+        "qsa_block_select",
+        vec![
+            qb.q_rope.clone(),
+            qb.page_k_sum.clone(),
+            qb.page_counts.clone(),
+            qb.k_q8.clone(),
+            qb.k_scales.clone(),
+            qb.scores.clone(),
+            qb.arg.clone(),
+        ],
+        QsaParams::FRAME_OFFSET,
+        qsa_select_params(geom),
+        geom.qsa_npages_max(),
+        32,
+        true,
+    );
+    block.push(cmd);
+    // One thread rescans the scores behind a §5.1 barrier (the
+    // block-select split).
+    let cmd = IndirectCommand::with_arg_offset(
+        "qsa_select_pages",
+        vec![
+            qb.scores.clone(),
+            qb.page_counts.clone(),
+            qb.sel_pages.clone(),
+            qb.arg.clone(),
+        ],
+        QsaParams::FRAME_OFFSET,
+        qsa_sel_args_params(geom),
+        32,
+        32,
+        true,
+    );
+    block.push(cmd);
+    // One thread per q-head over the selected pages + self.
+    let cmd = IndirectCommand::with_arg_offset(
+        "flash_decode_sparse",
+        vec![
+            qb.q_rope.clone(),
+            qb.k_q8.clone(),
+            qb.k_scales.clone(),
+            qb.v_q8.clone(),
+            qb.v_scales.clone(),
+            qb.sel_pages.clone(),
+            qb.page_counts.clone(),
+            qb.attn_out.clone(),
+            qb.arg.clone(),
+        ],
+        QsaParams::FRAME_OFFSET,
+        qsa_flash_params(geom),
+        geom.qsa_heads,
+        32,
+        true,
+    );
+    block.push(cmd);
+    block
+}
+
+/// One QSA layer's full block (§5.5 attention + §5.3 router prelude +
+/// §5.3 expert block) over the shared residual stream.
+fn qsa_block(
+    geom: &GraphGeom,
+    qb: &QsaBufs<'_>,
+    stream: &crate::GpuBuffer,
+    embed_out: Option<&crate::GpuBuffer>,
+    sort_barrier: bool,
+) -> Vec<IndirectCommand> {
+    let mut block = qsa_attention_commands(geom, qb, stream, embed_out);
+    block.extend(router_prelude(
+        geom,
+        qb.x,
+        qb.norm_moe,
+        qb.normed,
+        qb.router_w,
+        qb.router_logits,
+    ));
+    block.extend(expert_block(geom, &qb.expert(), sort_barrier));
+    block
+}
+
 /// One layer's §5.3 expert-major block: `route_select_sort` over the
 /// staged per-layer routing selections (params window = Frame offset 4)
 /// → the selected experts' `moe_gate_up_silu` (per slot, into the
@@ -848,7 +1584,7 @@ fn attn_block(
 /// behind the layer's router projection when `sort_barrier` (the stack
 /// graph); the layer-0 graph encodes it as `CB_B`'s first command,
 /// gated by `E` (§6.3), with no predecessor in its own list.
-fn expert_block(geom: &GraphGeom, b: &LayerBufs<'_>, sort_barrier: bool) -> Vec<IndirectCommand> {
+fn expert_block(geom: &GraphGeom, b: &ExpertBufs<'_>, sort_barrier: bool) -> Vec<IndirectCommand> {
     let d = geom.d_model;
     let nodes = geom.nodes;
     let mut block = Vec::with_capacity(3 + geom.top_k);
@@ -964,7 +1700,7 @@ pub fn build_layer0_graph(
         &b.arg,
     )];
     prologue.extend(attn_block(geom, &lb, &b.embed_out, Some(&b.embed_out)));
-    (prologue, expert_block(geom, &lb, false))
+    (prologue, expert_block(geom, &lb.expert(), false))
 }
 
 /// Encode the §6 decode-stack graph (Days 9–12 remaining slice, the
@@ -974,27 +1710,28 @@ pub fn build_layer0_graph(
 ///
 /// - **`CB_A`** (§6.1, no CPU wait): the §5.7 `embed` of the staged
 ///   window plus the **full** blocks of layers 0..[`StackGeom::
-///   cb_a_layers`] (§5.4 attention chain → §5.3 expert block, chained
-///   through the shared residual stream so layer 1 consumes layer 0's
-///   post-MoE stream).
+///   cb_a_layers`] (§5.4 GDN attention chain **or** §5.5 QSA block per
+///   the hybrid mask → §5.3 expert block, chained through the shared
+///   residual stream so layer 1 consumes layer 0's post-MoE stream).
 /// - **`CB_B`** (§6.3, gated by `E`): the full blocks of layers
 ///   `cb_a_layers()..n_layers`, then the §5.6 head — final `RMSNorm` +
 ///   `lm_head` into the logits buffer.
 ///
 /// Independent dispatchs share one ICB segment (concurrent dispatch);
 /// dependent dispatchs start a new segment (`IndirectCommand::
-/// barrier_before`, the §5.1 barrier / R5 fallback). Per-layer state
-/// flows through the per-layer `state` buffers (staged pre-step,
-/// updated in place by each layer's recurrence); per-iteration dynamic
-/// state flows only through the argument-buffer Frame windows (embed:
-/// offset 36, sort: offset 4) and the staged buffers — the ICBs are
-/// never re-encoded (§5.1, §6.6).
+/// barrier_before`, the §5.1 barrier / R5 fallback). Per-layer GDN
+/// state flows through the per-layer `state` buffers (staged pre-step,
+/// updated in place by each layer's recurrence) and per-QSA-layer KV
+/// through the staged Q8 slots (the self slot appended in-graph by
+/// `qkv_rope_append`); per-iteration dynamic state flows only through
+/// the argument-buffer Frame windows (embed: offset 36, sort: offset 4,
+/// QSA: offset 48) and the staged buffers — the ICBs are never
+/// re-encoded (§5.1, §6.6).
 ///
 /// The builder is pure over the buffer handles, so the structure tests
 /// run on every host against the exact command lists the macOS daemon
-/// encodes. Requires an all-GDN geometry ([`StackGeom::from_config`]
-/// refuses QSA-bearing configs — the in-ICB QSA blocks are the next
-/// slice).
+/// encodes (the `row3_layer_stack` GDN pins and the `row3_hybrid_stack`
+/// hybrid pins).
 #[must_use]
 pub fn build_decode_stack_graph(
     geom: &StackGeom,
@@ -1010,17 +1747,27 @@ pub fn build_decode_stack_graph(
         &b.arg,
     )];
     for l in 0..split {
-        let lb = b.layer_bufs(l);
         let stream = if l == 0 { &b.embed_out } else { &b.x };
         let embed_out = if l == 0 { Some(&b.embed_out) } else { None };
-        cb_a.extend(attn_block(g, &lb, stream, embed_out));
-        cb_a.extend(expert_block(g, &lb, true));
+        if geom.is_qsa_layer(l) {
+            let qb = b.qsa_layer_bufs(geom, l);
+            cb_a.extend(qsa_block(g, &qb, stream, embed_out, true));
+        } else {
+            let lb = b.gdn_layer_bufs(geom, l);
+            cb_a.extend(attn_block(g, &lb, stream, embed_out));
+            cb_a.extend(expert_block(g, &lb.expert(), true));
+        }
     }
     let mut cb_b = Vec::new();
     for l in split..geom.n_layers {
-        let lb = b.layer_bufs(l);
-        cb_b.extend(attn_block(g, &lb, &b.x, None));
-        cb_b.extend(expert_block(g, &lb, true));
+        if geom.is_qsa_layer(l) {
+            let qb = b.qsa_layer_bufs(geom, l);
+            cb_b.extend(qsa_block(g, &qb, &b.x, None, true));
+        } else {
+            let lb = b.gdn_layer_bufs(geom, l);
+            cb_b.extend(attn_block(g, &lb, &b.x, None));
+            cb_b.extend(expert_block(g, &lb.expert(), true));
+        }
     }
     // §5.6 head: final RMSNorm over the post-stack stream, then the
     // `lm_head` GEMV into the logits buffer (the Frame's `logits_slot`
@@ -1325,16 +2072,15 @@ fn verify_gdn_block_outputs(
 }
 
 /// Allocate the decode-stack buffer bag on the device (macOS): the
-/// shared embed/stream/head buffers plus one per-layer bag of weight
-/// matrices, gains, router weights, and scratch — the exact
-/// [`stack_sizes`] geometry [`build_decode_stack_graph`] binds into the
-/// static ICB slots. Weights stream from the real model
-/// parameterization; scratch starts zeroed (§6.2 staging targets).
+/// shared embed/stream/head buffers plus one per-GDN-layer bag and one
+/// per-QSA-layer bag (weights, gains, router weights, scratch, staged
+/// Q8 KV slots + selection state) — the exact [`stack_sizes`] geometry
+/// [`build_decode_stack_graph`] binds into the static ICB slots.
+/// Weights stream from the real model parameterization; scratch starts
+/// zeroed (§6.2 staging targets).
 ///
 /// # Errors
-/// [`MetalError`] on allocation failure, or [`MetalError::Dispatch`]
-/// when any layer is a QSA layer (the GDN stack + head slice encodes
-/// all-GDN geometries only — [`StackGeom::from_config`]).
+/// [`MetalError`] on allocation failure.
 #[cfg(target_os = "macos")]
 pub fn alloc_stack_buffers(
     rt: &crate::device::MetalRuntime,
@@ -1350,18 +2096,69 @@ pub fn alloc_stack_buffers(
     let embed_table = mat(&weights.embed)?;
     let final_norm = rt.buffer_from_bytes(&to_f32(&weights.final_norm))?;
     let lm_head = mat(&weights.lm_head)?;
-    let mut layers = Vec::with_capacity(geom.n_layers);
+    let mut gdn_layers = Vec::new();
+    let mut qsa_layers = Vec::new();
     for (l, lw) in weights.layers.iter().enumerate() {
+        if geom.is_qsa_layer(l) {
+            let qw = match &lw.attn {
+                AttnWeights::Qsa(qw) => qw,
+                AttnWeights::Gdn(_) => {
+                    return Err(crate::MetalError::Dispatch(format!(
+                        "decode-stack alloc: layer {l} claims the hybrid mask but \
+                         carries GDN weights"
+                    )));
+                }
+            };
+            qsa_layers.push(QsaLayerBuffers {
+                wq: mat(&qw.wq)?,
+                wk: mat(&qw.wk)?,
+                wv: mat(&qw.wv)?,
+                wo: mat(&qw.wo)?,
+                norm_attn: rt.buffer_from_bytes(&to_f32(&lw.norm_attn))?,
+                norm_moe: rt.buffer_from_bytes(&to_f32(&lw.norm_moe))?,
+                router_w: mat(&lw.moe.router)?,
+                normed: zbuf(s.qsa_layer.normed)?,
+                q: zbuf(s.qsa_layer.q)?,
+                k: zbuf(s.qsa_layer.k)?,
+                v: zbuf(s.qsa_layer.v)?,
+                q_rope: zbuf(s.qsa_layer.q_rope)?,
+                attn_out: zbuf(s.qsa_layer.attn_out)?,
+                k_q8: zbuf(s.qsa_layer.k_q8)?,
+                k_scales: zbuf(s.qsa_layer.kv_scales)?,
+                v_q8: zbuf(s.qsa_layer.k_q8)?,
+                v_scales: zbuf(s.qsa_layer.kv_scales)?,
+                page_k_sum: zbuf(s.qsa_layer.page_k_sum)?,
+                page_counts: zbuf(s.qsa_layer.page_counts)?,
+                scores: zbuf(s.qsa_layer.scores)?,
+                sel_pages: zbuf(s.qsa_layer.sel_pages)?,
+                router_logits: zbuf(s.qsa_layer.router_logits)?,
+                sel: zbuf(s.qsa_layer.sel)?,
+                rows: zbuf(s.qsa_layer.rows)?,
+                counts: zbuf(s.qsa_layer.counts)?,
+                summary: zbuf(s.qsa_layer.summary)?,
+                inter: zbuf(s.qsa_layer.inter)?,
+                gate_stage: (0..g.top_k)
+                    .map(|_| zbuf(s.qsa_layer.gate_up_slot))
+                    .collect::<Result<Vec<_>, _>>()?,
+                up_stage: (0..g.top_k)
+                    .map(|_| zbuf(s.qsa_layer.gate_up_slot))
+                    .collect::<Result<Vec<_>, _>>()?,
+                down_stage: zbuf(s.qsa_layer.down_stage)?,
+                moe_weights: zbuf(s.qsa_layer.moe_weights)?,
+                moe_out: zbuf(s.qsa_layer.moe_out)?,
+            });
+            continue;
+        }
         let gw = match &lw.attn {
             AttnWeights::Gdn(gw) => gw,
             AttnWeights::Qsa(_) => {
                 return Err(crate::MetalError::Dispatch(format!(
-                    "decode-stack alloc: layer {l} is a QSA layer; the \
-                     GDN stack + head slice requires an all-GDN geometry"
+                    "decode-stack alloc: layer {l} is a QSA layer outside the \
+                     hybrid mask"
                 )));
             }
         };
-        layers.push(StackLayerBuffers {
+        gdn_layers.push(StackLayerBuffers {
             wq: mat(&gw.wq)?,
             wk: mat(&gw.wk)?,
             wv: mat(&gw.wv)?,
@@ -1371,30 +2168,30 @@ pub fn alloc_stack_buffers(
             norm_attn: rt.buffer_from_bytes(&to_f32(&lw.norm_attn))?,
             norm_moe: rt.buffer_from_bytes(&to_f32(&lw.norm_moe))?,
             router_w: mat(&lw.moe.router)?,
-            normed: zbuf(s.layer.normed)?,
-            q: zbuf(s.layer.q)?,
-            k: zbuf(s.layer.k)?,
-            v: zbuf(s.layer.v)?,
-            beta: zbuf(s.layer.beta)?,
-            alpha: zbuf(s.layer.alpha)?,
-            state: zbuf(s.layer.state)?,
-            gdn_out: zbuf(s.layer.gdn_out)?,
-            proj: zbuf(s.layer.proj)?,
-            router_logits: zbuf(s.layer.router_logits)?,
-            sel: zbuf(s.layer.sel)?,
-            rows: zbuf(s.layer.rows)?,
-            counts: zbuf(s.layer.counts)?,
-            summary: zbuf(s.layer.summary)?,
-            inter: zbuf(s.layer.inter)?,
+            normed: zbuf(s.gdn_layer.normed)?,
+            q: zbuf(s.gdn_layer.q)?,
+            k: zbuf(s.gdn_layer.k)?,
+            v: zbuf(s.gdn_layer.v)?,
+            beta: zbuf(s.gdn_layer.beta)?,
+            alpha: zbuf(s.gdn_layer.alpha)?,
+            state: zbuf(s.gdn_layer.state)?,
+            gdn_out: zbuf(s.gdn_layer.gdn_out)?,
+            proj: zbuf(s.gdn_layer.proj)?,
+            router_logits: zbuf(s.gdn_layer.router_logits)?,
+            sel: zbuf(s.gdn_layer.sel)?,
+            rows: zbuf(s.gdn_layer.rows)?,
+            counts: zbuf(s.gdn_layer.counts)?,
+            summary: zbuf(s.gdn_layer.summary)?,
+            inter: zbuf(s.gdn_layer.inter)?,
             gate_stage: (0..g.top_k)
-                .map(|_| zbuf(s.layer.gate_up_slot))
+                .map(|_| zbuf(s.gdn_layer.gate_up_slot))
                 .collect::<Result<Vec<_>, _>>()?,
             up_stage: (0..g.top_k)
-                .map(|_| zbuf(s.layer.gate_up_slot))
+                .map(|_| zbuf(s.gdn_layer.gate_up_slot))
                 .collect::<Result<Vec<_>, _>>()?,
-            down_stage: zbuf(s.layer.down_stage)?,
-            moe_weights: zbuf(s.layer.moe_weights)?,
-            moe_out: zbuf(s.layer.moe_out)?,
+            down_stage: zbuf(s.gdn_layer.down_stage)?,
+            moe_weights: zbuf(s.gdn_layer.moe_weights)?,
+            moe_out: zbuf(s.gdn_layer.moe_out)?,
         });
     }
     Ok(StackBuffers {
@@ -1407,7 +2204,8 @@ pub fn alloc_stack_buffers(
         lm_head,
         logits: zbuf(s.logits)?,
         normed_head: zbuf(s.normed_head)?,
-        layers,
+        gdn_layers,
+        qsa_layers,
     })
 }
 
@@ -1416,14 +2214,18 @@ pub fn alloc_stack_buffers(
 /// layer's routing selections into its per-layer `sel` staging buffer
 /// (node 0 carries the token's real selections; surplus slots get
 /// `u32::MAX`), every layer's gathered expert weights (§5.3
-/// expert-major gather, router-rank order), and every GDN layer's
-/// pre-step committed state (ordinal == model layer in this slice).
-/// Dynamic state flows only through the staged buffers and the
-/// argument-buffer Frame — the ICBs are never re-encoded (§5.1).
+/// expert-major gather, router-rank order), every GDN layer's pre-step
+/// committed state (ordinal == GDN-layer ordinal), and every QSA
+/// layer's committed KV view into its staged Q8 slots + per-page
+/// selection state (slot `kv_len` stays for the in-graph
+/// `qkv_rope_append` self append). Dynamic state flows only through
+/// the staged buffers and the argument-buffer Frame — the ICBs are
+/// never re-encoded (§5.1).
 ///
 /// # Errors
-/// A token outside the geometry vocab, or state/selection counts that
-/// disagree with the stack geometry.
+/// A token outside the geometry vocab, state/selection/KV-view counts
+/// that disagree with the stack geometry, or a KV view whose slot data
+/// disagrees with `kv_len`.
 #[cfg(target_os = "macos")]
 pub fn stage_stack_iteration(
     rt: &crate::device::MetalRuntime,
@@ -1433,6 +2235,7 @@ pub fn stage_stack_iteration(
     token: u32,
     pre_states: &[Vec<f32>],
     selections: &[Vec<(u32, f32)>],
+    kv: &crate::cpu_ref::DecodeKv,
 ) -> Result<(), String> {
     let g = &geom.graph;
     if usize::try_from(token).is_ok_and(|t| t >= g.vocab) {
@@ -1441,11 +2244,11 @@ pub fn stage_stack_iteration(
             g.vocab
         ));
     }
-    if pre_states.len() != geom.n_layers {
+    if pre_states.len() != config_gdn_layers(geom) {
         return Err(format!(
             "stack staging: {} pre-state slices for {} GDN layers",
             pre_states.len(),
-            geom.n_layers
+            config_gdn_layers(geom)
         ));
     }
     if selections.len() != geom.n_layers {
@@ -1455,9 +2258,17 @@ pub fn stage_stack_iteration(
             geom.n_layers
         ));
     }
+    if kv.layers.len() != config_qsa_layers(geom) {
+        return Err(format!(
+            "stack staging: {} KV views for {} QSA layers",
+            kv.layers.len(),
+            config_qsa_layers(geom)
+        ));
+    }
     rt.write_buffer_bytes(&bufs.token, &token.to_le_bytes());
+    let mut gdn_ordinal = 0usize;
+    let mut qsa_ordinal = 0usize;
     for l in 0..geom.n_layers {
-        let lw = &bufs.layers[l];
         let layer_selections = &selections[l];
         // The decode window's selection staging: node 0 carries the
         // committed token's real selections; further nodes (future tree
@@ -1484,11 +2295,6 @@ pub fn stage_stack_iteration(
                 }
             }
         }
-        rt.write_buffer_bytes(&lw.sel, &sel_bytes);
-        // The layer's pre-step committed GDN state (§8.3 committed
-        // state through the previous token); the recurrence updates the
-        // buffer in place and the verifier reads the post-state back.
-        rt.write_buffer_bytes(&lw.state, &f32_bytes(&pre_states[l]));
         // §5.3 expert-major gather: each selected expert's gate/up/down
         // matrices stream into the layer's staging buffers exactly once,
         // in router-rank order; unselected slots stay zero with weight 0
@@ -1505,8 +2311,14 @@ pub fn stage_stack_iteration(
             });
             match picked {
                 Some((e, weight)) => {
-                    rt.write_buffer_bytes(&lw.gate_stage[k], &f32_bytes(&moe.gate[e].data));
-                    rt.write_buffer_bytes(&lw.up_stage[k], &f32_bytes(&moe.up[e].data));
+                    rt.write_buffer_bytes(
+                        &expert_gate_buf(bufs, geom, l, k),
+                        &f32_bytes(&moe.gate[e].data),
+                    );
+                    rt.write_buffer_bytes(
+                        &expert_up_buf(bufs, geom, l, k),
+                        &f32_bytes(&moe.up[e].data),
+                    );
                     let off = k * g.d_model * g.expert_inter * 4;
                     down_bytes[off..off + g.d_model * g.expert_inter * 4]
                         .copy_from_slice(&f32_bytes(&moe.down[e].data));
@@ -1515,9 +2327,117 @@ pub fn stage_stack_iteration(
                 None => weight_bytes.extend_from_slice(&0.0f32.to_le_bytes()),
             }
         }
-        rt.write_buffer_bytes(&lw.down_stage, &down_bytes);
-        rt.write_buffer_bytes(&lw.moe_weights, &weight_bytes);
+        if geom.is_qsa_layer(l) {
+            let lw = &bufs.qsa_layers[qsa_ordinal];
+            qsa_ordinal += 1;
+            rt.write_buffer_bytes(&lw.sel, &sel_bytes);
+            rt.write_buffer_bytes(&lw.down_stage, &down_bytes);
+            rt.write_buffer_bytes(&lw.moe_weights, &weight_bytes);
+            stage_qsa_kv(rt, lw, g, &kv.layers[qsa_ordinal - 1])?;
+        } else {
+            let lw = &bufs.gdn_layers[gdn_ordinal];
+            gdn_ordinal += 1;
+            rt.write_buffer_bytes(&lw.sel, &sel_bytes);
+            // The layer's pre-step committed GDN state (§8.3 committed
+            // state through the previous token); the recurrence updates
+            // the buffer in place and the verifier reads the post-state
+            // back.
+            rt.write_buffer_bytes(&lw.state, &f32_bytes(&pre_states[gdn_ordinal - 1]));
+            rt.write_buffer_bytes(&lw.down_stage, &down_bytes);
+            rt.write_buffer_bytes(&lw.moe_weights, &weight_bytes);
+        }
     }
+    Ok(())
+}
+
+/// GDN layer count of the stack geometry.
+#[cfg(target_os = "macos")]
+fn config_gdn_layers(geom: &StackGeom) -> usize {
+    (0..geom.n_layers)
+        .filter(|&l| !geom.is_qsa_layer(l))
+        .count()
+}
+
+/// QSA layer count of the stack geometry.
+#[cfg(target_os = "macos")]
+fn config_qsa_layers(geom: &StackGeom) -> usize {
+    (0..geom.n_layers).filter(|&l| geom.is_qsa_layer(l)).count()
+}
+
+/// The gathered gate staging buffer of expert slot `k` on model layer
+/// `l` (GDN and QSA bags carry the same expert-stage fields).
+#[cfg(target_os = "macos")]
+fn expert_gate_buf(bufs: &StackBuffers, geom: &StackGeom, l: usize, k: usize) -> &crate::GpuBuffer {
+    if geom.is_qsa_layer(l) {
+        let ordinal = (0..l).filter(|&i| geom.is_qsa_layer(i)).count();
+        &bufs.qsa_layers[ordinal].gate_stage[k]
+    } else {
+        let ordinal = (0..l).filter(|&i| !geom.is_qsa_layer(i)).count();
+        &bufs.gdn_layers[ordinal].gate_stage[k]
+    }
+}
+
+/// The gathered up staging buffer of expert slot `k` on model layer `l`.
+#[cfg(target_os = "macos")]
+fn expert_up_buf(bufs: &StackBuffers, geom: &StackGeom, l: usize, k: usize) -> &crate::GpuBuffer {
+    if geom.is_qsa_layer(l) {
+        let ordinal = (0..l).filter(|&i| geom.is_qsa_layer(i)).count();
+        &bufs.qsa_layers[ordinal].up_stage[k]
+    } else {
+        let ordinal = (0..l).filter(|&i| !geom.is_qsa_layer(i)).count();
+        &bufs.gdn_layers[ordinal].up_stage[k]
+    }
+}
+
+/// Stage one QSA layer's committed KV view into the GPU buffers (§6.2):
+/// the raw Q8 slots `0..kv_len` (the self slot `kv_len` stays for the
+/// in-graph `qkv_rope_append` append), the per-page running K sums and
+/// committed counts over the whole block-select grid (zeros beyond the
+/// committed pages — the grid bound `npages_max` persists across
+/// iterations, so every entry is rewritten).
+///
+/// # Errors
+/// A KV view whose slot data disagrees with `kv_len`.
+#[cfg(target_os = "macos")]
+fn stage_qsa_kv(
+    rt: &crate::device::MetalRuntime,
+    lw: &QsaLayerBuffers,
+    g: &GraphGeom,
+    view: &kestrel_core::QsaLayerKv,
+) -> Result<(), String> {
+    let kv_half = g.qsa_kv_half();
+    let groups = g.qsa_kv_groups();
+    let npages_max = g.qsa_npages_max();
+    let kv_len = view.kv_len as usize;
+    if view.k_data.len() != kv_len * kv_half || view.v_data.len() != kv_len * kv_half {
+        return Err(format!(
+            "stack staging: QSA KV view holds kv_len {kv_len} but its slot \
+             data disagrees with the {}-elem slot geometry",
+            kv_half
+        ));
+    }
+    let i8_bytes = |v: &[i8]| -> Vec<u8> { v.iter().flat_map(|b| b.to_le_bytes()).collect() };
+    rt.write_buffer_bytes(&lw.k_q8, &i8_bytes(&view.k_data));
+    rt.write_buffer_bytes(&lw.v_q8, &i8_bytes(&view.v_data));
+    rt.write_buffer_bytes(&lw.k_scales, &f32_bytes(&view.k_scales));
+    rt.write_buffer_bytes(&lw.v_scales, &f32_bytes(&view.v_scales));
+    // Per-page selection state over the whole grid: committed pages
+    // carry their running K sum + count; the rest zero (the kernel
+    // skips zero-count pages, and the self page's count is added
+    // in-kernel from the Frame).
+    let committed_pages = view.page_counts.len();
+    let mut sum_bytes = vec![0u8; npages_max * kv_half * 4];
+    for (p, sum) in view.page_k_sum.chunks(kv_half).enumerate() {
+        let off = p * kv_half * 4;
+        sum_bytes[off..off + sum.len() * 4].copy_from_slice(&f32_bytes(sum));
+    }
+    rt.write_buffer_bytes(&lw.page_k_sum, &sum_bytes);
+    let mut counts_bytes = vec![0u8; npages_max * 4];
+    for (p, &c) in view.page_counts.iter().enumerate() {
+        counts_bytes[p * 4..(p + 1) * 4].copy_from_slice(&c.to_le_bytes());
+    }
+    let _ = committed_pages;
+    rt.write_buffer_bytes(&lw.page_counts, &counts_bytes);
     Ok(())
 }
 
@@ -1536,17 +2456,17 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
 /// Called by the daemon after each committed iteration (fail-open: any
 /// mismatch latches the loop off) and by the macOS device tests.
 ///
-/// Verified stages per layer (§6 `CB_A` → `CB_B` execution order): the
-/// fused q/k/v projections and the squashed β/α, the §5.4
-/// post-recurrence GDN state and its output, the out-projection, the
-/// `norm_moe` router input, the router logits, the per-slot
-/// `silu(gate·h)·(up·h)` intermediate, the weighted `moe_down` output,
-/// and the expert-major sort (counts, members, union); then the §5.7
-/// embed (bitwise — a pure table copy), the post-stack residual stream
-/// and the §5.6 head logits. The stream/logits tolerances are the
-/// row-2 relative convention widened to 1e-2: the stream accumulates
-/// every layer's residual and the head GEMV reads it (Metal may
-/// contract multiply-adds per stage).
+/// Verified stages per layer (§6 `CB_A` → `CB_B` execution order): a
+/// GDN layer's fused q/k/v projections and squashed β/α, the §5.4
+/// post-recurrence state and output, out-projection, router input and
+/// logits, expert compute and sort; a QSA layer's rope'd q, the staged
+/// self slot's Q8 K/V (dequantized), the selected pages, the gathered
+/// attention output, the o-projection, router input and logits, expert
+/// compute and sort; then the §5.7 embed (bitwise — a pure table
+/// copy), the post-stack residual stream and the §5.6 head logits. The
+/// stream/logits tolerances are the row-2 relative convention widened
+/// to 1e-2: the stream accumulates every layer's residual and the head
+/// GEMV reads it (Metal may contract multiply-adds per stage).
 ///
 /// # Errors
 /// A descriptive mismatch message (or an oracle failure) — the caller
@@ -1560,11 +2480,13 @@ pub fn verify_stack_outputs(
     token: u32,
     pre_states: &[Vec<f32>],
     selections: &[Vec<(u32, f32)>],
+    kv: &crate::cpu_ref::DecodeKv,
 ) -> Result<Vec<u32>, String> {
     let geom = StackGeom::from_config(config)?;
     let g = &geom.graph;
     let d = g.d_model;
-    let oracle = crate::cpu_ref::decode_stack_cpu(config, weights, token, pre_states, selections)?;
+    let oracle =
+        crate::cpu_ref::decode_stack_cpu(config, weights, token, pre_states, selections, kv)?;
     // 1: the embed dispatch is a pure table-row copy — bitwise. Node 0
     // carries the committed token; further staged nodes read as zero
     // rows (their token slots are u32::MAX, §6 bounds predicate).
@@ -1577,11 +2499,20 @@ pub fn verify_stack_outputs(
             ));
         }
     }
-    // 2-9: every layer's GDN attention chain (§5.4), expert block
-    // (§5.3), and expert-major sort.
+    // 2-9: every layer's attention chain (§5.4 GDN / §5.5 QSA), expert
+    // block (§5.3), and expert-major sort.
     let mut uniques = Vec::with_capacity(geom.n_layers);
     for l in 0..geom.n_layers {
-        let unique = verify_stack_layer_outputs(rt, &bufs.layers[l], g, &oracle.layers[l], l)?;
+        let unique = match &oracle.layers[l] {
+            crate::cpu_ref::StackLayerMirror::Gdn(ol) => {
+                let ordinal = (0..l).filter(|&i| !geom.is_qsa_layer(i)).count();
+                verify_stack_layer_outputs(rt, &bufs.gdn_layers[ordinal], g, ol, l)?
+            }
+            crate::cpu_ref::StackLayerMirror::Qsa(ol) => {
+                let ordinal = (0..l).filter(|&i| geom.is_qsa_layer(i)).count();
+                verify_stack_qsa_outputs(rt, &bufs.qsa_layers[ordinal], g, ol, l)?
+            }
+        };
         uniques.push(unique);
     }
     // 10: the post-stack residual stream and the §5.6 head logits (the
@@ -1609,7 +2540,7 @@ pub fn verify_stack_outputs(
     check(
         "post-stack residual stream",
         &rt.read_f32s(&bufs.x, g.nodes * d),
-        &last.post_moe,
+        last.post_moe(),
         1e-2,
     )?;
     check(
@@ -1619,6 +2550,45 @@ pub fn verify_stack_outputs(
         1e-2,
     )?;
     Ok(uniques)
+}
+
+/// The §5.3 expert-verify bindings both layer kinds share.
+#[cfg(target_os = "macos")]
+struct ExpertVerify<'a> {
+    inter: &'a crate::GpuBuffer,
+    moe_out: &'a crate::GpuBuffer,
+    sel: &'a crate::GpuBuffer,
+    rows: &'a crate::GpuBuffer,
+    counts: &'a crate::GpuBuffer,
+    summary: &'a crate::GpuBuffer,
+}
+
+#[cfg(target_os = "macos")]
+impl StackLayerBuffers {
+    fn expert_verify(&self) -> ExpertVerify<'_> {
+        ExpertVerify {
+            inter: &self.inter,
+            moe_out: &self.moe_out,
+            sel: &self.sel,
+            rows: &self.rows,
+            counts: &self.counts,
+            summary: &self.summary,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl QsaLayerBuffers {
+    fn expert_verify(&self) -> ExpertVerify<'_> {
+        ExpertVerify {
+            inter: &self.inter,
+            moe_out: &self.moe_out,
+            sel: &self.sel,
+            rows: &self.rows,
+            counts: &self.counts,
+            summary: &self.summary,
+        }
+    }
 }
 
 /// Verify one stack layer's stage outputs (§6 `CB_A` → `CB_B`
@@ -1723,22 +2693,31 @@ fn verify_stack_layer_outputs(
     )?;
     // Per-slot expert compute (§5.3), the weighted reduction, and the
     // §5.3 expert-major sort.
-    verify_stack_expert_outputs(rt, lb, g, ol, l)
+    verify_stack_expert_outputs(rt, &lb.expert_verify(), g, &ol.gate_up, &ol.moe_out, l)
 }
 
-/// Verify one stack layer's §5.3 expert half: the per-slot
-/// `silu(gate·h)·(up·h)` intermediate, the weighted expert-major
-/// reduction, and the expert-major sort (counts, members,
-/// unique-expert union). Returns the layer's unique-expert count `U`.
+/// Verify one stack QSA layer's stage outputs (§6 `CB_A` → `CB_B`
+/// execution order): the rope'd q, the staged self slot's Q8 K/V
+/// (compared through their exact dequantization — byte-exact quantize
+/// semantics, with the 1-ulp projection drift showing up as a
+/// last-bit byte difference at most), the selected pages (bitwise —
+/// the discrete selection the tie-band pins), the gathered attention
+/// output, the `norm_moe` router input, the router logits, the
+/// per-slot expert intermediates, the weighted `moe_down` output, and
+/// the §5.3 expert-major sort (counts, members, unique-expert union).
+/// The fused `fd_reduce_oproj` o-projection has no standalone buffer —
+/// the router input (the post-attention stream through `norm_moe`)
+/// covers the whole attention + residual path. Returns the layer's
+/// unique-expert count `U`.
 ///
 /// # Errors
 /// A descriptive mismatch message (or an oracle failure).
 #[cfg(target_os = "macos")]
-fn verify_stack_expert_outputs(
+fn verify_stack_qsa_outputs(
     rt: &crate::device::MetalRuntime,
-    lb: &StackLayerBuffers,
+    lb: &QsaLayerBuffers,
     g: &GraphGeom,
-    ol: &crate::cpu_ref::StackLayerOracle,
+    ol: &crate::cpu_ref::QsaLayerOracle,
     l: usize,
 ) -> Result<u32, String> {
     let d = g.d_model;
@@ -1761,10 +2740,131 @@ fn verify_stack_expert_outputs(
         }
         Ok(())
     };
-    let gpu_act = rt.read_f32s(&lb.inter, g.nodes * g.top_k * g.expert_inter);
+    check(
+        &name("qsa rope'd q"),
+        &rt.read_f32s(&lb.q_rope, g.qsa_q_total()),
+        &ol.q_rope,
+        1e-3,
+    )?;
+    // The staged self slot's Q8 K/V (slot `kv_len`), compared through
+    // their exact dequantization.
+    let kv_half = g.qsa_kv_half();
+    let groups = g.qsa_kv_groups();
+    let slot = usize::try_from(ol.kv_len).unwrap_or(usize::MAX);
+    let read_i8_slot = |buf: &crate::GpuBuffer| -> Vec<i8> {
+        // The self slot sits at byte offset `slot × kv_half`; read the
+        // span up to its end and slice the slot's bytes out.
+        rt.read_u32s(buf, (slot * kv_half + kv_half).div_ceil(4))
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .skip(slot * kv_half)
+            .take(kv_half)
+            .map(|b| i8::from_le_bytes([b]))
+            .collect()
+    };
+    let read_scale_slot = |buf: &crate::GpuBuffer| -> Vec<f32> {
+        rt.read_f32s(buf, slot * groups + groups)
+            .into_iter()
+            .skip(slot * groups)
+            .collect()
+    };
+    let gpu_k = read_i8_slot(&lb.k_q8);
+    let gpu_k_scales = read_scale_slot(&lb.k_scales);
+    let gpu_v = read_i8_slot(&lb.v_q8);
+    let gpu_v_scales = read_scale_slot(&lb.v_scales);
+    if gpu_k.len() != kv_half || gpu_v.len() != kv_half {
+        return Err(format!(
+            "two-cb layer {l} staged Q8 slot length {} / {} != kv_half {kv_half}",
+            gpu_k.len(),
+            gpu_v.len()
+        ));
+    }
+    check(
+        &name("qsa staged K (dequant)"),
+        &kestrel_core::dequantize_q8a32(&gpu_k, &gpu_k_scales),
+        &kestrel_core::dequantize_q8a32(&ol.k_q8, &ol.k_scales),
+        1e-3,
+    )?;
+    check(
+        &name("qsa staged V (dequant)"),
+        &kestrel_core::dequantize_q8a32(&gpu_v, &gpu_v_scales),
+        &kestrel_core::dequantize_q8a32(&ol.v_q8, &ol.v_scales),
+        1e-3,
+    )?;
+    // The selection is discrete: the GPU sel_pages must equal the
+    // oracle's rank order bitwise (u32::MAX padding included).
+    let gpu_sel = rt.read_u32s(&lb.sel_pages, kestrel_core::forward::SELECT_PAGES);
+    if gpu_sel != ol.selected_pages {
+        return Err(format!(
+            "two-cb layer {l} qsa page selection mismatch: gpu {gpu_sel:?} vs oracle {:?}",
+            ol.selected_pages
+        ));
+    }
+    check(
+        &name("qsa attention output"),
+        &rt.read_f32s(&lb.attn_out, g.qsa_q_total()),
+        &ol.attn_out,
+        1e-3,
+    )?;
+    check(
+        &name("router input"),
+        &rt.read_f32s(&lb.normed, d),
+        &ol.router_input,
+        1e-3,
+    )?;
+    check(
+        &name("router logits"),
+        &rt.read_f32s(&lb.router_logits, g.n_experts),
+        &ol.router_logits,
+        1e-2,
+    )?;
+    // Per-slot expert compute (§5.3), the weighted reduction, and the
+    // §5.3 expert-major sort.
+    verify_stack_expert_outputs(rt, &lb.expert_verify(), g, &ol.gate_up, &ol.moe_out, l)
+}
+
+/// Verify one stack layer's §5.3 expert half: the per-slot
+/// `silu(gate·h)·(up·h)` intermediate, the weighted expert-major
+/// reduction, and the expert-major sort (counts, members,
+/// unique-expert union). Shared by the GDN and QSA layer verifiers
+/// (both layer kinds run the same expert block). Returns the layer's
+/// unique-expert count `U`.
+///
+/// # Errors
+/// A descriptive mismatch message (or an oracle failure).
+#[cfg(target_os = "macos")]
+fn verify_stack_expert_outputs(
+    rt: &crate::device::MetalRuntime,
+    evb: &ExpertVerify<'_>,
+    g: &GraphGeom,
+    gate_up: &[Vec<f32>],
+    moe_out: &[f32],
+    l: usize,
+) -> Result<u32, String> {
+    let d = g.d_model;
+    let name = |stage: &str| format!("layer {l} {stage}");
+    let check = |stage: &str, gpu: &[f32], want: &[f32], tol: f64| -> Result<(), String> {
+        if gpu.len() != want.len() {
+            return Err(format!(
+                "two-cb {stage} length {}: gpu {} vs cpu {}",
+                stage,
+                gpu.len(),
+                want.len()
+            ));
+        }
+        for (i, (&gv, &w)) in gpu.iter().zip(want).enumerate() {
+            if !stage_close(gv, w, tol) {
+                return Err(format!(
+                    "two-cb {stage} mismatch at {i}: gpu {gv} vs cpu {w}"
+                ));
+            }
+        }
+        Ok(())
+    };
+    let gpu_act = rt.read_f32s(evb.inter, g.nodes * g.top_k * g.expert_inter);
     for k in 0..g.top_k {
         let slot = &gpu_act[k * g.expert_inter..(k + 1) * g.expert_inter];
-        let want = ol.gate_up.get(k).map_or(&[][..], Vec::as_slice);
+        let want = gate_up.get(k).map_or(&[][..], Vec::as_slice);
         check(&name(&format!("moe slot {k}")), slot, want, 1e-3)?;
         if want.is_empty() {
             for (i, &gv) in slot.iter().enumerate() {
@@ -1779,18 +2879,18 @@ fn verify_stack_expert_outputs(
     // The weighted expert-major reduction.
     check(
         &name("moe output"),
-        &rt.read_f32s(&lb.moe_out, d),
-        &ol.moe_out,
+        &rt.read_f32s(evb.moe_out, d),
+        moe_out,
         1e-3,
     )?;
     // The §5.3 expert-major sort vs the CPU oracle over the staged
     // per-layer selections.
     verify_sort_outputs(
         rt,
-        &lb.sel,
-        &lb.rows,
-        &lb.counts,
-        &lb.summary,
+        evb.sel,
+        evb.rows,
+        evb.counts,
+        evb.summary,
         g,
         &format!("layer {l}"),
     )
