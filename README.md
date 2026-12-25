@@ -187,15 +187,44 @@ scope limits instead of silent stubs:
   E credit loses to the `B_draft` cost), so a session's first verify
   iteration bootstraps the measurement at the governor's cap — the
   row's kill criterion ("kill neural MTP if <0.4B-incremental
-  assumption fails") presumes the measurement ran. On device the
-  chain's numeric passes are §7.2 "run at the end of CB_B" tail work
-  (the `mtp_block`/`lm_head_rows` kernels exist; the CB_B tail
-  dispatch for them is the row's remaining device half — the host
-  chain is the numeric reference it must bitwise-match, and the
-  `mtp_draft` bench reports its host cost). The row's exit gates hold
-  at the decision layer: the `mtp_draft` bench pins merge+walk p99
-  ≈27 µs (gate <50 µs) and the e2e streams stay token-exact against
-  sequential decode with MTP drafts armed.
+  assumption fails") presumes the measurement ran. The row's exit
+  gates hold at the decision layer: the `mtp_draft` bench pins
+  merge+walk p99 ≈27 µs (gate <50 µs) and the e2e streams stay
+  token-exact against sequential decode with MTP drafts armed.
+- The row's **device half — the §7.2 source-2 chain's `CB_B` tail
+  dispatch** lands end-to-end: the static `CB_B` tail now carries the
+  chain's numeric passes ("`rmsnorm → mtp_block → shared lm_head rows
+  → sample`", §7.2 "run at the end of `CB_B` from the hidden state at
+  the accepted position") — `k_max` × 5 §5.1-barriered dispatches per
+  pass (`mtp_norm` with the MTP gains → `mtp_gemv` block transform →
+  `mtp_fuse_add` residual fuse → `mtp_norm` with the shared final norm
+  → `mtp_head_rows` into per-pass logits), pass 0 reading the
+  decode-stack stream (the committed token's post-stack hidden) and
+  pass `p` reading pass `p−1`'s fused output. Every dispatch is
+  predicated by the Frame's new MTP window (offset 64 — the Frame
+  grows one 16-byte line to 80 B): the picked `d_mtp` flows through
+  the argument buffer and a pass whose baked ordinal ≥ depth
+  early-exits (§5.1 "maximum-size grids with early-exit predication
+  ... never by re-encoding"; the ICB is never re-encoded). The head
+  pass runs the full row set — the §9 mask rows never enter the
+  numeric chain — so the device passes bitwise-match the host
+  reference's unmasked stages, and the decision layer's masked argmax
+  consumes the rows (§5.6 `lm_head_rows` semantics). The daemon arms
+  the seed iteration's tail at the decision's `d_mtp` mirror
+  (`plan_mtp_depth`: the same pure pick computation, 0 on an
+  `ExactCopy` pick and on walk-draft publications) and verifies every
+  armed pass's fused hidden and head logits per iteration against the
+  host oracle (`cpu_ref::mtp_tail_cpu`, bitwise the core chain's
+  `rmsnorm`/`matvec` primitives; fail-open — any mismatch latches the
+  loop off, the host chain supplies the drafts either way). The
+  `mtp_tail` structure tests pin the command lists on every host, the
+  macOS device tests dispatch the real kernels against the oracle at
+  depth 2 with the depth predicate pinned, and the `mtp_tail` bench
+  prices the per-iteration fail-open verify share (compare-walk p99
+  <50 µs gate; the oracle recompute reported like the row-3 forward
+  benches). The §9 masked-row device argmax and the row-list
+  `lm_head_rows` filtering stay with the Days 21–23 grammar row's
+  masked-head noun.
 - The §7.4 **cost-aware node pruning** lands with it: "**prefer nodes
   whose parents were accepted often; drop leaf nodes whose expected
   expert-union contribution exceeds their expected accept value**" —
@@ -219,9 +248,9 @@ scope limits instead of silent stubs:
 | `kestrel-tokenizer` | Lexical tokenizer + BPE (`vocab.json`/`merges.txt` loader, u32 ids) | Implemented |
 | `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v2 persistence, dense+sparse rollback, the §7.3 draft-tree + §7.5 tree-verify walk (token-exact vs sequential decode), the §7.3 linear exact-copy chain builder + §7.4 per-source α EMA (`SourceAlpha`), the §7.4 cost-aware window controller (`pick_window`: the `(mode, W_cap, d_mtp)` gain argmax over the `Tree W≤8`/`ExactCopy W=16` ICB variants, §7.1 union model + §11.2 E + §11 roofline guard, §0.3/§11 constants as `TrafficModel`), the §7.2 source-2 MTP chain (`ModelWeights.mtp` head + `MtpStepper`/`mtp_chain`: the sequential `d ∈ {0..3}` passes through the shared masked `lm_head`), the §7.3 node source tags + `attach_chain` (shared-prefix dedupe), the §7.4 cost-aware node pruning (`NodeAcceptance` per-path acceptance history + `leaf_admitted` marginal-union leaf admission, the frontier preference) | Implemented |
 | `kestrel-sdk` | Client API (open/append/generate/grammar/pin/fork/rewind/checkpoint) + C ABI | Implemented |
-| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, §5.4 `gdn_recurrence`, §5.5 `qkv_rope_append`/`qsa_block_select`/`qsa_select_pages`/`flash_decode_sparse`/`fd_reduce_oproj`, §5.3 `route_select_sort` + expert compute, plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle with the decode-stack graph (`graph`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows incl. the QSA window at offset 48 and the §7.2 n-gram window at offset 56, `MTLSharedEvent` wait/signal) covering the full **hybrid** layer stack + §5.6 head + the §7.2 n-gram tail (`ngram_insert`/`ngram_draft`), CPU references incl. the layer-0, GDN-stack and hybrid-stack forward mirrors, the n-gram oracle (`ngram_insert_cpu`/`ngram_bulk_insert_cpu`/`ngram_draft_cpu`, §7.2 semantics, 2/3/4-gram keys, token-verified matches), the §7.2.1 `exact_copy_cpu` long-span matcher, the §6.3 `engram_fuse` CB_B prologue (staged rows bitwise the oracle) | Implemented |
+| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, §5.4 `gdn_recurrence`, §5.5 `qkv_rope_append`/`qsa_block_select`/`qsa_select_pages`/`flash_decode_sparse`/`fd_reduce_oproj`, §5.3 `route_select_sort` + expert compute, plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle with the decode-stack graph (`graph`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows incl. the QSA window at offset 48 and the §7.2 n-gram window at offset 56, `MTLSharedEvent` wait/signal) covering the full **hybrid** layer stack + §5.6 head + the §7.2 n-gram tail (`ngram_insert`/`ngram_draft`) + the §7.2 source-2 MTP tail (`mtp_norm`/`mtp_gemv`/`mtp_fuse_add`/`mtp_head_rows`, per-pass predicated by the Frame's MTP window at offset 64), CPU references incl. the layer-0, GDN-stack and hybrid-stack forward mirrors, the n-gram oracle (`ngram_insert_cpu`/`ngram_bulk_insert_cpu`/`ngram_draft_cpu`, §7.2 semantics, 2/3/4-gram keys, token-verified matches), the §7.2.1 `exact_copy_cpu` long-span matcher, the §7.2 source-2 `mtp_tail_cpu` oracle (bitwise the core chain's unmasked stages) + the `mtp_tail_commands` builder + `verify_mtp_tail`, the §6.3 `engram_fuse` CB_B prologue (staged rows bitwise the oracle) | Implemented |
 | `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) with §4.3 Engram-tier mechanics: `F_RDADVISE`/`MADV_WILLNEED` row prefetch, per-row Q6A256 dequant, `mincore` sampling + `MADV_DONTNEED` hot-set eviction | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
-| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads (T4 polls the §3.1 governor every 5 s), real hybrid forward generation, §6 two-CB decode loop per committed token driving the full hybrid decode stack (GDN + §5.5 QSA blocks) + head + the §6.3 `engram_fuse` prologue + the §7.2 n-gram tail inside the static ICBs (macOS; fail-open to CPU elsewhere or on any GPU failure), §6.2 Engram gather into the `engram_stage` region, per-session §7.2 n-gram index (prefill bulk insert, per-commit insert, standard-mode draft query) with the device mirror verified bitwise against the host oracle, §3.1 pressure/thermal governor with context admission and checkpoint-ring trim, §7.3/§7.5 tree-verify bursts per iteration (E2aSlot `accepted_depth`), the §7.2.1 ExactCopy trigger (α-gated, Tier 0/1-span matches) with W=16 linear-chain bursts across consecutive slots, the §7.4 controller pick per verify iteration (`pick_window` over the governor's §3.1 caps + the per-source session α EMAs; the picked `W_cap` binds the tree window and the picked mode arms the chain; per-session `session_window_picks`/`session_last_window_pick`), the §7.2 source-2 MTP chain per iteration (`mtp_draft_chain`: the picked `d_mtp` sequential passes from the accepted position's hidden, masked head rows under a grammar, DFA-stepped per draft; the bootstrap measurement chain at the governor's cap on a session's first verify iteration; per-session `session_alpha_mtp`/`session_mtp_drafts`), the §7.4 cost-aware node pruning in `tree_build` (per-path acceptance history, frontier preference, `leaf_admitted` leaf admission; per-session `session_pruned_nodes`) | Implemented |
+| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads (T4 polls the §3.1 governor every 5 s), real hybrid forward generation, §6 two-CB decode loop per committed token driving the full hybrid decode stack (GDN + §5.5 QSA blocks) + head + the §6.3 `engram_fuse` prologue + the §7.2 n-gram tail inside the static ICBs (macOS; fail-open to CPU elsewhere or on any GPU failure), §6.2 Engram gather into the `engram_stage` region, per-session §7.2 n-gram index (prefill bulk insert, per-commit insert, standard-mode draft query) with the device mirror verified bitwise against the host oracle, §3.1 pressure/thermal governor with context admission and checkpoint-ring trim, §7.3/§7.5 tree-verify bursts per iteration (E2aSlot `accepted_depth`), the §7.2.1 ExactCopy trigger (α-gated, Tier 0/1-span matches) with W=16 linear-chain bursts across consecutive slots, the §7.4 controller pick per verify iteration (`pick_window` over the governor's §3.1 caps + the per-source session α EMAs; the picked `W_cap` binds the tree window and the picked mode arms the chain; per-session `session_window_picks`/`session_last_window_pick`), the §7.2 source-2 MTP chain per iteration (`mtp_draft_chain`: the picked `d_mtp` sequential passes from the accepted position's hidden, masked head rows under a grammar, DFA-stepped per draft; the bootstrap measurement chain at the governor's cap on a session's first verify iteration; per-session `session_alpha_mtp`/`session_mtp_drafts`), the §7.2 source-2 `CB_B` tail on device hosts (the seed iteration's static tail armed at the decision's `d_mtp` mirror via the Frame's MTP window; every armed pass's fused hidden and head logits verified per iteration against the `mtp_tail_cpu` oracle, fail-open), the §7.4 cost-aware node pruning in `tree_build` (per-path acceptance history, frontier preference, `leaf_admitted` leaf admission; per-session `session_pruned_nodes`) | Implemented |
 | `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s CPU + real-Metal GPU GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT) | Implemented |
 
 ## Build and test
@@ -254,6 +283,7 @@ cargo run -p kestreld --example tree_verify            # Days 17–20 slice 2: �
 cargo run -p kestreld --example exact_copy             # Days 17–20 slice 3: §7.2.1 trigger → §7.3 W=16 chain → multi-slot bursts
 cargo run -p kestreld --example window_pick            # Days 17–20 slice 4: §7.4 pick table → the live controller steering the window
 cargo run -p kestreld --example mtp_draft              # Days 17–20 slice 5: §7.2 source-2 MTP chain → the pick's d_mtp + the §7.4 prune
+cargo run -p kestreld --example mtp_tail               # Days 17–20 device half: §7.2 source-2 CB_B tail → per-pass dispatch shape + the oracle↔chain contract
 ```
 
 ## Layout notes
