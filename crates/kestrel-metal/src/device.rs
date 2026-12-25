@@ -692,6 +692,65 @@ mod imp {
             unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n) };
             out
         }
+
+        /// Copy `n` u32s out of a buffer at `offset` bytes (the §7.2
+        /// device verifier's per-slot table reads — the 32 MiB n-gram
+        /// table is compared one probe chain at a time).
+        ///
+        /// # Panics
+        /// Panics if `offset + 4·n` exceeds the buffer length (caller
+        /// contract, like slice indexing).
+        #[must_use]
+        pub fn read_u32s_at(&self, buf: &GpuBuffer, offset: usize, n: usize) -> Vec<u32> {
+            let len = buf.length();
+            assert!(
+                offset.saturating_add(n * 4) <= len,
+                "read {} u32 at offset {} from {} B buffer",
+                n,
+                offset,
+                len
+            );
+            let mut out = vec![0u32; n];
+            let src = buf
+                .contents()
+                .as_ptr()
+                .cast::<u8>()
+                .add(offset)
+                .cast::<u32>();
+            // SAFETY: offset + n u32s are inside the buffer (checked).
+            unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n) };
+            out
+        }
+
+        /// Write `bytes` at `offset` into a buffer (shared storage, no
+        /// encode — the §7.2 n-gram history grows one committed token at
+        /// a time, so each iteration stages only the tail token).
+        ///
+        /// # Panics
+        /// Panics if `offset + bytes.len()` exceeds the buffer length
+        /// (caller contract, like slice indexing).
+        pub fn write_buffer_bytes_at(&self, buf: &GpuBuffer, offset: usize, bytes: &[u8]) {
+            let len = buf.length();
+            assert!(
+                offset.saturating_add(bytes.len()) <= len,
+                "write {} B at offset {} into {} B buffer",
+                bytes.len(),
+                offset,
+                len
+            );
+            if bytes.is_empty() {
+                return;
+            }
+            // SAFETY: contents() yields at least `offset + bytes.len()`
+            // writable bytes (checked above); the regions do not overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    buf.contents().cast::<u8>().as_ptr().add(offset),
+                    bytes.len(),
+                );
+            }
+        }
     }
 }
 
