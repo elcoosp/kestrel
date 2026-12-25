@@ -5,8 +5,11 @@
 //! driving the real hybrid forward (`kestrel_core::forward`). Shared
 //! memory is one mapping with six logical sub-regions (§2.3).
 
+pub mod engram;
+pub mod governor;
 pub mod server;
 
+pub use governor::{Governor, GovernorLimits, GovernorSources, PressureLevel};
 pub use server::{DEFAULT_WEIGHTS_SEED, Daemon, DaemonConfigFile};
 
 /// Constants for SHM ring configuration per §2.3.
