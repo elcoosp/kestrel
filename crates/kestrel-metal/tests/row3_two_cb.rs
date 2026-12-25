@@ -161,9 +161,10 @@ fn row3_frame_layout_embeds_sort_params() {
         ngram_pos: 0,
         ngram_hist_len: 0,
         mtp_depth: 0,
+        mask_armed: 0,
     };
     let bytes = frame.as_bytes();
-    assert_eq!(bytes.len(), 80, "frame is 80 B (five 16 B lines)");
+    assert_eq!(bytes.len(), 96, "frame is 96 B (six 16 B lines)");
     let p = SortParams::from_frame(&bytes);
     assert_eq!(p.w, 1);
     assert_eq!(p.topk, 2);
@@ -199,7 +200,7 @@ fn row3_frame_layout_embeds_embed_params() {
         },
     );
     let bytes = frame.as_bytes();
-    assert_eq!(bytes.len(), 80, "frame is 80 B (five 16 B lines)");
+    assert_eq!(bytes.len(), 96, "frame is 96 B (six 16 B lines)");
     // The embed window decodes at offset 36; the sort window at 4 —
     // both out of the SAME frame image.
     let embed = EmbedParams::from_frame(&bytes);
