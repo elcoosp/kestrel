@@ -237,7 +237,7 @@ pub fn layer0_sizes(geom: &GraphGeom) -> Layer0Sizes {
     let n = geom.nodes;
     let f = |elems: usize| elems * 4;
     Layer0Sizes {
-        arg: 80,
+        arg: 96,
         token: f(n),
         embed_table: f(geom.vocab * geom.d_model),
         embed_out: f(n * geom.d_model),
@@ -527,6 +527,15 @@ pub struct StackSizes {
     pub logits: usize,
     /// The head norm's output scratch (`nodes × d_model`).
     pub normed_head: usize,
+    /// §9 mask row (`vocab` bits — one 74 KB-class row, the grammar
+    /// allowed-set the masked head/sampler read per iteration).
+    pub mask_row: usize,
+    /// §9 argmax pass-1 partials: one max per 256-token chunk (f32).
+    pub argmax_max: usize,
+    /// §9 argmax pass-1 partials: one row index per chunk (u32).
+    pub argmax_idx: usize,
+    /// §9 argmax slot: the reduced first-strict-maximum row (u32).
+    pub argmax_out: usize,
     /// §6.3 engram staging: gathered rows (`R × d_model` f32) the `CB_B`
     /// prologue reads.
     pub engram_table: usize,
@@ -540,6 +549,12 @@ pub struct StackSizes {
     pub qsa_layer: QsaLayerSizes,
 }
 
+/// §9 masked-row argmax chunking: the pass-1 kernel scans
+/// [`HEAD_ARGMAX_CHUNK`]-token chunks (one thread per chunk), pass 2
+/// combines the partials — the chunk count is baked geometry (§5.1, the
+/// ICB never re-encodes).
+pub const HEAD_ARGMAX_CHUNK: usize = 256;
+
 /// Byte sizes of every decode-stack buffer for `geom` (4 bytes per f32,
 /// 1 byte per Q8 slot element).
 #[must_use]
@@ -549,8 +564,10 @@ pub fn stack_sizes(geom: &StackGeom) -> StackSizes {
     let kv_half = g.qsa_kv_half();
     let groups = g.qsa_kv_groups();
     let npages = g.qsa_npages_max();
+    // §9 argmax chunking: 256-token chunks, one partial per chunk.
+    let chunks = g.vocab.div_ceil(HEAD_ARGMAX_CHUNK);
     StackSizes {
-        arg: 80,
+        arg: 96,
         token: f(g.nodes),
         embed_table: f(g.vocab * g.d_model),
         embed_out: f(g.nodes * g.d_model),
@@ -559,6 +576,10 @@ pub fn stack_sizes(geom: &StackGeom) -> StackSizes {
         lm_head: f(g.vocab * g.d_model),
         logits: f(g.vocab),
         normed_head: f(g.nodes * g.d_model),
+        mask_row: g.vocab.div_ceil(64) * 8,
+        argmax_max: chunks * 4,
+        argmax_idx: chunks * 4,
+        argmax_out: 4,
         engram_table: f(g.engram_r * g.d_model),
         engram_hashes: f(g.engram_r),
         engram_scales: f(g.engram_r),
@@ -698,6 +719,19 @@ pub struct StackBuffers {
     pub lm_head: crate::GpuBuffer,
     pub logits: crate::GpuBuffer,
     pub normed_head: crate::GpuBuffer,
+    /// §9 mask row: the grammar allowed-set the masked head and fused
+    /// sampler read per iteration (the daemon stages the active DFA
+    /// state's row; zeroed = unconstrained, every bit set is required
+    /// for a full row anyway).
+    pub mask_row: crate::GpuBuffer,
+    /// §9 argmax pass-1 partials: per-chunk max (f32) and row index
+    /// (u32), reduced by pass 2 into [`StackBuffers::argmax_out`].
+    pub argmax_max: crate::GpuBuffer,
+    pub argmax_idx: crate::GpuBuffer,
+    /// §9 argmax slot: the reduced first-strict-maximum row id (u32) —
+    /// the device counterpart the per-iteration verify checks against
+    /// the host sampler.
+    pub argmax_out: crate::GpuBuffer,
     /// §6.3 engram staging: the gap-thread gather's rows (`engram_fuse`
     /// table), slot indices and gains — zero-staged when the iteration
     /// gathers nothing (the fuse is then a no-op: rounds read 0 rows).
@@ -829,6 +863,10 @@ impl StackBuffers {
             lm_head: vec![0u8; s.lm_head],
             logits: vec![0u8; s.logits],
             normed_head: vec![0u8; s.normed_head],
+            mask_row: vec![0u8; s.mask_row],
+            argmax_max: vec![0u8; s.argmax_max],
+            argmax_idx: vec![0u8; s.argmax_idx],
+            argmax_out: vec![0u8; s.argmax_out],
             engram_table: vec![0u8; s.engram_table],
             engram_hashes: vec![0u8; s.engram_hashes],
             engram_scales: vec![0u8; s.engram_scales],
@@ -869,6 +907,23 @@ fn mat_params(rows: usize, cols: usize) -> Vec<u8> {
 /// `VecParams{n}` — elementwise-kernel width (rmsnorm/sigmoid/residual).
 fn vec_params(n: usize) -> Vec<u8> {
     u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes().to_vec()
+}
+
+/// `HeadMatStatic{rows, cols}` — the §5.6 head pair's GEMV geometry.
+fn head_mat_params(rows: usize, cols: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8);
+    b.extend_from_slice(&u32::try_from(rows).unwrap_or(u32::MAX).to_le_bytes());
+    b.extend_from_slice(&u32::try_from(cols).unwrap_or(u32::MAX).to_le_bytes());
+    b
+}
+
+/// `HeadArgStatic{n, chunks}` — the §9 masked-row argmax pair's
+/// reduction geometry (chunk width [`HEAD_ARGMAX_CHUNK`]).
+fn head_arg_params(n: usize, chunks: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8);
+    b.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+    b.extend_from_slice(&u32::try_from(chunks).unwrap_or(u32::MAX).to_le_bytes());
+    b
 }
 
 /// `MoeParams{d, inter, topk}` — the expert-compute geometry.
@@ -1838,9 +1893,32 @@ pub fn build_decode_stack_graph(
             cb_b.extend(expert_block(g, &lb.expert(), true));
         }
     }
-    // §5.6 head: final RMSNorm over the post-stack stream, then the
-    // `lm_head` GEMV into the logits buffer (the Frame's `logits_slot`
-    // names the §2.3 region slot once the tree-window slice wires it).
+    // §5.6 head + §9 fused sampler (Days 21–23): the head tail closes
+    // `CB_B` — see [`head_tail_commands`].
+    cb_b.extend(head_tail_commands(b, g));
+    (cb_a, cb_b)
+}
+
+/// The §5.6 head tail (Days 21–23) every decode-stack `CB_B` closes
+/// with: final `RMSNorm` over the post-stack stream, then the head pair +
+/// fused sampler. `lm_head_full` runs the full distribution (free-text
+/// spans); `lm_head_masked` computes logits only for the grammar
+/// allowed-set's rows — the §9 mask bit gates every weight-row read,
+/// kilobytes instead of ≈190 MB. The pair is mutually exclusive by the
+/// Frame's head window (offset 80: armed = masked, unarmed = full), so
+/// the two dispatches share one ICB segment — exactly one of them
+/// writes the logits buffer. `sample_mask` applies the §9 fused bitmask
+/// AND behind a §5.1 barrier (disallowed → -inf, coherent under both
+/// arms), then the `sample_argmax_part`/`sample_argmax_final` pair
+/// reduces the post-mask logits to the §9 masked-row argmax (first
+/// strict maximum) into the argmax slot.
+///
+/// The builder is pure over the buffer handles, so the structure tests
+/// run on every host against the exact command list the macOS daemon
+/// encodes; the device test pins the kernels the commands encode.
+#[must_use]
+pub fn head_tail_commands(b: &StackBuffers, g: &GraphGeom) -> Vec<IndirectCommand> {
+    let head_window = crate::two_cb::HeadWindow::FRAME_OFFSET;
     let mut cmd = IndirectCommand::new(
         "rmsnorm",
         vec![b.x.clone(), b.final_norm.clone(), b.normed_head.clone()],
@@ -1849,17 +1927,75 @@ pub fn build_decode_stack_graph(
         32,
     );
     cmd.barrier_before = true;
-    cb_b.push(cmd);
-    let mut cmd = IndirectCommand::new(
-        "dense_gemv",
-        vec![b.lm_head.clone(), b.normed_head.clone(), b.logits.clone()],
-        mat_params(g.vocab, g.d_model),
+    let mut cmds = vec![cmd];
+    cmds.push(IndirectCommand::with_arg_offset(
+        "lm_head_full",
+        vec![
+            b.lm_head.clone(),
+            b.normed_head.clone(),
+            b.logits.clone(),
+            b.arg.clone(),
+        ],
+        head_window,
+        head_mat_params(g.vocab, g.d_model),
         g.nodes * g.vocab,
         32,
-    );
-    cmd.barrier_before = true;
-    cb_b.push(cmd);
-    (cb_a, cb_b)
+        false,
+    ));
+    cmds.push(IndirectCommand::with_arg_offset(
+        "lm_head_masked",
+        vec![
+            b.lm_head.clone(),
+            b.normed_head.clone(),
+            b.logits.clone(),
+            b.mask_row.clone(),
+            b.arg.clone(),
+        ],
+        head_window,
+        head_mat_params(g.vocab, g.d_model),
+        g.nodes * g.vocab,
+        32,
+        false,
+    ));
+    cmds.push(IndirectCommand::with_arg_offset(
+        "sample_mask",
+        vec![b.logits.clone(), b.mask_row.clone(), b.arg.clone()],
+        head_window,
+        vec_params(g.vocab),
+        g.vocab,
+        32,
+        true,
+    ));
+    let chunks = g.vocab.div_ceil(HEAD_ARGMAX_CHUNK);
+    cmds.push(IndirectCommand::with_arg_offset(
+        "sample_argmax_part",
+        vec![
+            b.logits.clone(),
+            b.argmax_max.clone(),
+            b.argmax_idx.clone(),
+            b.arg.clone(),
+        ],
+        head_window,
+        head_arg_params(g.vocab, chunks),
+        chunks,
+        32,
+        true,
+    ));
+    cmds.push(IndirectCommand::with_arg_offset(
+        "sample_argmax_final",
+        vec![
+            b.argmax_max.clone(),
+            b.argmax_idx.clone(),
+            b.argmax_out.clone(),
+            b.arg.clone(),
+        ],
+        head_window,
+        head_arg_params(g.vocab, chunks),
+        1,
+        32,
+        true,
+    ));
+    cmds
 }
 
 /// The §7.2 `CB_B` tail (Days 17–20 slice 1): `ngram_insert` — the
@@ -2546,6 +2682,10 @@ pub fn alloc_stack_buffers(
         lm_head,
         logits: zbuf(s.logits)?,
         normed_head: zbuf(s.normed_head)?,
+        mask_row: zbuf(s.mask_row)?,
+        argmax_max: zbuf(s.argmax_max)?,
+        argmax_idx: zbuf(s.argmax_idx)?,
+        argmax_out: zbuf(s.argmax_out)?,
         engram_table: zbuf(s.engram_table)?,
         engram_hashes: zbuf(s.engram_hashes)?,
         engram_scales: zbuf(s.engram_scales)?,
@@ -2582,6 +2722,7 @@ pub fn stage_stack_iteration(
     selections: &[Vec<(u32, f32)>],
     kv: &crate::cpu_ref::DecodeKv,
     engram: Option<&crate::cpu_ref::StackEngram>,
+    mask: Option<&[u64]>,
 ) -> Result<(), String> {
     let g = &geom.graph;
     if usize::try_from(token).is_ok_and(|t| t >= g.vocab) {
@@ -2641,6 +2782,28 @@ pub fn stage_stack_iteration(
             let sizes = stack_sizes(geom);
             rt.write_buffer_bytes(&bufs.engram_hashes, &vec![0u8; sizes.engram_hashes]);
             rt.write_buffer_bytes(&bufs.engram_scales, &vec![0u8; sizes.engram_scales]);
+        }
+    }
+    // §9 mask row (Days 21–23): the grammar allowed-set the masked head
+    // and fused sampler read. `None` stages a zeroed row and the Frame's
+    // head window stays unarmed — the full head's distribution, the
+    // sampler predicated off. `Some(row)` stages the bitset words
+    // (little-endian, the `ulong` reads) and the caller arms the window.
+    match mask {
+        Some(row) => {
+            if row.len() != g.vocab.div_ceil(64) {
+                return Err(format!(
+                    "stack staging: {} mask words for {} vocab bits",
+                    row.len(),
+                    g.vocab
+                ));
+            }
+            let bytes: Vec<u8> = row.iter().flat_map(|w| w.to_le_bytes()).collect();
+            rt.write_buffer_bytes(&bufs.mask_row, &bytes);
+        }
+        None => {
+            let sizes = stack_sizes(geom);
+            rt.write_buffer_bytes(&bufs.mask_row, &vec![0u8; sizes.mask_row]);
         }
     }
     let mut gdn_ordinal = 0usize;
@@ -2868,6 +3031,7 @@ pub fn verify_stack_outputs(
     selections: &[Vec<(u32, f32)>],
     kv: &crate::cpu_ref::DecodeKv,
     engram: Option<&crate::cpu_ref::StackEngram>,
+    mask: Option<&[u64]>,
 ) -> Result<Vec<u32>, String> {
     let geom = StackGeom::from_config(config)?;
     let g = &geom.graph;
@@ -2903,9 +3067,12 @@ pub fn verify_stack_outputs(
         };
         uniques.push(unique);
     }
-    // 10: the post-stack residual stream and the §5.6 head logits (the
-    // stream accumulates every layer's residual; 1e-2 is the widened
-    // row-2 relative convention).
+    // 10: the post-stack residual stream and the §5.6 head + fused
+    // sampler (Days 21–23). Armed, the masked head wrote the allowed
+    // rows and `sample_mask` -inf'd the disallowed ones, so the logits
+    // buffer is the oracle's post-mask distribution; unarmed it is the
+    // raw full-head rows. The §9 argmax slot must be the post-mask
+    // distribution's first strict maximum either way.
     let last = oracle.layers.last().ok_or("two-cb stack: no layers")?;
     let check = |stage: &str, gpu: &[f32], want: &[f32], tol: f64| -> Result<(), String> {
         if gpu.len() != want.len() {
@@ -2931,12 +3098,44 @@ pub fn verify_stack_outputs(
         last.post_moe(),
         1e-2,
     )?;
-    check(
-        "head logits",
-        &rt.read_f32s(&bufs.logits, g.vocab),
-        &oracle.logits,
-        1e-2,
-    )?;
+    let want_logits = match mask {
+        Some(row) => {
+            let mut want = oracle.logits.clone();
+            crate::cpu_ref::apply_mask_row_cpu(&mut want, row);
+            want
+        }
+        None => oracle.logits.clone(),
+    };
+    let gpu_logits = rt.read_f32s(&bufs.logits, g.vocab);
+    for (i, (&gv, &w)) in gpu_logits.iter().zip(&want_logits).enumerate() {
+        // Masked-out entries are exactly -inf on both sides (the
+        // sampler's §9 semantics, bitwise) — a `stage_close` compare
+        // would NaN out on `-inf − -inf`.
+        if gv.is_infinite() || w.is_infinite() {
+            if gv.to_bits() != w.to_bits() {
+                return Err(format!(
+                    "two-cb head logits masked-entry mismatch at {i}: gpu {gv} vs cpu {w}"
+                ));
+            }
+            continue;
+        }
+        if !stage_close(gv, w, 1e-2) {
+            return Err(format!(
+                "two-cb head logits mismatch at {i}: gpu {gv} vs cpu {w}"
+            ));
+        }
+    }
+    let got = rt
+        .read_u32s(&bufs.argmax_out, 1)
+        .first()
+        .copied()
+        .ok_or("two-cb stack: no argmax slot")?;
+    let want = crate::cpu_ref::sample_argmax_cpu(&want_logits);
+    if got != want {
+        return Err(format!(
+            "two-cb head sampler argmax mismatch: gpu {got} vs cpu {want}"
+        ));
+    }
     Ok(uniques)
 }
 
