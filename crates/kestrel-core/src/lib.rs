@@ -13,25 +13,29 @@ pub mod controller;
 pub mod forward;
 pub mod gdn;
 pub mod kv;
+pub mod mtp;
 pub mod persist;
 pub mod tree;
 
 pub use config::{ConfigError, ModelConfig};
 pub use controller::{
-    D12Decision, ExpertMajorGroups, RhoReport, TrafficModel, WindowInputs, WindowMode, WindowPick,
-    d12_decision, e_committed, estimate_rho, expected_unique_experts, measure_trace, pick_window,
-    route_select_sort, union_multiplier, w_cap_decision,
+    D12Decision, ExpertMajorGroups, NodeAcceptance, PruneInputs, RhoReport, TrafficModel,
+    WindowInputs, WindowMode, WindowPick, d12_decision, e_committed, estimate_rho,
+    expected_unique_experts, leaf_admitted, measure_trace, pick_window, route_select_sort,
+    union_multiplier, w_cap_decision,
 };
 pub use forward::{
     AttnWeights, ForwardCapture, ForwardError, ForwardState, GdnLayerWeights, LayerWeights, Matrix,
-    MoEWeights, ModelWeights, QsaLayerWeights, RoutingEvent, RoutingTraceRecorder, rmsnorm,
+    MoEWeights, ModelWeights, MtpWeights, QsaLayerWeights, RoutingEvent, RoutingTraceRecorder,
+    rmsnorm,
 };
 pub use gdn::{DeferredGdn, GdnGeom, GdnInput, delta_rule_step, prefill_chunk};
 pub use kv::{KvPageBytes, PagedKv, QsaLayerKv, dequantize_q8a32, quantize_q8a32};
+pub use mtp::{MtpStepper, mtp_chain};
 pub use persist::{LoadedSnapshot, PersistError, load_snapshot, save_snapshot, snapshot_key};
 pub use tree::{
-    Decision, DraftNode, DraftTree, EXACT_COPY_ALPHA_GATE, EXACT_COPY_W, NgramAlpha, TREE_W_MAX,
-    TreeVerifier, TreeVerifyOutput, exact_copy_chain, masked_argmax,
+    Decision, DraftNode, DraftTree, EXACT_COPY_ALPHA_GATE, EXACT_COPY_W, NodeSource, SourceAlpha,
+    TREE_W_MAX, TreeVerifier, TreeVerifyOutput, exact_copy_chain, masked_argmax,
 };
 
 /// Reference to pending replay state for GDN rollback (§8.3).
