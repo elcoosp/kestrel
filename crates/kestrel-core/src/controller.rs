@@ -127,6 +127,30 @@ pub fn w_cap_decision(rho: f32) -> usize {
     if rho < 0.35 { 4 } else { 8 }
 }
 
+/// The full D12 decision (§12 Days 9–12 exit gate): "`ρ<0.2` → cap
+/// `W_max=4` and weight MTP more; `ρ≥0.35` → proceed as modeled".
+/// `w_cap` follows [`w_cap_decision`] (the low-ρ and middle bands both
+/// keep the conservative cap of 4); `weight_mtp` adds the plan's MTP
+/// weighting inside the `ρ < 0.2` band — the MTP chain itself is the
+/// Days 17–20 row's MTP slice, so the flag is the decision's output,
+/// not a drafting behavior.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct D12Decision {
+    /// `W_max` cap (4 conservative / middle, 8 as modeled).
+    pub w_cap: usize,
+    /// `ρ < 0.2`: weight the MTP draft source more (§12 decision band).
+    pub weight_mtp: bool,
+}
+
+/// Measure the D12 decision from a measured `rho` (§12 Days 9–12).
+#[must_use]
+pub fn d12_decision(rho: f32) -> D12Decision {
+    D12Decision {
+        w_cap: w_cap_decision(rho),
+        weight_mtp: rho < 0.2,
+    }
+}
+
 /// What one trace measurement produced (§12 Days 9–12 outputs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RhoReport {
@@ -195,5 +219,29 @@ pub fn measure_trace(
         rho_mean,
         m_est,
         w_cap: w_cap_decision(rho_mean),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The §12 Days 9–12 decision bands: "ρ<0.2 → cap `W_max=4` and
+    /// weight MTP more; ρ≥0.35 → proceed as modeled" — the middle band
+    /// keeps the conservative cap without the MTP weighting.
+    #[test]
+    fn d12_bands_cap_and_weight_mtp() {
+        let low = d12_decision(0.1);
+        assert_eq!(low.w_cap, 4, "low ρ keeps the conservative cap");
+        assert!(low.weight_mtp, "low ρ weights MTP more");
+        let mid = d12_decision(0.3);
+        assert_eq!(mid.w_cap, 4, "the middle band keeps the conservative cap");
+        assert!(!mid.weight_mtp, "only the ρ<0.2 band weights MTP");
+        let high = d12_decision(0.4);
+        assert_eq!(high.w_cap, 8, "ρ≥0.35 proceeds as modeled");
+        assert!(!high.weight_mtp);
+        let edge = d12_decision(0.2);
+        assert_eq!(edge.w_cap, 4);
+        assert!(!edge.weight_mtp, "the band is ρ<0.2, not ≤");
     }
 }
