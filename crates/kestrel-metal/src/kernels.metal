@@ -697,9 +697,13 @@ inline void ngram_probe_insert(device ulong* table, uint key, uint pos, uint mas
     }
 }
 
-// §7.2 (b): the committed token's 3-gram and 2-gram land at the accept
-// seam — `w.pos` is the committed token's history index and `w.hist_len`
-// the committed history length (the Frame's n-gram window).
+// §7.2 (b): the committed token's 3-gram, 2-gram and 4-gram land at the
+// accept seam — `w.pos` is the committed token's history index and
+// `w.hist_len` the committed history length (the Frame's n-gram window).
+// The 4-gram entries (§7.2 "last 3 or 4 committed tokens") feed the
+// §7.2.1 exact-copy matcher's host oracle; the insert order (3, 2, 4)
+// matches `cpu_ref::ngram_insert_cpu` so the device mirror stays
+// bitwise the host table.
 kernel void ngram_insert(device ulong* table [[buffer(0)]],
                          device const uint* history [[buffer(1)]],
                          constant NgramWindow& w [[buffer(2)]],
@@ -710,11 +714,15 @@ kernel void ngram_insert(device ulong* table [[buffer(0)]],
     uint key2 = ngram_hash(history + (w.pos - 1u), 2u);
     ngram_probe_insert(table, key3, w.pos, s.mask);
     ngram_probe_insert(table, key2, w.pos, s.mask);
+    if (w.pos >= 3u) {
+        uint key4 = ngram_hash(history + (w.pos - 3u), 4u);
+        ngram_probe_insert(table, key4, w.pos, s.mask);
+    }
 }
 
-// §7.2 (a): the prefill span's 3-grams/2-grams, inserted by one thread
-// walking `[w.pos, w.hist_len)` in position order (the bulk kernel's
-// sequential contract — bitwise the host bulk oracle).
+// §7.2 (a): the prefill span's 3-grams/2-grams/4-grams, inserted by one
+// thread walking `[w.pos, w.hist_len)` in position order (the bulk
+// kernel's sequential contract — bitwise the host bulk oracle).
 kernel void ngram_bulk_insert(device const uint* history [[buffer(0)]],
                               device ulong* table [[buffer(1)]],
                               constant NgramWindow& w [[buffer(2)]],
@@ -727,15 +735,27 @@ kernel void ngram_bulk_insert(device const uint* history [[buffer(0)]],
         uint key2 = ngram_hash(history + (pos - 1u), 2u);
         ngram_probe_insert(table, key3, pos, s.mask);
         ngram_probe_insert(table, key2, pos, s.mask);
+        if (pos >= 3u) {
+            uint key4 = ngram_hash(history + (pos - 3u), 4u);
+            ngram_probe_insert(table, key4, pos, s.mask);
+        }
     }
 }
 
 // Copy the committed continuations of one key's probe chain into `out`
 // (≤ 6 tokens; the just-inserted match at the history's end has none).
+// A chain entry only counts when its indexed n-gram tokens actually
+// equal the query (`history[m+1-q_n..=m] == history[q_start..q_start+q_n]`):
+// the mixed-width table parks 2-, 3- and 4-gram keys in one space, so
+// the hash alone never decides a match — the tokens do (the
+// `ngram_copy_continuations` oracle's check, needed for the key4
+// entries to coexist with the standard draft's exactness).
 inline uint ngram_copy_chain(device const ulong* table,
                              device const uint* history,
                              device uint* out,
                              uint key,
+                             uint q_start,
+                             uint q_n,
                              uint hist_len,
                              uint mask) {
     uint count = 0u;
@@ -747,14 +767,22 @@ inline uint ngram_copy_chain(device const ulong* table,
         if ((uint)(entry >> 32) == key) {
             uint m = (uint)(entry & 0xFFFFFFFFul);
             m = (m == 0u) ? 0u : m - 1u;
-            uint start = m + 1u;
-            if (start < hist_len) {
-                uint take = min(6u - count, hist_len - start);
-                for (uint k = 0u; k < take; ++k) {
-                    out[count + k] = history[start + k];
+            if (m + 1u >= q_n) {
+                bool same = true;
+                for (uint k = 0u; k < q_n; ++k) {
+                    same = same && (history[m + 1u - q_n + k] == history[q_start + k]);
                 }
-                count += take;
-                if (count == 6u) break;
+                if (same) {
+                    uint start = m + 1u;
+                    if (start < hist_len) {
+                        uint take = min(6u - count, hist_len - start);
+                        for (uint k = 0u; k < take; ++k) {
+                            out[count + k] = history[start + k];
+                        }
+                        count += take;
+                        if (count == 6u) break;
+                    }
+                }
             }
         }
         slot = (slot + 1u) & mask;
@@ -780,11 +808,13 @@ kernel void ngram_draft(device const ulong* table [[buffer(0)]],
     if (w.pos >= 2u) {
         count = ngram_copy_chain(table, history, out,
                                  ngram_hash(history + (w.pos - 2u), 3u),
+                                 w.pos - 2u, 3u,
                                  w.hist_len, s.mask);
     }
     if (count == 0u && w.pos >= 1u) {
         count = ngram_copy_chain(table, history, out,
                                  ngram_hash(history + (w.pos - 1u), 2u),
+                                 w.pos - 1u, 2u,
                                  w.hist_len, s.mask);
     }
     out[6] = count;
