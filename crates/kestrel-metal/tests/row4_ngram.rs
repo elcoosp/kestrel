@@ -311,3 +311,106 @@ mod device {
         assert_eq!(gpu_draft, ngram_draft_cpu(&oracle, &full_history, pos));
     }
 }
+
+// ---------- §7.2.1 long-span ExactCopy mode (Days 17–20 slice 3) ----------
+
+use kestrel_core::tree::EXACT_COPY_W;
+use kestrel_metal::cpu_ref::{ExactCopyMatch, exact_copy_cpu};
+
+/// The §7.2 key layout now spans the "last 3 or 4 committed tokens":
+/// every insert also lands the 4-gram key, so the exact-copy matcher can
+/// find its unique prior occurrence.
+#[test]
+fn ngram_insert_indexes_the_4gram_key() {
+    let history = repeated_span();
+    let mut table = vec![0u64; 1024];
+    for pos in 2..history.len() {
+        ngram_insert_cpu(&mut table, &history, pos).expect("insert");
+    }
+    let key4 = ngram_hash_cpu(&[15, 16, 17, 11]);
+    let chain = ngram_chain_cpu(&table, key4);
+    assert_eq!(chain, vec![7], "the 4-gram ending at position 7 is indexed");
+    for pos in &chain {
+        assert_eq!(&history[*pos - 3..=*pos], &[15, 16, 17, 11]);
+    }
+}
+
+/// The §7.2.1 trigger's happy path: the last 4 committed tokens repeat a
+/// unique prior occurrence, and the matcher returns it with the
+/// verbatim continuations — the tokens `tree_build` lays out as the
+/// §7.3 linear chain.
+#[test]
+fn exact_copy_matches_a_unique_prior_4gram() {
+    // File span 1..=40, then the replay re-enters at (37, 38, 39, 40):
+    // the last-4 of the history is unique to the span occurrence, whose
+    // continuations are exactly the replayed tail.
+    let mut history: Vec<u32> = (1..=40).collect();
+    history.extend_from_slice(&[37, 38, 39, 40]);
+    let mut table = vec![0u64; 1024];
+    ngram_bulk_insert_cpu(&mut table, &history, 0, history.len()).expect("bulk");
+    let pos = history.len() - 1;
+    let m = exact_copy_cpu(&table, &history, pos).expect("unique prior 4-gram");
+    assert_eq!(
+        m,
+        ExactCopyMatch {
+            source_pos: 39,
+            continuations: vec![37, 38, 39, 40],
+        }
+    );
+}
+
+/// The §7.2.1 window cap: the match's continuations truncate at
+/// [`EXACT_COPY_W`] − 1 (the tokens the §7.3 `W = 16` window drafts
+/// under the root), never more.
+#[test]
+fn exact_copy_caps_continuations_at_the_w16_window() {
+    // (37, 38, 39, 40) occurs once (position 39) followed by 16
+    // committed tokens (41..=56), then the history re-enters with the
+    // same 4-gram: the matcher offers the first 15 continuations only.
+    let mut history: Vec<u32> = (1..=36).collect();
+    history.extend_from_slice(&[37, 38, 39, 40]);
+    history.extend(41..=56u32);
+    history.extend_from_slice(&[37, 38, 39, 40]);
+    let mut table = vec![0u64; 1024];
+    ngram_bulk_insert_cpu(&mut table, &history, 0, history.len()).expect("bulk");
+    let pos = history.len() - 1;
+    let m = exact_copy_cpu(&table, &history, pos).expect("unique prior 4-gram");
+    assert_eq!(m.source_pos, 39);
+    assert_eq!(m.continuations.len(), EXACT_COPY_W - 1);
+    assert_eq!(m.continuations, (41..=55).collect::<Vec<u32>>());
+}
+
+/// Uniqueness precondition: a second prior occurrence of the 4-gram —
+/// the plan's "a unique 4-gram match" — means no exact-copy match; the
+/// standard-mode draft still serves those histories.
+#[test]
+fn exact_copy_rejects_an_ambiguous_4gram() {
+    // (37, 38, 39, 40) occurs at positions 3 (prefix) and 43 (span end)
+    // before the query at the tail.
+    let mut history: Vec<u32> = vec![37, 38, 39, 40];
+    history.extend(1..=36);
+    history.extend_from_slice(&[37, 38, 39, 40]);
+    history.extend_from_slice(&[37, 38, 39, 40]);
+    let mut table = vec![0u64; 1024];
+    ngram_bulk_insert_cpu(&mut table, &history, 0, history.len()).expect("bulk");
+    assert!(exact_copy_cpu(&table, &history, history.len() - 1).is_none());
+}
+
+/// No prior occurrence, no match: the query's own just-inserted entry
+/// never counts (its continuations are the tokens being drafted), and
+/// the just-appended tail's 4-grams have no committed continuations
+/// either way.
+#[test]
+fn exact_copy_needs_a_strictly_earlier_occurrence() {
+    // repeated_span's last-4 (17, 11, 12, 13) occurs only at the query
+    // position itself.
+    let history = repeated_span();
+    let mut table = vec![0u64; 1024];
+    ngram_bulk_insert_cpu(&mut table, &history, 0, history.len()).expect("bulk");
+    assert!(exact_copy_cpu(&table, &history, history.len() - 1).is_none());
+    // Short histories have no 4-gram to match.
+    let short = vec![1, 2, 3];
+    let mut t2 = vec![0u64; 1024];
+    ngram_bulk_insert_cpu(&mut t2, &short, 0, short.len()).expect("bulk");
+    assert!(exact_copy_cpu(&t2, &short, 2).is_none());
+}
