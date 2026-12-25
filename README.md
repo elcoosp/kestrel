@@ -54,6 +54,19 @@ scope limits instead of silent stubs:
   chain, so restore-after-restart replays the chain through the real
   forward and resumes the exact state; KV page contents are still not
   persisted (the §8.5 page-copy restore is the Days 24–26 row).
+- The §12 Days 13–16 **Engram tier** lands end-to-end: `fcntl(F_RDADVISE)`
+  range prefetch (macOS) with the `MADV_WILLNEED` fallback and the
+  `mincore`/`MADV_DONTNEED` hot-set mechanics in `kestrel-convert`; the
+  §3.1 governor in `kestreld` (real pressure sources — Jetsam level on
+  macOS, PSI/`meminfo` on Linux — thermal EMA with hysteresis, context
+  admission, checkpoint-ring trim, hot-set evictions); the §6.2 gather
+  (salted keys → real row prefetch → Q6A256 dequant → the §2.3
+  `engram_stage` region) and the §6.3 `engram_fuse` CB_B prologue in the
+  two-CB loop, bitwise pinned against the CPU oracle. The row's exit
+  gates are pinned by benches: ring publish p99 ≈0.06 µs (gate <50 µs),
+  engram gather p99 ≈15 µs (gate <300 µs); the 10 h soak stays an
+  operational run on Apple hardware (`kestrel-bench` RSS/TTFT harnesses
+  report the quantities).
 
 | Crate | Contents | Status |
 |---|---|---|
@@ -62,9 +75,9 @@ scope limits instead of silent stubs:
 | `kestrel-tokenizer` | Lexical tokenizer + BPE (`vocab.json`/`merges.txt` loader, u32 ids) | Implemented |
 | `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v2 persistence, dense+sparse rollback | Implemented |
 | `kestrel-sdk` | Client API (open/append/generate/grammar/pin/fork/rewind/checkpoint) + C ABI | Implemented |
-| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, §5.4 `gdn_recurrence`, §5.5 `qkv_rope_append`/`qsa_block_select`/`qsa_select_pages`/`flash_decode_sparse`/`fd_reduce_oproj`, §5.3 `route_select_sort` + expert compute, plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle with the decode-stack graph (`graph`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows incl. the QSA window at offset 48, `MTLSharedEvent` wait/signal) covering the full **hybrid** layer stack + §5.6 head, CPU references incl. the layer-0, GDN-stack and hybrid-stack forward mirrors | Implemented |
-| `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
-| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads, real hybrid forward generation, §6 two-CB decode loop per committed token driving the full hybrid decode stack (GDN + §5.5 QSA blocks) + head inside the static ICBs (macOS; fail-open to CPU elsewhere or on any GPU failure) | Implemented |
+| `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, §5.4 `gdn_recurrence`, §5.5 `qkv_rope_append`/`qsa_block_select`/`qsa_select_pages`/`flash_decode_sparse`/`fd_reduce_oproj`, §5.3 `route_select_sort` + expert compute, plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle with the decode-stack graph (`graph`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows incl. the QSA window at offset 48, `MTLSharedEvent` wait/signal) covering the full **hybrid** layer stack + §5.6 head, CPU references incl. the layer-0, GDN-stack and hybrid-stack forward mirrors, the §6.3 `engram_fuse` CB_B prologue (staged rows bitwise the oracle) | Implemented |
+| `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) with §4.3 Engram-tier mechanics: `F_RDADVISE`/`MADV_WILLNEED` row prefetch, per-row Q6A256 dequant, `mincore` sampling + `MADV_DONTNEED` hot-set eviction | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
+| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads (T4 polls the §3.1 governor every 5 s), real hybrid forward generation, §6 two-CB decode loop per committed token driving the full hybrid decode stack (GDN + §5.5 QSA blocks) + head + the §6.3 `engram_fuse` prologue inside the static ICBs (macOS; fail-open to CPU elsewhere or on any GPU failure), §6.2 Engram gather into the `engram_stage` region, §3.1 pressure/thermal governor with context admission and checkpoint-ring trim | Implemented |
 | `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s CPU + real-Metal GPU GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT) | Implemented |
 
 ## Build and test
@@ -91,6 +104,7 @@ cargo run -p kestrel-core --example row2_forward_gate   # Days 4–8 gate quanti
 cargo run -p kestrel-core --example row3_rho            # Days 9–12 ρ + D12 decision
 cargo run -p kestreld --example daemon_forward          # Days 9–12 slice 1: daemon ↔ real forward
 cargo run -p kestreld --example two_cb_loop             # Days 9–12 remaining slice: §6 hybrid decode stack (GDN + QSA layers + head) per token
+cargo run -p kestreld --example engram_tier             # Days 13–16: F_RDADVISE gather → engram_stage region → governor
 ```
 
 ## Layout notes
