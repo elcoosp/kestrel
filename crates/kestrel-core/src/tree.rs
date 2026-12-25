@@ -8,8 +8,10 @@
 //! `kestrel-core` (§14); the tree is the controller-side half of the
 //! speculation engine: [`DraftTree`] carries the §7.3 node table
 //! ("Nodes carry parent index, depth, source tag, and DFA state id" —
-//! the daemon's builder tags grammar state per node; the draft-source
-//! tags land with the MTP/forced-token slices), and
+//! the daemon's builder resolves grammar state per node; nodes are
+//! tagged with their §7.2 draft source — the n-gram index or the MTP
+//! chain — so the §7.4 per-source α attribution and the cost-aware
+//! pruning's acceptance history key on them), and
 //! [`TreeVerifier`] runs the §7.5 "temperature = 0: argmax comparison
 //! along the tree path" walk: at each visited node the model's masked
 //! argmax either matches one of the node's drafted children (that
@@ -49,35 +51,40 @@ pub const EXACT_COPY_W: usize = 16;
 /// comparison is strict (`>`, the plan's own inequality).
 pub const EXACT_COPY_ALPHA_GATE: f32 = 0.85;
 
-/// The §7.4 per-draft-source acceptance EMA (α) for the §7.2 source-1
-/// n-gram drafts — the quantity the §7.2.1 exact-copy trigger gates on.
-/// Seeded at the neutral 0.5 prior and updated with weight 0.3 (the
-/// same weight the §7.4 `m_est` EMA uses) from each verify iteration's
-/// observed acceptance rate `accepted / offered`, where `offered` is
-/// the draft nodes the walk decided over (capped by the walk's
-/// acceptance budget — a budget-truncated walk that accepted everything
-/// it was allowed is a fully accepted observation). An iteration that
-/// offered no draft nodes observes nothing: no source evidence either
-/// way, and the EMA keeps its value.
+/// The §7.4 per-draft-source acceptance EMA (α) — "an EMA per (draft
+/// source, position, grammar-span vs. free-text)" (§7.4). Each draft
+/// source keeps its own instance: the n-gram source's gates the
+/// §7.2.1 exact-copy trigger, the MTP source's feeds the §7.4 pick's
+/// `d_mtp` credit. Seeded at the neutral 0.5 prior and updated with
+/// weight 0.3 (the same weight the §7.4 `m_est` EMA uses) from each
+/// verify iteration's observed acceptance rate `accepted / offered`,
+/// where `offered` is the source's draft nodes the walk decided over
+/// (capped by the walk's acceptance budget — a budget-truncated walk
+/// that accepted everything it was allowed is a fully accepted
+/// observation). An iteration that offered the source no draft nodes
+/// observes nothing: no source evidence either way, and the EMA keeps
+/// its value.
 #[derive(Debug, Clone, PartialEq)]
-pub struct NgramAlpha {
+pub struct SourceAlpha {
     value: f32,
 }
 
-impl NgramAlpha {
-    /// The neutral prior: the trigger arms only on measured acceptance.
+impl SourceAlpha {
+    /// The neutral prior: an unmeasured source drafts at the prior
+    /// (the same convention the n-gram source's first tree uses).
     #[must_use]
     pub const fn new() -> Self {
         Self { value: 0.5 }
     }
 
-    /// The current EMA value (§7.4 α for the n-gram source).
+    /// The current EMA value (§7.4 α for the owning source).
     #[must_use]
     pub const fn value(&self) -> f32 {
         self.value
     }
 
-    /// Whether the §7.2.1 arm gate holds (`α_ngram > 0.85`).
+    /// Whether the §7.2.1 arm gate holds (`α_ngram > 0.85`) for the
+    /// instance that gates the exact-copy trigger.
     #[must_use]
     pub const fn over_gate(&self) -> bool {
         self.value > EXACT_COPY_ALPHA_GATE
@@ -96,7 +103,7 @@ impl NgramAlpha {
     }
 }
 
-impl Default for NgramAlpha {
+impl Default for SourceAlpha {
     fn default() -> Self {
         Self::new()
     }
@@ -135,6 +142,7 @@ pub fn exact_copy_chain(
         depth: 0,
         token: root_token,
         dfa_state: root_dfa_state,
+        source: None,
     });
     let mut dfa_state = root_dfa_state;
     for &token in copy.iter().take(chain_max) {
@@ -147,12 +155,41 @@ pub fn exact_copy_chain(
             depth: u8::try_from(nodes.len()).unwrap_or(u8::MAX),
             token,
             dfa_state,
+            // The §7.2.1 chain drafts from the same index the
+            // standard mode queries — source 1, exact-copy mode.
+            source: Some(NodeSource::Ngram),
         });
     }
     if nodes.len() <= 1 {
         return None;
     }
     Some(DraftTree { nodes })
+}
+
+/// The §7.3 node's draft source tag ("Nodes carry parent index,
+/// depth, source tag, and DFA state id"): which §7.2 draft source
+/// proposed the node. The root carries no tag — it is the last
+/// committed token, not a draft ([`DraftNode::source`] is `None`
+/// there), so per-source acceptance attribution never counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeSource {
+    /// §7.2 source 1: the GPU n-gram & exact-copy index — the
+    /// standard-mode continuations and the §7.2.1 verbatim chain (the
+    /// plan treats `ExactCopy` as a mode of the same source).
+    Ngram,
+    /// §7.2 source 2: the native MTP chain's sequential passes.
+    Mtp,
+}
+
+impl NodeSource {
+    /// Stable name for stats surfaces and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ngram => "ngram",
+            Self::Mtp => "mtp",
+        }
+    }
 }
 
 /// One §7.3 draft-tree node: parent index (`None` for the root — the
@@ -169,6 +206,9 @@ pub struct DraftNode {
     pub token: u32,
     /// DFA state after this node's token (§7.3 "DFA state id").
     pub dfa_state: u32,
+    /// The §7.2 draft source that proposed this node; `None` for the
+    /// root (the committed seed — not a draft).
+    pub source: Option<NodeSource>,
 }
 
 /// The §7.3 draft tree: root = last committed token, draft hypotheses
@@ -191,15 +231,24 @@ impl DraftTree {
                 depth: 0,
                 token,
                 dfa_state,
+                source: None,
             }],
         }
     }
 
-    /// Add `token` as a child of `parent` (§7.3 node insert). Returns
-    /// the new node index, or `None` when the tree is at the
-    /// [`TREE_W_MAX`] node cap, `parent` is out of range, or a sibling
-    /// already proposes the same token (shared-prefix dedupe).
-    pub fn add_child(&mut self, parent: usize, token: u32, dfa_state: u32) -> Option<usize> {
+    /// Add `token` as a child of `parent` (§7.3 node insert) tagged
+    /// with the drafting source. Returns the new node index, or `None`
+    /// when the tree is at the [`TREE_W_MAX`] node cap, `parent` is
+    /// out of range, or a sibling already proposes the same token
+    /// (shared-prefix dedupe — [`DraftTree::child_with_token`] finds
+    /// the existing node a merged chain continues under).
+    pub fn add_child(
+        &mut self,
+        parent: usize,
+        token: u32,
+        dfa_state: u32,
+        source: NodeSource,
+    ) -> Option<usize> {
         if self.nodes.len() >= TREE_W_MAX {
             return None;
         }
@@ -215,10 +264,63 @@ impl DraftTree {
             depth: p.depth + 1,
             token,
             dfa_state,
+            source: Some(source),
         };
         let idx = self.nodes.len();
         self.nodes.push(node);
         Some(idx)
+    }
+
+    /// The child of `parent` proposing `token`, if any — the node a
+    /// §7.3 shared-prefix dedupe merges a draft chain into.
+    #[must_use]
+    pub fn child_with_token(&self, parent: usize, token: u32) -> Option<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.parent == Some(parent) && n.token == token)
+            .map(|(idx, _)| idx)
+    }
+
+    /// Attach a linear draft chain (the §7.2 source-2 MTP chain's
+    /// sequential passes: draft `i`'s hidden is pass `i−1`'s, so the
+    /// branch is a path) under `start`, tagged `source`. §7.3
+    /// "shared-prefix dedupe": a draft whose token an existing child
+    /// of the current tail already proposes merges into that node (no
+    /// duplicate node — the branches join at the shared prefix) and
+    /// the chain continues beneath it. `admit` is the caller's
+    /// build-time admission policy for new nodes (the §7.4 cost-aware
+    /// prune and any further pruning; `(window_width, parent_path)` —
+    /// a rejected candidate truncates the chain there: a linear chain
+    /// cannot skip a node). Returns the number of nodes added (merged
+    /// steps add none); the [`TREE_W_MAX`] cap stops it.
+    pub fn attach_chain(
+        &mut self,
+        start: usize,
+        drafts: &[(u32, u32)],
+        source: NodeSource,
+        admit: &mut impl FnMut(&[u32], usize) -> bool,
+    ) -> usize {
+        let mut cur = start;
+        let mut added = 0usize;
+        for &(token, dfa_state) in drafts {
+            if let Some(existing) = self.child_with_token(cur, token) {
+                cur = existing;
+                continue;
+            }
+            let parent_path = self.path_tokens(cur);
+            if !admit(&parent_path, self.len()) {
+                break;
+            }
+            match self.add_child(cur, token, dfa_state, source) {
+                Some(idx) => {
+                    cur = idx;
+                    added += 1;
+                }
+                None => break,
+            }
+        }
+        added
     }
 
     /// Node count (root included).
@@ -317,6 +419,10 @@ pub struct TreeVerifyOutput {
     /// Draft nodes not on the accepted path (rejected siblings and
     /// their subtrees; they never ran through the forward).
     pub rejected: usize,
+    /// The accepted path's node indices (in accept order) — the key
+    /// the §7.4 per-source α attribution and the cost-aware pruning's
+    /// acceptance history read the tree with.
+    pub accepted_nodes: Vec<usize>,
 }
 
 /// The §7.5 temperature-0 walk over one [`DraftTree`]. The caller owns
@@ -337,6 +443,7 @@ pub struct TreeVerifier<'t> {
     cur: usize,
     max_accepted: usize,
     accepted: Vec<u32>,
+    accepted_nodes: Vec<usize>,
     correction: Option<u32>,
 }
 
@@ -352,6 +459,7 @@ impl<'t> TreeVerifier<'t> {
             cur: 0,
             max_accepted,
             accepted: Vec::new(),
+            accepted_nodes: Vec::new(),
             correction: None,
         }
     }
@@ -402,6 +510,7 @@ impl<'t> TreeVerifier<'t> {
             "descend: node {node} is not a child of the current node"
         );
         self.accepted.push(n.token);
+        self.accepted_nodes.push(node);
         self.cur = node;
     }
 
@@ -413,6 +522,13 @@ impl<'t> TreeVerifier<'t> {
     #[must_use]
     pub fn accepted(&self) -> &[u32] {
         &self.accepted
+    }
+
+    /// The accepted path's node indices so far (see
+    /// [`TreeVerifier::descend`]).
+    #[must_use]
+    pub fn accepted_nodes(&self) -> &[usize] {
+        &self.accepted_nodes
     }
 
     /// The walk's output: accepted path + correction (the §2.2 burst),
@@ -437,6 +553,7 @@ impl<'t> TreeVerifier<'t> {
             accepted_depth: u8::try_from(self.accepted.len()).unwrap_or(u8::MAX),
             correction,
             rejected,
+            accepted_nodes: self.accepted_nodes,
         }
     }
 }
