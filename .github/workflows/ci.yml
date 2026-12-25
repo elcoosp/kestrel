@@ -30,6 +30,12 @@ jobs:
         run: cargo test -p kestrel-shm --bench ring_publish --locked
       - name: Row 13-16 engram gather p99 gate bench
         run: cargo test -p kestreld --bench engram_gather --locked
+      - name: Row 17-20 ngram oracle + tail structure pins
+        run: cargo test -p kestrel-metal --test row4_ngram --locked
+      - name: Row 17-20 ngram daemon draft e2e
+        run: cargo test -p kestreld --test row4_ngram_daemon --locked
+      - name: Row 17-20 ngram gap-share p99 gate bench
+        run: cargo test -p kestrel-metal --bench ngram_draft --locked
       - name: Row 3 layer-0 + decode-stack graph (structure + oracle pins)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
       - name: Deny
@@ -83,5 +89,11 @@ jobs:
         run: cargo test -p kestrel-shm --bench ring_publish --locked
       - name: Row 13-16 engram gather p99 gate bench
         run: cargo test -p kestreld --bench engram_gather --locked
+      - name: Row 17-20 ngram oracle + tail structure pins
+        run: cargo test -p kestrel-metal --test row4_ngram --locked
+      - name: Row 17-20 ngram daemon draft e2e
+        run: cargo test -p kestreld --test row4_ngram_daemon --locked
+      - name: Row 17-20 ngram gap-share p99 gate bench
+        run: cargo test -p kestrel-metal --bench ngram_draft --locked
       - name: Row 3 layer-0 + decode-stack graph (device tests run when a device exists)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
