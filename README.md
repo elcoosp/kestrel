@@ -5,7 +5,7 @@ A Rust inference-engine workspace for Apple Silicon (see
 
 ## Status
 
-**All subsystems implemented and tested (207 tests)** against
+**All subsystems implemented and tested (221 tests)** against
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), with honestly documented
 scope limits instead of silent stubs:
 
@@ -136,19 +136,50 @@ scope limits instead of silent stubs:
   one-slot-per-iteration wording vs the §7.3 `W = 16` window is the
   plan's own tension — the burst resolves it as consecutive slots
   (noted in the PR body; the plan doc is untouched).
-- Remaining row slices (the §7.4 controller's `(mode, W_cap, d_mtp)`
-  pick, the MTP chain) are not started.
+- The §12 Days 17–20 row's **slice 4 — the §7.4 cost-aware window
+  controller** lands end-to-end: `kestrel-core::controller::pick_window`
+  is the plan's per-iteration "(mode, W_cap, d_mtp) among precompiled
+  ICB variants (`Tree W≤8`, `ExactCopy W=16`) to maximize gain" — the
+  §7.4 gain formula `E_committed(W, α_src) / ((D + S + R·m_est(W) +
+  B_draft) · 1.08 / BW)` over the §7.1 union model
+  `m(W) = 1 + (m_ind(W)−1)(1−ρ)`, the §11.2 `E = (1−α^W)/(1−α)` and the
+  §11 roofline guard `time = max(bytes·1.08/BW, FLOPs/2.5 TFLOPS)`,
+  with the §0.3/§11 constants as `TrafficModel::default`. The daemon's
+  gap step feeds it the session's α EMA, the governor's §3.1 `W_max`
+  and `d_mtp` caps, the config geometry, and the §7.2.1 arm probe
+  (α gate + the unique Tier 0/1 4-gram match, probed once and handed
+  to the chain when the argmax lands there); the tree union is priced
+  at the conservative ρ = 0 column and the chain's at the §7.2.1
+  verbatim-span locality (ρ ≥ 0.5). The pick steers the window: the
+  tree cap is the picked `W_cap` (no longer the raw governor value —
+  the controller narrows it when low α makes wide windows lossy) and
+  the exact-copy chain runs only when the argmax picks it; the pick
+  `(mode, W_cap, d_mtp)` is recorded per session
+  (`session_window_picks`/`session_last_window_pick`). The formula
+  reproduces the plan's own anchors from the pinned constants (raw W=1
+  ≈42 tok/s §11.1; tree W=4 α=0.7 ρ=0 → 59.2 vs the table's 58; tree
+  W=8 α=0.9 ρ=0.35 → 112.0 vs 110), and the unmeasured-MTP semantics
+  are honest: `d_mtp` candidates enumerate only when the §7.2 source-2
+  chain supplies drafts (`mtp_available`, the row's remaining slice) —
+  an unmeasured α_mtp never drafts, since its 0.27 GB/step `B_draft`
+  buys zero E credit. The decision's gap share is pinned by the
+  `window_pick` bench: pick p99 ≈0.9 µs over the full candidate sweep
+  (gate <50 µs; §7.4 budgets the controller at ≈1 µs).
+- Remaining row slices (the §7.2 source-2 MTP chain — the sequential
+  fallback `d ∈ {0..3}` drafts the §7.4 pick's `d_mtp` consumes, plus
+  the §7.4 cost-aware node pruning "prefer nodes whose parents were
+  accepted often") are not started.
 
 | Crate | Contents | Status |
 |---|---|---|
 | `kestrel-shm` | POSIX SHM (one 28 MiB mapping, 6 regions), SPSC rings, 128-byte UDS frames + handshake, `SCM_RIGHTS` fd passing, n-gram/tier-1 indexes | Implemented |
 | `kestrel-grammar` | Byte-level DFA + token-level DFA/mask rows, literal + regex-subset compilers | Implemented |
 | `kestrel-tokenizer` | Lexical tokenizer + BPE (`vocab.json`/`merges.txt` loader, u32 ids) | Implemented |
-| `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v2 persistence, dense+sparse rollback, the §7.3 draft-tree + §7.5 tree-verify walk (token-exact vs sequential decode), the §7.3 linear exact-copy chain builder + §7.4 α EMA | Implemented |
+| `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v2 persistence, dense+sparse rollback, the §7.3 draft-tree + §7.5 tree-verify walk (token-exact vs sequential decode), the §7.3 linear exact-copy chain builder + §7.4 α EMA, the §7.4 cost-aware window controller (`pick_window`: the `(mode, W_cap, d_mtp)` gain argmax over the `Tree W≤8`/`ExactCopy W=16` ICB variants, §7.1 union model + §11.2 E + §11 roofline guard, §0.3/§11 constants as `TrafficModel`) | Implemented |
 | `kestrel-sdk` | Client API (open/append/generate/grammar/pin/fork/rewind/checkpoint) + C ABI | Implemented |
 | `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, §5.4 `gdn_recurrence`, §5.5 `qkv_rope_append`/`qsa_block_select`/`qsa_select_pages`/`flash_decode_sparse`/`fd_reduce_oproj`, §5.3 `route_select_sort` + expert compute, plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle with the decode-stack graph (`graph`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows incl. the QSA window at offset 48 and the §7.2 n-gram window at offset 56, `MTLSharedEvent` wait/signal) covering the full **hybrid** layer stack + §5.6 head + the §7.2 n-gram tail (`ngram_insert`/`ngram_draft`), CPU references incl. the layer-0, GDN-stack and hybrid-stack forward mirrors, the n-gram oracle (`ngram_insert_cpu`/`ngram_bulk_insert_cpu`/`ngram_draft_cpu`, §7.2 semantics, 2/3/4-gram keys, token-verified matches), the §7.2.1 `exact_copy_cpu` long-span matcher, the §6.3 `engram_fuse` CB_B prologue (staged rows bitwise the oracle) | Implemented |
 | `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) with §4.3 Engram-tier mechanics: `F_RDADVISE`/`MADV_WILLNEED` row prefetch, per-row Q6A256 dequant, `mincore` sampling + `MADV_DONTNEED` hot-set eviction | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
-| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads (T4 polls the §3.1 governor every 5 s), real hybrid forward generation, §6 two-CB decode loop per committed token driving the full hybrid decode stack (GDN + §5.5 QSA blocks) + head + the §6.3 `engram_fuse` prologue + the §7.2 n-gram tail inside the static ICBs (macOS; fail-open to CPU elsewhere or on any GPU failure), §6.2 Engram gather into the `engram_stage` region, per-session §7.2 n-gram index (prefill bulk insert, per-commit insert, standard-mode draft query) with the device mirror verified bitwise against the host oracle, §3.1 pressure/thermal governor with context admission and checkpoint-ring trim, §7.3/§7.5 tree-verify bursts per iteration (E2aSlot `accepted_depth`), the §7.2.1 ExactCopy trigger (α-gated, Tier 0/1-span matches) with W=16 linear-chain bursts across consecutive slots | Implemented |
+| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads (T4 polls the §3.1 governor every 5 s), real hybrid forward generation, §6 two-CB decode loop per committed token driving the full hybrid decode stack (GDN + §5.5 QSA blocks) + head + the §6.3 `engram_fuse` prologue + the §7.2 n-gram tail inside the static ICBs (macOS; fail-open to CPU elsewhere or on any GPU failure), §6.2 Engram gather into the `engram_stage` region, per-session §7.2 n-gram index (prefill bulk insert, per-commit insert, standard-mode draft query) with the device mirror verified bitwise against the host oracle, §3.1 pressure/thermal governor with context admission and checkpoint-ring trim, §7.3/§7.5 tree-verify bursts per iteration (E2aSlot `accepted_depth`), the §7.2.1 ExactCopy trigger (α-gated, Tier 0/1-span matches) with W=16 linear-chain bursts across consecutive slots, the §7.4 controller pick per verify iteration (`pick_window` over the governor's §3.1 caps + the session α EMA; the picked `W_cap` binds the tree window and the picked mode arms the chain; per-session `session_window_picks`/`session_last_window_pick`) | Implemented |
 | `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s CPU + real-Metal GPU GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT) | Implemented |
 
 ## Build and test
@@ -179,6 +210,7 @@ cargo run -p kestreld --example engram_tier             # Days 13–16: F_RDADVI
 cargo run -p kestreld --example ngram_draft             # Days 17–20 slice 1: §7.2 n-gram index → bulk/commit inserts → standard-mode draft
 cargo run -p kestreld --example tree_verify            # Days 17–20 slice 2: §7.3 tree build → §7.5 walk → burst commits
 cargo run -p kestreld --example exact_copy             # Days 17–20 slice 3: §7.2.1 trigger → §7.3 W=16 chain → multi-slot bursts
+cargo run -p kestreld --example window_pick            # Days 17–20 slice 4: §7.4 pick table → the live controller steering the window
 ```
 
 ## Layout notes
