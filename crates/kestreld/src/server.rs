@@ -37,20 +37,21 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use kestrel_convert::loader::Q4m4Mapping;
+use kestrel_metal::cpu_ref::{
+    ExactCopyMatch, NGRAM_SLOTS, StackEngram, exact_copy_cpu, ngram_bulk_insert_cpu,
+    ngram_draft_cpu, ngram_insert_cpu,
+};
 #[cfg(target_os = "macos")]
 use kestrel_metal::cpu_ref::{NGRAM_DRAFT_TOKENS, ngram_chain_entries_cpu, ngram_hash_cpu};
-use kestrel_metal::cpu_ref::{
-    NGRAM_SLOTS, StackEngram, exact_copy_cpu, ngram_bulk_insert_cpu, ngram_draft_cpu,
-    ngram_insert_cpu,
-};
 
 use crate::engram::{self, EngramSource};
 use crate::governor::{Governor, GovernorLimits, PressureLevel, SharedGovernor};
 
 use kestrel_core::{
     Decision, DraftTree, EXACT_COPY_W, ForwardState, LoadedSnapshot, ModelConfig, ModelWeights,
-    NgramAlpha, PageId, RoutingTraceRecorder, Snapshot, TREE_W_MAX, Tier, TreeVerifier,
-    exact_copy_chain, load_snapshot, save_snapshot, snapshot_key,
+    NgramAlpha, PageId, RoutingTraceRecorder, Snapshot, TREE_W_MAX, Tier, TrafficModel,
+    TreeVerifier, WindowInputs, WindowMode, WindowPick, exact_copy_chain, load_snapshot,
+    pick_window, save_snapshot, snapshot_key,
 };
 use kestrel_grammar::{MaskCache, TokenDfa};
 use kestrel_metal::EventSignal;
@@ -152,6 +153,15 @@ struct WalkResult {
     dead_end: bool,
 }
 
+/// The §7.4 controller's picked `ExactCopy` variant, resolved to a
+/// call: the probed §7.2.1 match (unique token-verified 4-gram inside
+/// a bulk-inserted Tier 0/1 span, with its verbatim continuations) and
+/// the picked chain window (the §3.1 thermal de-rate bound in).
+struct PickedChain {
+    matched: ExactCopyMatch,
+    window: usize,
+}
+
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = x;
@@ -227,6 +237,11 @@ struct Session {
     /// §7.2.1 exact-copy iterations the trigger fired for (the chain was
     /// built and walked instead of the hybrid tree).
     exact_copy_queries: u64,
+    /// §7.4 window picks the verify iterations ran under (one per
+    /// `(mode, W_cap, d_mtp)` decision).
+    window_picks: u64,
+    /// The most recent §7.4 window pick.
+    last_pick: Option<WindowPick>,
 }
 
 impl Session {
@@ -250,6 +265,8 @@ impl Session {
             tier_spans: Vec::new(),
             alpha_ngram: NgramAlpha::new(),
             exact_copy_queries: 0,
+            window_picks: 0,
+            last_pick: None,
         }
     }
 
@@ -1003,6 +1020,23 @@ impl Daemon {
         self.sessions.get(&sid).map(|s| s.alpha_ngram.value())
     }
 
+    /// §7.4 window picks `sid`'s verify iterations ran (one `(mode,
+    /// W_cap, d_mtp)` decision per iteration); `None` for an unknown
+    /// session.
+    #[must_use]
+    pub fn session_window_picks(&self, sid: u64) -> Option<u64> {
+        self.sessions.get(&sid).map(|s| s.window_picks)
+    }
+
+    /// The most recent §7.4 window pick `sid`'s verify loop ran under
+    /// — the mode (`HybridTree`/`ExactCopy`), the picked `W_cap` and
+    /// `d_mtp`, and the §7.4 gain it was picked for; `None` before the
+    /// first pick or for an unknown session.
+    #[must_use]
+    pub fn session_last_window_pick(&self, sid: u64) -> Option<WindowPick> {
+        self.sessions.get(&sid).and_then(|s| s.last_pick)
+    }
+
     /// §7.2 n-gram inserts the host oracle rejected (bad geometry or a
     /// full table — the kernels drop the same insert, so host/GPU
     /// equivalence holds).
@@ -1598,18 +1632,20 @@ impl Daemon {
     /// The §7.2.1 long-span `ExactCopy` attempt for the just-committed
     /// seed ("When a unique 4-gram match occurs inside an active Tier 1
     /// file during an edit/diff span (and `α_ngram > 0.85`),
-    /// `tree_build` emits a linear 16-token chain"): the §7.4 α EMA arms
-    /// the trigger, the §7.2 index matcher supplies the unique
-    /// token-verified 4-gram match and its verbatim continuations, the
-    /// match must lie inside a bulk-inserted Tier 0/1 span, and the
-    /// §7.3 linear chain is built with the build-time grammar prune
-    /// before the caller's §7.5 walk runs. Returns `Ok(None)` when the
-    /// trigger is disarmed or no match qualifies — the caller falls
-    /// through to the hybrid-tree path; the `Err` cases are the walk's.
+    /// `tree_build` emits a linear 16-token chain"): the §7.4
+    /// controller picked the `ExactCopy` variant for this iteration
+    /// (the caller probed the arm — α gate + the §7.2 matcher's unique
+    /// token-verified 4-gram match inside a bulk-inserted Tier 0/1
+    /// span — and supplies the `matched` continuations and the picked
+    /// chain window), the §7.3 linear chain is built with the
+    /// build-time grammar prune before the caller's §7.5 walk runs.
+    /// Returns `Ok(None)` when the §7.3 prune leaves nothing draftable
+    /// (the whole chain truncates) — the caller falls through to the
+    /// hybrid-tree path; the `Err` cases are the walk's.
     ///
-    /// The §3.1 thermal de-rate binds the exact-copy window the same way
-    /// it binds the tree window (8 as modeled → the full
-    /// [`EXACT_COPY_W`]; throttled → 4).
+    /// The chain window is the controller's picked `W_cap` — the §3.1
+    /// thermal de-rate the caller binds into the pick (8 as modeled →
+    /// the full [`EXACT_COPY_W`]; throttled → 4).
     fn exact_copy_iteration(
         &mut self,
         sid: u64,
@@ -1617,30 +1653,12 @@ impl Daemon {
         accept_budget: usize,
         burst: &mut Vec<u32>,
         pos: u32,
+        picked: PickedChain,
     ) -> Result<Option<TreeIteration>, String> {
-        if !self
-            .sessions
-            .get(&sid)
-            .is_some_and(|s| s.alpha_ngram.over_gate())
-        {
-            return Ok(None);
-        }
-        // §7.2.1 matcher over the session's host index (the fail-open
-        // CPU-fallback table and the device mirror's oracle): unique,
-        // token-verified 4-gram match with draftable continuations,
-        // inside a bulk-inserted Tier 0/1 span.
-        let matched = self.sessions.get(&sid).and_then(|s| {
-            let pos_idx = s.tokens.len().saturating_sub(1);
-            let m = exact_copy_cpu(&s.ngram_table, &s.tokens, pos_idx)?;
-            let in_tier = s
-                .tier_spans
-                .iter()
-                .any(|&(start, end)| m.source_pos >= start && m.source_pos < end);
-            (in_tier && !m.continuations.is_empty()).then_some(m)
-        });
-        let Some(matched) = matched else {
-            return Ok(None);
-        };
+        let PickedChain {
+            matched: ExactCopyMatch { continuations, .. },
+            window,
+        } = picked;
         let (root_token, root_dfa) = {
             let s = self.sessions.get(&sid).ok_or("generate: session gone")?;
             let last = s
@@ -1660,18 +1678,8 @@ impl Daemon {
                 None => Some(state),
             }
         };
-        let window = if self.governor_thermal_cap() {
-            4
-        } else {
-            EXACT_COPY_W
-        };
-        let Some(tree) = exact_copy_chain(
-            root_token,
-            root_dfa,
-            &matched.continuations,
-            window,
-            &mut step,
-        ) else {
+        let Some(tree) = exact_copy_chain(root_token, root_dfa, &continuations, window, &mut step)
+        else {
             return Ok(None);
         };
         let masks: Vec<Option<Vec<u64>>> = match grammar {
@@ -1721,6 +1729,69 @@ impl Daemon {
         }))
     }
 
+    /// §7.2.1 arm probe — the controller's `ExactCopy` eligibility
+    /// (§7.4 "among precompiled ICB variants"): the α gate first
+    /// (`α_ngram > 0.85`, cheap), then the §7.2 matcher's unique,
+    /// token-verified 4-gram match with draftable continuations inside
+    /// a bulk-inserted Tier 0/1 span. `None` = the chain is not among
+    /// this iteration's variants.
+    fn probe_exact_copy_arm(&self, sid: u64) -> Option<ExactCopyMatch> {
+        self.sessions
+            .get(&sid)
+            .filter(|s| s.alpha_ngram.over_gate())
+            .and_then(|s| {
+                let pos_idx = s.tokens.len().saturating_sub(1);
+                let m = exact_copy_cpu(&s.ngram_table, &s.tokens, pos_idx)?;
+                let in_tier = s
+                    .tier_spans
+                    .iter()
+                    .any(|&(start, end)| m.source_pos >= start && m.source_pos < end);
+                (in_tier && !m.continuations.is_empty()).then_some(m)
+            })
+    }
+
+    /// The §7.4 cost-aware window controller: pick `(mode, W_cap,
+    /// d_mtp)` among the precompiled ICB variants (`Tree W≤8`,
+    /// `ExactCopy W=16`) by the gain formula ("Per iteration pick
+    /// (`mode`, `W_cap`, `d_mtp`) among precompiled ICB variants to maximize
+    /// gain", §7.4). The inputs are the session's α EMA, the governor's
+    /// §3.1 caps (`w_cap`/`d_mtp_cap`, with `thermal` binding the chain
+    /// window 16→4 the way the tree cap binds 8→4) and the config
+    /// geometry. The MTP source does not draft yet (the row's remaining
+    /// slice), so `mtp_available` is false and the pick's `d_mtp` stays
+    /// 0; ρ prices the tree union at the conservative 0.0 column and
+    /// the chain's at the §7.2.1 verbatim-span locality ("high temporal
+    /// locality (ρ ≥ 0.5)").
+    fn window_pick(
+        &self,
+        sid: u64,
+        w_cap: usize,
+        d_mtp_cap: usize,
+        thermal: bool,
+        armed: bool,
+    ) -> Result<WindowPick, String> {
+        let (alpha_ngram, mtp_kmax) = {
+            let s = self.sessions.get(&sid).ok_or("generate: session gone")?;
+            (s.alpha_ngram.value(), self.config.mtp_kmax)
+        };
+        let inputs = WindowInputs {
+            alpha_ngram,
+            mtp_available: false,
+            alpha_mtp: None,
+            mtp_kmax,
+            d_mtp_cap,
+            w_cap: w_cap.min(TREE_W_MAX),
+            exact_copy_armed: armed,
+            exact_copy_window: if thermal { 4 } else { EXACT_COPY_W },
+            rho: 0.0,
+            rho_copy: 0.5,
+            n_experts: self.config.n_experts,
+            top_k: self.config.top_k,
+            traffic: TrafficModel::default(),
+        };
+        Ok(pick_window(&inputs))
+    }
+
     /// One §7.3/§7.5 tree-verify iteration for the just-committed seed:
     /// the §2.2 burst budget, the §7.3 tree build, the §7.5 walk, and
     /// the burst assembly (accepted path + correction, or the accepted
@@ -1763,24 +1834,46 @@ impl Daemon {
                 finish: false,
             });
         }
-        // §3.1 thermal W_max binds the §7.3 window cap.
-        let w_cap = self
+        // §3.1 thermal caps bind the §7.4 inputs: the governor's
+        // `W_max` (8 as modeled, 4 under the cap) and its `d_mtp` cap
+        // (3 as modeled, 1 under the cap).
+        let (w_cap, d_mtp_cap) = self
             .governor
             .lock()
-            .map_or(TREE_W_MAX, |gov| gov.w_cap())
-            .min(TREE_W_MAX);
-        // §7.2.1 long-span ExactCopy: when the n-gram source's α EMA is
-        // over the gate and the last 4 committed tokens have a unique
-        // prior occurrence inside a bulk-inserted Tier 0/1 span,
-        // `tree_build` emits the §7.3 linear `W = 16` chain instead of
-        // the hybrid tree — the §7.5 walk is unchanged (the chain is a
-        // degenerate tree).
-        if let Some(iteration) =
-            self.exact_copy_iteration(sid, grammar, accept_budget, &mut burst, pos)?
+            .map_or((TREE_W_MAX, 3), |gov| (gov.w_cap(), gov.d_mtp_cap()));
+        let thermal = self.governor_thermal_cap();
+        // §7.2.1 arm probe (the controller's `ExactCopy` eligibility):
+        // the α gate first, then the §7.2 matcher — the probed match
+        // feeds the chain when the pick lands on `ExactCopy` (the
+        // matcher runs once per iteration, not twice).
+        let armed_match = self.probe_exact_copy_arm(sid);
+        // §7.4 cost-aware window controller: the `(mode, W_cap, d_mtp)`
+        // gain argmax over the precompiled ICB variants.
+        let pick = self.window_pick(sid, w_cap, d_mtp_cap, thermal, armed_match.is_some())?;
+        if let Some(session) = self.sessions.get_mut(&sid) {
+            session.window_picks = session.window_picks.saturating_add(1);
+            session.last_pick = Some(pick);
+        }
+        // A `None` chain here is the §7.3 prune truncating the whole
+        // chain — fall through to the hybrid-tree path (the pick stays
+        // recorded; the build decides what ran).
+        if pick.mode == WindowMode::ExactCopy
+            && let Some(matched) = armed_match
+            && let Some(iteration) = self.exact_copy_iteration(
+                sid,
+                grammar,
+                accept_budget,
+                &mut burst,
+                pos,
+                PickedChain {
+                    matched,
+                    window: pick.w_cap,
+                },
+            )?
         {
             return Ok(iteration);
         }
-        let Some((tree, masks, _deep)) = self.build_draft_tree(sid, grammar, w_cap) else {
+        let Some((tree, masks, _deep)) = self.build_draft_tree(sid, grammar, pick.w_cap) else {
             return Err("generate: session gone".to_string());
         };
         let max_accepted = (TREE_W_MAX - 1 - usize::from(first))
@@ -2632,6 +2725,8 @@ impl Daemon {
             tier_spans: src.tier_spans.clone(),
             alpha_ngram: src.alpha_ngram.clone(),
             exact_copy_queries: src.exact_copy_queries,
+            window_picks: src.window_picks,
+            last_pick: src.last_pick,
         });
         if let Some(mut session) = cloned {
             // A fresh session id: the device mirror re-seeds for it on
