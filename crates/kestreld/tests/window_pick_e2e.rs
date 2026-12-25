@@ -10,9 +10,11 @@
 //!   drives the §7.4 α EMA over the §7.2.1 arm gate; the controller's
 //!   argmax then picks the `ExactCopy` variant (the W = 16 chain) and
 //!   the burst stream is the file exactly (the §12 record/replay gate);
-//! - (b) the plain tree path: without a grammar the pick stays on the
-//!   `HybridTree` variant with `d_mtp = 0` (no MTP source exists yet —
-//!   the row's remaining slice), the window cap obeys the picked
+//! - (b) the plain tree path: without a grammar the MTP chain still
+//!   gets its bootstrap measurement (the unmeasured source's first α
+//!   observation), the measured acceptance falls, and the pick keeps
+//!   the `HybridTree` variant with `d_mtp = 0` (the source's E credit
+//!   never pays its `B_draft` here), the window cap obeys the picked
 //!   `W_cap`, and the stream is token-exact against the sequential
 //!   decode reference.
 //!
@@ -138,10 +140,13 @@ fn controller_picks_the_exact_copy_chain_through_the_serving_path() {
     assert_eq!(daemon.gpu_errors(), 0, "fail-open never latched");
 }
 
-/// (b) The plain tree path: no grammar → drafts never accepted → α
-/// stays low → the trigger never arms and the controller keeps the
-/// `HybridTree` variant with `d_mtp = 0` (no MTP source yet); the
-/// stream is token-exact against the sequential decode reference.
+/// (b) The plain tree path: no grammar → drafts never accepted → the
+/// n-gram α stays low → the trigger never arms; the MTP chain gets its
+/// bootstrap measurement, its α falls (the unconstrained chain rarely
+/// matches the real forward's argmax), and the controller keeps the
+/// `HybridTree` variant with `d_mtp = 0` (the source's E credit never
+/// pays its `B_draft` at this acceptance); the stream is token-exact
+/// against the sequential decode reference.
 #[test]
 fn tree_picks_stay_token_exact_without_a_grammar() {
     let config = ModelConfig::for_test();
@@ -175,7 +180,7 @@ fn tree_picks_stay_token_exact_without_a_grammar() {
     );
     assert_eq!(
         last.d_mtp, 0,
-        "no MTP source exists yet — the pick drafts none"
+        "the measured MTP source's E credit never pays its B_draft here"
     );
     assert_eq!(
         daemon.session_exact_copy_queries(1).unwrap_or_default(),
