@@ -527,6 +527,60 @@ pub fn exact_copy_cpu(table: &[u64], history: &[u32], pos: usize) -> Option<Exac
     })
 }
 
+/// One §7.2 source-2 tail pass's verifiable outputs (the device's
+/// static `CB_B` tail computes exactly these stages — the fused hidden,
+/// the head input, and the full-head logits the decision layer's
+/// masked argmax consumes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MtpPassRef {
+    /// The pass's residual-fused hidden (`fused_p = hidden_p + proj`,
+    /// the next pass's input and the chain's evolving state).
+    pub fused: Vec<f32>,
+    /// The shared head's rmsnormed input (`rmsnorm(fused, final_norm)`).
+    pub head_in: Vec<f32>,
+    /// The shared head's full row logits (`lm_head @ head_in` — the
+    /// §5.6 `lm_head_rows` dispatch's row set).
+    pub logits: Vec<f32>,
+}
+
+/// CPU reference of the §7.2 source-2 `CB_B` tail (Days 17–20, the
+/// row's device half): `depth` sequential "`rmsnorm → mtp_block →
+/// shared lm_head rows → sample`" passes from `hidden0` — the hidden
+/// state at the accepted position (§7.2). Bitwise the host chain
+/// ([`kestrel_core::mtp::MtpStepper`]'s unmasked stages — the same
+/// `rmsnorm` and `matvec` primitives in the same order): the numeric
+/// passes are mask-free (the §9 mask rows restrict the decision
+/// layer's argmax, never the chain's arithmetic), so this is both the
+/// device tail's oracle and the host chain the daemon fail-opens to.
+///
+/// # Errors
+/// A tensor disagreement (the same errors
+/// [`kestrel_core::forward::ModelWeights::validate`] catches).
+pub fn mtp_tail_cpu(
+    weights: &kestrel_core::forward::ModelWeights,
+    hidden0: &[f32],
+    depth: usize,
+) -> Result<Vec<MtpPassRef>, String> {
+    let mut passes = Vec::with_capacity(depth);
+    let mut hidden = hidden0.to_vec();
+    for _ in 0..depth {
+        let normed = kestrel_core::forward::rmsnorm(&hidden, &weights.mtp.norm)
+            .map_err(|e| e.to_string())?;
+        let proj = weights.mtp.proj.matvec(&normed);
+        let fused: Vec<f32> = hidden.iter().zip(proj).map(|(h, p)| h + p).collect();
+        let head_in = kestrel_core::forward::rmsnorm(&fused, &weights.final_norm)
+            .map_err(|e| e.to_string())?;
+        let logits = weights.lm_head.matvec(&head_in);
+        hidden = fused;
+        passes.push(MtpPassRef {
+            fused: hidden.clone(),
+            head_in,
+            logits,
+        });
+    }
+    Ok(passes)
+}
+
 /// CPU reference of the §5.7 `embed` dispatch (§6 `CB_A` prologue):
 /// `hidden[node * d_model + i] = table[tokens[node] * d_model + i]`,
 /// one row per active node in node order. Out-of-range ids (never
