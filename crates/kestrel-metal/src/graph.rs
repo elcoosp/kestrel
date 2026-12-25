@@ -237,7 +237,7 @@ pub fn layer0_sizes(geom: &GraphGeom) -> Layer0Sizes {
     let n = geom.nodes;
     let f = |elems: usize| elems * 4;
     Layer0Sizes {
-        arg: 64,
+        arg: 80,
         token: f(n),
         embed_table: f(geom.vocab * geom.d_model),
         embed_out: f(n * geom.d_model),
@@ -550,7 +550,7 @@ pub fn stack_sizes(geom: &StackGeom) -> StackSizes {
     let groups = g.qsa_kv_groups();
     let npages = g.qsa_npages_max();
     StackSizes {
-        arg: 64,
+        arg: 80,
         token: f(g.nodes),
         embed_table: f(g.vocab * g.d_model),
         embed_out: f(g.nodes * g.d_model),
@@ -1914,6 +1914,225 @@ pub fn ngram_tail_commands(
         true,
     );
     vec![insert, draft]
+}
+
+/// The buffer handles one §7.2 source-2 `CB_B` tail binds: the MTP
+/// head's weight matrices (`weights.mtp.norm` / `weights.mtp.proj`,
+/// staged once at loop build), the shared `final_norm` gains and
+/// `lm_head` (the head's own static bindings), the decode-stack
+/// residual stream (pass 0's input — §7.2 "the hidden state at the
+/// accepted position"), the per-pass scratch (one row bag per pass
+/// ordinal: the fused hidden, the normed/proj/head intermediates, the
+/// full-head logits) and the §5.1 argument buffer the depth predicate
+/// reads. The daemon keeps every handle alive for the loop's lifetime.
+#[derive(Debug, Clone)]
+pub struct MtpTailBuffers {
+    /// `weights.mtp.norm` gains (`d_model` f32).
+    pub mtp_norm_w: crate::GpuBuffer,
+    /// `weights.mtp.proj` (`d_model × d_model` f32, row-major).
+    pub mtp_proj: crate::GpuBuffer,
+    /// `weights.final_norm` gains (`d_model` f32).
+    pub final_norm: crate::GpuBuffer,
+    /// `weights.lm_head` (`vocab × d_model` f32, row-major).
+    pub lm_head: crate::GpuBuffer,
+    /// The decode-stack residual stream (`nodes × d_model`) — pass 0's
+    /// input (the just-committed token's post-stack hidden).
+    pub stream: crate::GpuBuffer,
+    /// Per-pass fused hidden (`hidden[p]` = pass `p`'s §7.2 residual
+    /// output and pass `p+1`'s input; `k_max` rows of `nodes × d_model`).
+    pub hidden: Vec<crate::GpuBuffer>,
+    /// Per-pass normed MTP input (the first `mtp_norm`'s output).
+    pub normed: Vec<crate::GpuBuffer>,
+    /// Per-pass block transform output (the `mtp_gemv`'s output).
+    pub proj_out: Vec<crate::GpuBuffer>,
+    /// Per-pass head input (the second `mtp_norm`'s output).
+    pub head_in: Vec<crate::GpuBuffer>,
+    /// Per-pass full-head logits (`nodes × vocab` — the §5.6
+    /// `lm_head_rows` dispatch reads the shared head's rows).
+    pub logits: Vec<crate::GpuBuffer>,
+    /// The §5.1 argument buffer (the Frame's MTP window rides here).
+    pub arg: crate::GpuBuffer,
+}
+
+/// Encode the §7.2 source-2 `CB_B` tail (Days 17–20, the row's device
+/// half): `k_max` × 5 static dispatches — per pass `mtp_norm` (the MTP
+/// gains) → `mtp_gemv` (the block transform) → `mtp_fuse_add` (the
+/// residual fused with its input) → `mtp_norm` (the shared final norm)
+/// → `mtp_head_rows` (the shared head's rows) — the plan's
+/// "`rmsnorm → mtp_block → shared lm_head rows (masked) → sample`"
+/// sequence (§7.2), "run at the end of `CB_B` from the hidden state at
+/// the accepted position". Pass 0's norm/add read the decode-stack
+/// stream; pass `p` > 0 reads pass `p−1`'s fused output
+/// (`hidden[p−1]`), so the chain is a strictly-sequential §5.1-barrier
+/// sequence. Every command is predicated by the Frame's MTP window
+/// ([`crate::two_cb::MtpWindow::FRAME_OFFSET`]): a pass whose baked
+/// ordinal ≥ the staged `depth` early-exits (§5.1 "maximum-size grids
+/// with early-exit predication ... never by re-encoding" — the picked
+/// `d_mtp` flows through the argument buffer, the ICB never
+/// re-encodes). The head pass runs the full row set (the §7.5 argmax
+/// is the decision layer's masked argmax over the returned rows — the
+/// §9 mask rows never enter the numeric chain, so the device passes
+/// bitwise-match the host reference's unmasked stages).
+///
+/// The builder is pure over the buffer handles, so the structure tests
+/// run on every host against the exact command lists the macOS daemon
+/// encodes; the device test pins the kernels the commands encode.
+///
+/// `k_max` is the config's `mtp_kmax` (§4.1); `d_model`/`vocab` the
+/// graph geometry's; the grids stage `nodes` rows per pass (one
+/// committed node while the daemon commits one token per iteration).
+#[must_use]
+pub fn mtp_tail_commands(
+    b: &MtpTailBuffers,
+    d_model: usize,
+    vocab: usize,
+    k_max: usize,
+    nodes: usize,
+) -> Vec<IndirectCommand> {
+    let elems = nodes * d_model;
+    let head_rows = nodes * vocab;
+    let mut cmds = Vec::with_capacity(k_max * 5);
+    for pass in 0..k_max {
+        let pass_u32 = u32::try_from(pass).unwrap_or(u32::MAX);
+        let elems_u32 = u32::try_from(elems).unwrap_or(u32::MAX);
+        let d_u32 = u32::try_from(d_model).unwrap_or(u32::MAX);
+        let vocab_u32 = u32::try_from(vocab).unwrap_or(u32::MAX);
+        let mut vec_params = Vec::with_capacity(8);
+        vec_params.extend_from_slice(&pass_u32.to_le_bytes());
+        vec_params.extend_from_slice(&elems_u32.to_le_bytes());
+        let mut mat_params = Vec::with_capacity(12);
+        mat_params.extend_from_slice(&pass_u32.to_le_bytes());
+        mat_params.extend_from_slice(&d_u32.to_le_bytes());
+        mat_params.extend_from_slice(&d_u32.to_le_bytes());
+        let mut head_params = Vec::with_capacity(12);
+        head_params.extend_from_slice(&pass_u32.to_le_bytes());
+        head_params.extend_from_slice(&vocab_u32.to_le_bytes());
+        head_params.extend_from_slice(&d_u32.to_le_bytes());
+        let input = if pass == 0 {
+            &b.stream
+        } else {
+            &b.hidden[pass - 1]
+        };
+        // 1: rmsnorm(hidden_p, mtp.norm) — the §7.2 chain's first stage.
+        cmds.push(IndirectCommand::with_arg_offset(
+            "mtp_norm",
+            vec![
+                input.clone(),
+                b.mtp_norm_w.clone(),
+                b.normed[pass].clone(),
+                b.arg.clone(),
+            ],
+            crate::two_cb::MtpWindow::FRAME_OFFSET,
+            vec_params.clone(),
+            elems,
+            32,
+            true,
+        ));
+        // 2: the block transform (proj @ normed).
+        cmds.push(IndirectCommand::with_arg_offset(
+            "mtp_gemv",
+            vec![
+                b.mtp_proj.clone(),
+                b.normed[pass].clone(),
+                b.proj_out[pass].clone(),
+                b.arg.clone(),
+            ],
+            crate::two_cb::MtpWindow::FRAME_OFFSET,
+            mat_params,
+            elems,
+            32,
+            true,
+        ));
+        // 3: the residual fuse (fused_{p+1} = hidden_p + proj) — the
+        // §5.6 inventory's `mtp_block` primitive, out-of-place so the
+        // chain's evolving hidden stays readable for verification.
+        cmds.push(IndirectCommand::with_arg_offset(
+            "mtp_fuse_add",
+            vec![
+                input.clone(),
+                b.proj_out[pass].clone(),
+                b.hidden[pass].clone(),
+                b.arg.clone(),
+            ],
+            crate::two_cb::MtpWindow::FRAME_OFFSET,
+            vec_params.clone(),
+            elems,
+            32,
+            true,
+        ));
+        // 4: the shared head's rmsnorm (the §7.2 "shared lm_head rows"
+        // read the final-normed fused hidden).
+        cmds.push(IndirectCommand::with_arg_offset(
+            "mtp_norm",
+            vec![
+                b.hidden[pass].clone(),
+                b.final_norm.clone(),
+                b.head_in[pass].clone(),
+                b.arg.clone(),
+            ],
+            crate::two_cb::MtpWindow::FRAME_OFFSET,
+            vec_params,
+            elems,
+            32,
+            true,
+        ));
+        // 5: the shared head's rows (the §5.6 `lm_head_rows` dispatch —
+        // full rows; the decision layer's masked argmax consumes them).
+        cmds.push(IndirectCommand::with_arg_offset(
+            "mtp_head_rows",
+            vec![
+                b.lm_head.clone(),
+                b.head_in[pass].clone(),
+                b.logits[pass].clone(),
+                b.arg.clone(),
+            ],
+            crate::two_cb::MtpWindow::FRAME_OFFSET,
+            head_params,
+            head_rows,
+            32,
+            true,
+        ));
+    }
+    cmds
+}
+
+/// Verify one §7.2 source-2 tail's per-pass outputs against the CPU
+/// oracle ([`crate::cpu_ref::mtp_tail_cpu`] — bitwise the host chain's
+/// unmasked stages) within the row-3 tolerance convention. Called by
+/// the daemon after `CB_B` completes (fail-open: any mismatch latches
+/// the loop off) and by the macOS device tests.
+///
+/// # Errors
+/// A descriptive per-pass mismatch message.
+#[cfg(target_os = "macos")]
+pub fn verify_mtp_tail(
+    rt: &crate::device::MetalRuntime,
+    tail: &MtpTailBuffers,
+    weights: &kestrel_core::forward::ModelWeights,
+    hidden0: &[f32],
+    depth: usize,
+    nodes: usize,
+) -> Result<(), String> {
+    let oracle = crate::cpu_ref::mtp_tail_cpu(weights, hidden0, depth)?;
+    for (p, pass) in oracle.iter().enumerate() {
+        let fused = rt.read_f32s(&tail.hidden[p], nodes * pass.fused.len());
+        for (i, (&g, &w)) in fused.iter().zip(&pass.fused).enumerate() {
+            if !stage_close(g, w, 1e-3) {
+                return Err(format!(
+                    "mtp tail pass {p} fused[{i}]: gpu {g} vs oracle {w}"
+                ));
+            }
+        }
+        let logits = rt.read_f32s(&tail.logits[p], pass.logits.len());
+        for (i, (&g, &w)) in logits.iter().zip(&pass.logits).enumerate() {
+            if !stage_close(g, w, 1e-3) {
+                return Err(format!(
+                    "mtp tail pass {p} logits[{i}]: gpu {g} vs oracle {w}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Per-stage fail-open tolerance: the GPU kernels and the CPU mirror
