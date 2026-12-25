@@ -42,8 +42,8 @@ fn main() {
         let armed = i % 2 == 1;
         let inputs = WindowInputs {
             alpha_ngram: alpha,
-            mtp_available: false,
-            alpha_mtp: None,
+            mtp_available: true,
+            alpha_mtp: Some(alpha),
             mtp_kmax: 3,
             d_mtp_cap: 3,
             w_cap: 8,
