@@ -2,16 +2,33 @@
 //! grouping (§5.3 `route_select_sort`), the expert-union overlap ρ
 //! measured on recorded routing traces, and the D12 `W_max` decision.
 //!
+//! It also carries the §7.4 cost-aware window controller itself (§12
+//! Days 17–20, the row's "cost-aware controller" noun): the
+//! per-iteration pick of [`WindowPick`] `(mode, W_cap, d_mtp)` among
+//! the plan's "precompiled ICB variants (`Tree W≤8`, `ExactCopy W=16`)"
+//! by the §7.4 gain formula
+//!
+//! ```text
+//! gain = E_committed(W, α_src) / ( (D + S + R·m_est(W) + B_draft) · 1.08 / BW )
+//! ```
+//!
+//! with the §7.1 union model `m(W) = 1 + (m_ind(W)−1)·(1−ρ)`, the §11.2
+//! `E = (1−α^W)/(1−α)`, and the §11 roofline guard
+//! `time = max(bytes·1.08/BW, FLOPs/2.5 TFLOPS)` — the gap thread's
+//! "≈1 µs" decision (§7.4).
+//!
 //! The plan assigns the controller to `kestrel-core` (§14 "model,
 //! state, snapshots, controller"). These are the host-side reference
 //! semantics the GPU `route_select_sort` kernel (§5.3, slice 2) and the
 //! gap-thread controller (§7.4) must reproduce: a counting sort into
-//! expert-major lists so each expert streams once (errata E6), and the
+//! expert-major lists so each expert streams once (errata E6), the
 //! ρ estimator that turns the Days 4–8 routing traces into the D12
-//! `W_max` decision.
+//! `W_max` decision, and the gain argmax the daemon's verify loop runs
+//! per iteration.
 
 use crate::config::ModelConfig;
 use crate::forward::RoutingTraceRecorder;
+use crate::tree::TREE_W_MAX;
 
 /// One expert's routed work: `(node, route_weight)` pairs in node order.
 pub type ExpertGroup = (u32, Vec<(u32, f32)>);
@@ -220,6 +237,286 @@ pub fn measure_trace(
         m_est,
         w_cap: w_cap_decision(rho_mean),
     }
+}
+
+/// §7.4 window-controller constants: the §0.3 byte split and §11
+/// roofline numbers the gain denominator needs. The daemon serves the
+/// plan's target model, so it uses [`TrafficModel::default`]; the
+/// fields are parameters so the core tests can pin the formula against
+/// the plan's own worked anchors and sweep regimes around them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrafficModel {
+    /// Dense per-iteration bytes `D + S` (§0.3: non-routed 1.24 GB +
+    /// per-iteration state/KV 0.19 GB).
+    pub dense_bytes: f32,
+    /// One token's routed read `R` (§0.3: 0.56 GB at 4.5 bpw) —
+    /// scaled by the §7.1 union multiplier `m(W)`.
+    pub routed_bytes: f32,
+    /// Sustained GEMV bandwidth (§11: 90 GB/s, 75 % of peak).
+    pub bandwidth_bps: f32,
+    /// Dispatch-gap/tail overhead factor (§11: 1.08).
+    pub overhead: f32,
+    /// Per-token compute (§10.1: ≈6 GFLOP/token), scaled by the
+    /// window width in the roofline guard.
+    pub flops_per_token: f32,
+    /// Achieved matmul ceiling (errata E5: 2.5 TFLOPS on M4).
+    pub flops_ceiling: f32,
+    /// One MTP draft step's incremental bytes (§0.3: ≈0.27 GB/draft
+    /// step, "highest-risk assumption") — the `B_draft(d)` term.
+    pub mtp_draft_bytes: f32,
+}
+
+impl Default for TrafficModel {
+    fn default() -> Self {
+        Self {
+            dense_bytes: 1.24e9 + 0.19e9,
+            routed_bytes: 0.56e9,
+            bandwidth_bps: 90.0e9,
+            overhead: 1.08,
+            flops_per_token: 6.0e9,
+            flops_ceiling: 2.5e12,
+            mtp_draft_bytes: 0.27e9,
+        }
+    }
+}
+
+/// §7.4 expected committed tokens per verify iteration,
+/// `E = (1−α^W)/(1−α)` (§11.2). A verify iteration always commits its
+/// correction, so `E(0, α) = 1`; α = 0 accepts no drafts (E = 1, the
+/// raw-decode anchor); α ≥ 1 is the perfect-acceptance limit (E = W).
+#[must_use]
+pub fn e_committed(w: usize, alpha: f32) -> f32 {
+    if w == 0 {
+        return 1.0;
+    }
+    if alpha >= 1.0 {
+        return w as f32;
+    }
+    (1.0 - alpha.powi(i32::try_from(w).unwrap_or(i32::MAX))) / (1.0 - alpha)
+}
+
+/// §7.1 union multiplier for a window of `w` nodes:
+/// `m(W) = 1 + (m_ind(W)−1)·(1−ρ)` where
+/// `m_ind(W) = n_experts·(1−((n−top_k)/n)^W)/top_k` is the
+/// independent-routing multiplier (the [`expected_unique_experts`]
+/// union divided by `top_k`) and ρ is the measured routing overlap.
+/// At `W = 1` (or ρ = 1) the window reads one token's Top-8: m = 1.
+#[must_use]
+pub fn union_multiplier(w: usize, rho: f32, n_experts: usize, top_k: usize) -> f32 {
+    if w <= 1 || n_experts == 0 || top_k == 0 {
+        return 1.0;
+    }
+    let m_ind = expected_unique_experts(w, n_experts, top_k) / top_k.max(1) as f32;
+    1.0 + (m_ind - 1.0) * (1.0 - rho.clamp(0.0, 1.0))
+}
+
+/// Shared evaluation geometry for the §7.4 gain: the byte/roofline
+/// model plus the routing geometry the §7.1 union multiplier needs.
+#[derive(Clone, Copy)]
+struct GainGeom<'a> {
+    traffic: &'a TrafficModel,
+    n_experts: usize,
+    top_k: usize,
+}
+
+/// One verify iteration's gain (§7.4): expected committed tokens over
+/// the iteration's roofline time. `w` is the verified window width
+/// (tree nodes or chain positions), `d` the MTP draft depth inside it
+/// (its drafts add `B_draft` bytes; their acceptance credit comes from
+/// `alpha_mtp`, `None` = unmeasured → no credit), and `rho` the
+/// measured overlap for the window's routing union.
+fn window_gain(
+    w: usize,
+    d: usize,
+    alpha_src: f32,
+    alpha_mtp: Option<f32>,
+    rho: f32,
+    geom: &GainGeom<'_>,
+) -> f32 {
+    let traffic = geom.traffic;
+    // Mixed-source numerator: the n-gram-drafted prefix plus the MTP
+    // depth's own acceptance, minus the correction both E terms count
+    // (one verify iteration commits one correction).
+    let mtp_alpha = alpha_mtp.unwrap_or(0.0);
+    let e = (e_committed(w - d, alpha_src) + e_committed(d, mtp_alpha) - 1.0).max(1.0);
+    let bytes = traffic.dense_bytes
+        + traffic.routed_bytes * union_multiplier(w, rho, geom.n_experts, geom.top_k)
+        + traffic.mtp_draft_bytes * d as f32;
+    let time = (bytes * traffic.overhead / traffic.bandwidth_bps)
+        .max(traffic.flops_per_token * w as f32 / traffic.flops_ceiling);
+    e / time
+}
+
+/// The §7.4 pick among the plan's "precompiled ICB variants (`Tree
+/// W≤8`, `ExactCopy W=16`)": enumerate every eligible variant's
+/// `(W, d_mtp)` and return the gain-maximizing one (ties keep the
+/// first candidate — trees sweep ascending `W` then `d`, so a tie
+/// resolves to the smallest, most conservative window).
+///
+/// Eligibility: the tree sweeps `W ∈ 1..=w_cap` with
+/// `d ∈ 0..=min(d_mtp_cap, mtp_kmax)` (MTP depths only when the
+/// §7.2 source-2 chain supplies drafts — `mtp_available`; an
+/// unmeasured `alpha_mtp` still enumerates but never wins, since its
+/// drafts cost `B_draft` for zero E credit); the §7.3 Linear
+/// Exact-Copy Chain sweeps its single `W = exact_copy_window` when —
+/// and only when — the §7.2.1 trigger is armed (`exact_copy_armed`:
+/// the α gate plus the unique Tier 0/1 4-gram match, conditions the
+/// caller probes). The chain's gain uses `rho_copy` — the plan
+/// attributes verbatim-copy spans their own "high temporal locality
+/// (ρ ≥ 0.5)" (§7.2.1) — while the tree uses `rho`.
+///
+/// The caller owns the §3.1 bindings: `w_cap` is the governor's
+/// `W_max` (8 as modeled, 4 throttled), `d_mtp_cap` its `d_mtp` cap
+/// (3 nominal, 1 throttled), and `exact_copy_window` the chain's
+/// thermal-bound window (16 nominal, 4 throttled — the daemon's
+/// established de-rate). `rho` is the conservative 0.0 until
+/// multi-node verify windows measure the overlap (§7.1's ρ model then
+/// prices the union; the D12 offline measurement feeds it the same
+/// way).
+#[must_use]
+pub fn pick_window(inputs: &WindowInputs) -> WindowPick {
+    let geom = GainGeom {
+        traffic: &inputs.traffic,
+        n_experts: inputs.n_experts,
+        top_k: inputs.top_k,
+    };
+    let w_max = inputs.w_cap.clamp(1, TREE_W_MAX);
+    let d_max = if inputs.mtp_available {
+        inputs.d_mtp_cap.min(inputs.mtp_kmax)
+    } else {
+        0
+    };
+    let mut best: Option<WindowPick> = None;
+    for w in 1..=w_max {
+        for d in 0..=d_max.min(w - 1) {
+            let gain = window_gain(
+                w,
+                d,
+                inputs.alpha_ngram,
+                inputs.alpha_mtp,
+                inputs.rho,
+                &geom,
+            );
+            let pick = WindowPick {
+                mode: WindowMode::HybridTree,
+                w_cap: w,
+                d_mtp: d,
+                gain,
+            };
+            if best.is_none_or(|b| gain > b.gain) {
+                best = Some(pick);
+            }
+        }
+    }
+    let tree = best.unwrap_or(WindowPick {
+        mode: WindowMode::HybridTree,
+        w_cap: 1,
+        d_mtp: 0,
+        gain: 0.0,
+    });
+    if inputs.exact_copy_armed && inputs.exact_copy_window > 0 {
+        let gain = window_gain(
+            inputs.exact_copy_window,
+            0,
+            inputs.alpha_ngram,
+            None,
+            inputs.rho_copy,
+            &geom,
+        );
+        if gain > tree.gain {
+            return WindowPick {
+                mode: WindowMode::ExactCopy,
+                w_cap: inputs.exact_copy_window,
+                d_mtp: 0,
+                gain,
+            };
+        }
+    }
+    tree
+}
+
+/// §7.4 pick variants — the plan's "precompiled ICB variants (`Tree
+/// W≤8`, `ExactCopy W=16`)".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMode {
+    /// §7.3 "Hybrid Tree (`W ≤ 8`)": the merged n-gram (+ MTP, once the
+    /// §7.2 source-2 chain lands) draft tree.
+    HybridTree,
+    /// §7.3 "Linear Exact-Copy Chain (`W = 16`)": the §7.2.1
+    /// long-span verbatim chain.
+    ExactCopy,
+}
+
+impl WindowMode {
+    /// Stable name for stats surfaces and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HybridTree => "hybrid_tree",
+            Self::ExactCopy => "exact_copy",
+        }
+    }
+}
+
+/// The §7.4 controller's per-iteration decision
+/// `(mode, W_cap, d_mtp)` plus the gain it was picked for (expected
+/// tok/s under the §7.4 formula — the quantity to compare against the
+/// row's ≥80 tok/s exit gate once real traces run).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowPick {
+    /// The ICB variant to run this iteration.
+    pub mode: WindowMode,
+    /// The window cap: tree nodes for [`WindowMode::HybridTree`], the
+    /// chain's linear length for [`WindowMode::ExactCopy`].
+    pub w_cap: usize,
+    /// MTP draft depth (§6 "d∈{0..3}"): the depth the tree's MTP
+    /// branch drafts at once the §7.2 source-2 chain supplies drafts;
+    /// 0 until then.
+    pub d_mtp: usize,
+    /// The winning variant's gain (§7.4 formula, expected tok/s).
+    pub gain: f32,
+}
+
+/// The §7.4 controller's measured inputs — every field is a quantity
+/// the daemon already tracks (session α EMAs, governor caps, config
+/// geometry) or a documented plan constant ([`TrafficModel`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowInputs {
+    /// The n-gram source's §7.4 α EMA (`NgramAlpha::value`), both the
+    /// tree numerator's α and the §7.2.1 arm gate's quantity.
+    pub alpha_ngram: f32,
+    /// Whether the §7.2 source-2 MTP chain supplies draft nodes.
+    /// `false` until the chain lands; the pick then carries `d_mtp`.
+    pub mtp_available: bool,
+    /// The MTP source's §7.4 α EMA, once its acceptance is measured.
+    /// `None` = unmeasured: MTP candidates enumerate but never win
+    /// (0.27 GB/step of `B_draft` for zero E credit).
+    pub alpha_mtp: Option<f32>,
+    /// The model's MTP `K_max` (`ModelConfig::mtp_kmax`, §4.1).
+    pub mtp_kmax: usize,
+    /// The governor's §3.1 `d_mtp` cap (3 nominal, 1 throttled).
+    pub d_mtp_cap: usize,
+    /// The governor's §3.1 `W_max` (8 as modeled, 4 throttled).
+    pub w_cap: usize,
+    /// The §7.2.1 trigger armed: α over the 0.85 gate AND a unique,
+    /// token-verified 4-gram match inside a bulk-inserted Tier 0/1
+    /// span (the caller probes the matcher).
+    pub exact_copy_armed: bool,
+    /// The chain's window: `EXACT_COPY_W` (16) nominal, the §3.1
+    /// thermal de-rate (4) throttled.
+    pub exact_copy_window: usize,
+    /// Measured routing overlap ρ for tree windows (§7.1); 0.0 is the
+    /// conservative column until multi-node windows measure it.
+    pub rho: f32,
+    /// Routing overlap on verbatim-copy spans (§7.2.1: "high temporal
+    /// locality (ρ ≥ 0.5)").
+    pub rho_copy: f32,
+    /// Routed-expert count (`ModelConfig::n_experts`).
+    pub n_experts: usize,
+    /// Router Top-k (`ModelConfig::top_k`).
+    pub top_k: usize,
+    /// The §0.3/§11 byte + roofline constants.
+    pub traffic: TrafficModel,
 }
 
 #[cfg(test)]
