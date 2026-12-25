@@ -963,3 +963,132 @@ kernel void route_select_sort(device const RouteSel* sels [[buffer(0)]],
         summary[0] = u;
     }
 }
+
+// ---- §5.6 head + sampler (Days 21–23: the masked head + fused
+//      sampler) ----
+//
+// The decode head's §5.6 pair plus the fused sampler, dispatched inside
+// the static CB_B after the final RMSNorm: `lm_head_full` runs the
+// full-vocab distribution (free-text spans — §5.6 "predicated; early-
+// exits … unless a full distribution is needed"), `lm_head_masked`
+// computes logits only for the grammar allowed-set's rows — the mask
+// bit gates every weight-row read, so a disallowed row never touches
+// `W` (§9 masked head: "reads kilobytes instead of ≈190 MB") — and
+// `sample_mask` applies the §9 fused bitmask AND (disallowed logits →
+// -inf, the `apply_mask_row_cpu` semantics), which makes the logits
+// buffer coherent under both arms: armed, the masked head wrote the
+// allowed rows and the sampler -inf's the rest; unarmed, the full head
+// wrote everything and the sampler is predicated off. The
+// `sample_argmax_part` / `sample_argmax_final` pair reduces the
+// post-mask logits to the §9 masked-row argmax — first strict maximum,
+// the host's tie-break (ascending chunks partition the rows in order,
+// each chunk scans ascending, the final combine keeps the earliest
+// chunk on a tie, so the reduction is the sequential scan).
+//
+// Every kernel reads the head window binding (the Frame bytes 80..84 —
+// §6.6 "dynamic state flows only through the argument buffer", §5.1
+// "maximum-size grids with early-exit predication ... never by
+// re-encoding") and bakes its geometry into a static params buffer
+// (the ICB slot after the data buffers). The mask row rides its own
+// buffer (one §9 row: vocab bits), staged per iteration by the daemon.
+
+struct HeadFrameWindow { uint mask_armed; };
+struct HeadVecStatic   { uint n; };
+struct HeadMatStatic   { uint rows; uint cols; };
+struct HeadArgStatic   { uint n; uint chunks; };
+
+// The §5.6 `lm_head_full` variant: the full-vocab head, predicated off
+// when the grammar arms the masked head this iteration.
+kernel void lm_head_full(device const float* W [[buffer(0)]],
+                         device const float* x [[buffer(1)]],
+                         device float* y [[buffer(2)]],
+                         constant HeadFrameWindow& w [[buffer(3)]],
+                         constant HeadMatStatic& s [[buffer(4)]],
+                         uint r [[thread_position_in_grid]]) {
+    if (w.mask_armed != 0u) return;
+    if (r >= s.rows) return;
+    float acc = 0.0f;
+    for (uint k = 0u; k < s.cols; k++) {
+        acc += W[r * s.cols + k] * x[k];
+    }
+    y[r] = acc;
+}
+
+// The §5.6 `lm_head_rows` masked head: the mask bit gates the weight
+// row read — a thread whose row the grammar disallows returns before
+// the first `W` load, an allowed row computes the same ascending dot
+// the full head runs (bitwise the oracle's row).
+kernel void lm_head_masked(device const float* W [[buffer(0)]],
+                           device const float* x [[buffer(1)]],
+                           device float* y [[buffer(2)]],
+                           device const ulong* mask [[buffer(3)]],
+                           constant HeadFrameWindow& w [[buffer(4)]],
+                           constant HeadMatStatic& s [[buffer(5)]],
+                           uint r [[thread_position_in_grid]]) {
+    if (w.mask_armed == 0u) return;
+    if (r >= s.rows) return;
+    if (((mask[r >> 6u] >> (r & 63u)) & 1ul) == 0ul) return;
+    float acc = 0.0f;
+    for (uint k = 0u; k < s.cols; k++) {
+        acc += W[r * s.cols + k] * x[k];
+    }
+    y[r] = acc;
+}
+
+// The §9 fused sampler: the bitmask AND over the logits buffer
+// (disallowed → -inf). Predicated off unarmed — the full head's
+// distribution is already unconstrained.
+kernel void sample_mask(device float* logits [[buffer(0)]],
+                        device const ulong* mask [[buffer(1)]],
+                        constant HeadFrameWindow& w [[buffer(2)]],
+                        constant HeadVecStatic& s [[buffer(3)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (w.mask_armed == 0u) return;
+    if (i >= s.n) return;
+    if (((mask[i >> 6u] >> (i & 63u)) & 1ul) == 0ul) {
+        logits[i] = -INFINITY;
+    }
+}
+
+// The §9 masked-row argmax, pass 1: one thread per 256-token chunk
+// scans its span ascending and reduces it to (max, first index).
+kernel void sample_argmax_part(device const float* logits [[buffer(0)]],
+                               device float* part_max [[buffer(1)]],
+                               device uint* part_idx [[buffer(2)]],
+                               constant HeadArgStatic& s [[buffer(3)]],
+                               uint c [[thread_position_in_grid]]) {
+    if (c >= s.chunks) return;
+    uint start = c * 256u;
+    uint end = min(start + 256u, s.n);
+    float best = -INFINITY;
+    uint idx = 0u;
+    for (uint i = start; i < end; ++i) {
+        float v = logits[i];
+        if (v > best) {
+            best = v;
+            idx = i;
+        }
+    }
+    part_max[c] = best;
+    part_idx[c] = idx;
+}
+
+// The §9 masked-row argmax, pass 2: one thread combines the chunk
+// partials in order — strict-greater keeps the earliest chunk on a tie,
+// so the reduction is the sequential first-strict-maximum scan.
+kernel void sample_argmax_final(device const float* part_max [[buffer(0)]],
+                                device const uint* part_idx [[buffer(1)]],
+                                device uint* out [[buffer(2)]],
+                                constant HeadArgStatic& s [[buffer(3)]],
+                                uint i [[thread_position_in_grid]]) {
+    if (i != 0u) return;
+    float best = -INFINITY;
+    uint idx = 0u;
+    for (uint c = 0u; c < s.chunks; ++c) {
+        if (part_max[c] > best) {
+            best = part_max[c];
+            idx = part_idx[c];
+        }
+    }
+    out[0] = idx;
+}
