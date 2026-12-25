@@ -58,6 +58,12 @@ jobs:
         run: cargo test -p kestrel-metal --test mtp_tail --locked
       - name: Row 17-20 mtp tail verify share bench
         run: cargo test -p kestreld --bench mtp_tail --locked
+      - name: Row 21-23 masked head structure + oracle pins
+        run: cargo test -p kestrel-metal --test masked_head --locked
+      - name: Row 21-23 forced token daemon e2e
+        run: cargo test -p kestreld --test forced_tokens --locked
+      - name: Row 21-23 head-sampler gap share bench
+        run: cargo test -p kestreld --bench head_sampler --locked
       - name: Row 3 layer-0 + decode-stack graph (structure + oracle pins)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
       - name: Deny
@@ -139,5 +145,11 @@ jobs:
         run: cargo test -p kestrel-metal --test mtp_tail --locked
       - name: Row 17-20 mtp tail verify share bench
         run: cargo test -p kestreld --bench mtp_tail --locked
+      - name: Row 21-23 masked head structure + oracle pins
+        run: cargo test -p kestrel-metal --test masked_head --locked
+      - name: Row 21-23 forced token daemon e2e
+        run: cargo test -p kestreld --test forced_tokens --locked
+      - name: Row 21-23 head-sampler gap share bench
+        run: cargo test -p kestreld --bench head_sampler --locked
       - name: Row 3 layer-0 + decode-stack graph (device tests run when a device exists)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
