@@ -25,3 +25,7 @@ harness = false
 [[bench]]
 name = "stack_encode"
 harness = false
+
+[[bench]]
+name = "ngram_draft"
+harness = false
