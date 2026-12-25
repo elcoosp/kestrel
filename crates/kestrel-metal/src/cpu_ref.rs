@@ -1050,6 +1050,9 @@ pub struct StackOracle {
     pub layers: Vec<StackLayerMirror>,
     /// The §5.6 head output `lm_head · rmsnorm(final_norm, hidden)`.
     pub logits: Vec<f32>,
+    /// The stream right after the §6.3 `engram_fuse` prologue (when the
+    /// iteration staged engram rows) — the `CB_B` layers' input.
+    pub engram_fused: Option<Vec<f32>>,
 }
 
 /// One GDN layer's mirror (the per-layer body of
@@ -1143,6 +1146,25 @@ fn stack_layer_cpu(
 ///
 /// # Errors
 /// See the struct docs.
+/// §6.2 engram staging for one decode-stack iteration (the Days 13–16
+/// `engram_fuse` seam): the rows the gap-thread gather dequantized out
+/// of the §4.3 Class-F table, staged for the `CB_B` prologue
+/// (`engram_fuse` adds their gated sum into the stream, §6.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StackEngram {
+    /// Gathered row vectors, row-major `rows × d_model` f32.
+    pub table: Vec<f32>,
+    /// One staged slot index per round (`hash % rows`; the gather writes
+    /// each row's slot directly so the kernel's modulo lands on it).
+    pub hashes: Vec<u32>,
+    /// Per-row gain scales (§4.3 row gain; 1.0 for the synthetic table).
+    pub scales: Vec<f32>,
+}
+
+/// # Errors
+/// A descriptive mismatch message when the token is out of vocab, the
+/// pre-state/selection/KV-view counts disagree with the config, or the
+/// stack mirror fails a layer.
 pub fn decode_stack_cpu(
     config: &kestrel_core::ModelConfig,
     weights: &kestrel_core::forward::ModelWeights,
@@ -1150,6 +1172,7 @@ pub fn decode_stack_cpu(
     pre_states: &[Vec<f32>],
     selections: &[Vec<(u32, f32)>],
     kv: &DecodeKv,
+    engram: Option<&StackEngram>,
 ) -> Result<StackOracle, String> {
     weights
         .validate(config)
@@ -1187,6 +1210,11 @@ pub fn decode_stack_cpu(
     let mut layers = Vec::with_capacity(config.n_layers);
     let mut gdn_ordinal = 0usize;
     let mut qsa_ordinal = 0usize;
+    // §6.3: `CB_B`'s prologue is the `engram_fuse` gating add — the same
+    // boundary the graph builder puts it at (after `CB_A`'s layer
+    // blocks, before layer 2's).
+    let cb_a_boundary = crate::graph::stack_cb_a_boundary(config.n_layers);
+    let mut engram_fused: Option<Vec<f32>> = None;
     for (l, lw) in weights.layers.iter().enumerate() {
         let layer = if config.is_qsa_layer(l) {
             let view = kv
@@ -1210,6 +1238,13 @@ pub fn decode_stack_cpu(
         };
         x.clone_from(layer.post_moe());
         layers.push(layer);
+        if l + 1 == cb_a_boundary
+            && let Some(e) = engram
+        {
+            let rows = e.table.len() / config.d_model.max(1);
+            engram_fuse_cpu(&e.table, rows, config.d_model, &e.hashes, &e.scales, &mut x);
+            engram_fused = Some(x.clone());
+        }
     }
     // §5.6 head: the same final norm + `lm_head` the real forward's
     // `ForwardState::logits` runs over the post-stack hidden.
@@ -1220,6 +1255,7 @@ pub fn decode_stack_cpu(
         embed_row,
         layers,
         logits,
+        engram_fused,
     })
 }
 
