@@ -79,7 +79,7 @@ fn structure_demo() {
             proj_out: vec![row.clone(); k],
             head_in: vec![row.clone(); k],
             logits: vec![logits; k],
-            arg: vec![0u8; 80],
+            arg: vec![0u8; 96],
         };
         let cmds = kestrel_metal::graph::mtp_tail_commands(&tail, d, v, k, 1);
         for seg in cmds.chunks(5) {
