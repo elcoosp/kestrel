@@ -9,7 +9,7 @@
 //! throughput, a draft that disagrees must never bend the stream.
 
 use kestrel_core::tree::{
-    Decision, DraftTree, TREE_W_MAX, TreeVerifier, TreeVerifyOutput, masked_argmax,
+    Decision, DraftTree, NodeSource, TREE_W_MAX, TreeVerifier, TreeVerifyOutput, masked_argmax,
 };
 use kestrel_core::{ForwardCapture, ForwardState, ModelConfig, ModelWeights};
 
@@ -118,7 +118,7 @@ fn verify_iteration(
     let mut tree = DraftTree::root(argmax(&session.logits(weights)), 0);
     let mut parent = 0usize;
     for &d in drafts {
-        if let Some(idx) = tree.add_child(parent, d, 0) {
+        if let Some(idx) = tree.add_child(parent, d, 0, NodeSource::Ngram) {
             parent = idx;
         }
     }
@@ -282,12 +282,22 @@ fn branching_tree_takes_the_matching_branch() {
     let mut tree = DraftTree::root(seed, 0);
     let wrong_a = alt(config.vocab, &[reference[1]]);
     let wrong_b = alt(config.vocab, &[reference[1], wrong_a]);
-    let a = tree.add_child(0, wrong_a, 0).expect("sibling a");
-    let _good = tree.add_child(0, reference[1], 0).expect("matching branch");
-    let _b = tree.add_child(0, wrong_b, 0).expect("sibling b");
+    let a = tree
+        .add_child(0, wrong_a, 0, NodeSource::Ngram)
+        .expect("sibling a");
+    let _good = tree
+        .add_child(0, reference[1], 0, NodeSource::Ngram)
+        .expect("matching branch");
+    let _b = tree
+        .add_child(0, wrong_b, 0, NodeSource::Ngram)
+        .expect("sibling b");
     // Branches under a rejected sibling are never walked.
-    let _ = tree.add_child(a, wrong_a, 0).expect("a's subtree");
-    let _ = tree.add_child(a, wrong_b, 0).expect("a's subtree");
+    let _ = tree
+        .add_child(a, wrong_a, 0, NodeSource::Ngram)
+        .expect("a's subtree");
+    let _ = tree
+        .add_child(a, wrong_b, 0, NodeSource::Ngram)
+        .expect("a's subtree");
 
     let masks = vec![None; tree.len()];
     let mut verifier = TreeVerifier::new(&tree, &masks, 7);
@@ -342,7 +352,9 @@ fn grammar_mask_forces_the_correction_and_detects_dead_ends() {
     let a_idx = usize::try_from(allowed).unwrap_or(0);
     row[a_idx / 64] |= 1u64 << (a_idx % 64);
     let mut tree = DraftTree::root(seed, 0);
-    let _child = tree.add_child(0, banned, 0).expect("draft");
+    let _child = tree
+        .add_child(0, banned, 0, NodeSource::Ngram)
+        .expect("draft");
     let masks = vec![Some(row), None];
     let mut verifier = TreeVerifier::new(&tree, &masks, 7);
     let decision = verifier.decide(&session.logits(&weights));
@@ -374,14 +386,14 @@ fn tree_and_burst_caps_bound_the_walk() {
     let mut last = 0usize;
     for _ in 0..TREE_W_MAX {
         let token = u32::try_from(tree.len()).unwrap_or(u32::MAX) + 1;
-        match tree.add_child(last, token, 0) {
+        match tree.add_child(last, token, 0, NodeSource::Ngram) {
             Some(idx) => last = idx,
             None => break,
         }
     }
     assert_eq!(tree.len(), TREE_W_MAX, "node cap pins the §7.3 W ≤ 8 tree");
     assert!(
-        tree.add_child(last, 9_999, 0).is_none(),
+        tree.add_child(last, 9_999, 0, NodeSource::Ngram).is_none(),
         "no node lands past the cap"
     );
 
