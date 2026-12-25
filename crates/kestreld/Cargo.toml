@@ -47,5 +47,9 @@ harness = false
 name = "mtp_draft"
 harness = false
 
+[[bench]]
+name = "mtp_tail"
+harness = false
+
 [lints]
 workspace = true
