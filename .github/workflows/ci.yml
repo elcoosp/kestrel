@@ -36,6 +36,10 @@ jobs:
         run: cargo test -p kestreld --test row4_ngram_daemon --locked
       - name: Row 17-20 ngram gap-share p99 gate bench
         run: cargo test -p kestrel-metal --bench ngram_draft --locked
+      - name: Row 17-20 tree verify walk pins
+        run: cargo test -p kestreld --test tree_verify_bursts --locked
+      - name: Row 17-20 tree verify gap-share gate bench
+        run: cargo test -p kestreld --bench tree_verify --locked
       - name: Row 3 layer-0 + decode-stack graph (structure + oracle pins)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
       - name: Deny
@@ -95,5 +99,9 @@ jobs:
         run: cargo test -p kestreld --test row4_ngram_daemon --locked
       - name: Row 17-20 ngram gap-share p99 gate bench
         run: cargo test -p kestrel-metal --bench ngram_draft --locked
+      - name: Row 17-20 tree verify walk pins
+        run: cargo test -p kestreld --test tree_verify_bursts --locked
+      - name: Row 17-20 tree verify gap-share gate bench
+        run: cargo test -p kestreld --bench tree_verify --locked
       - name: Row 3 layer-0 + decode-stack graph (device tests run when a device exists)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
