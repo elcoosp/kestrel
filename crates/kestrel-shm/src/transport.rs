@@ -37,14 +37,6 @@ pub fn detect_page_size() -> usize {
 
 // ---------- Engram tier — three-level memory hierarchy per architecture §13.1 / Days 13-16 ----------
 
-/// Engram tier levels: HOT (SHM), WARM (file-backed), COLD (disk/persistent)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EngramTier {
-    Hot,  // In shared memory, nearest to GPU, lowest latency
-    Warm, // File-backed via F_RDADVISE/MADV_DONTNEED, moderate latency
-    Cold, // On-disk, paged out, highest latency but unlimited capacity
-}
-
 // ---------- NgramIndex — Days 17-20 n-gram hash table ----------
 
 /// N-gram hash table for speculative decoding (CPU-side index).
@@ -320,18 +312,6 @@ impl Tier1Index {
             }
         }
     }
-}
-
-// ---------- Speculative modes and DFA — Days 17-20 grammar-constrained sampling ----------
-
-/// Speculative modes from the cost-aware controller
-pub enum SpeculativeMode {
-    /// No speculation (W=1, pure decode)
-    None,
-    /// Tree search with W tokens
-    Tree(u32),
-    /// `ExactCopy` linear chain W=16 tokens
-    ExactCopy,
 }
 
 // NOTE: a duplicate dead `Dfa`/`DfaState`/`DfaTransition` set used to live
@@ -907,9 +887,10 @@ pub fn uds_hello_ack(socket_fd: std::os::raw::c_int) -> io::Result<()> {
     uds_client_hello(socket_fd)
 }
 
-// ---------------------------------------------------------------------------
-// ExactCopy W=16 linear variant for speculative decoding (Days 17-20)
-// ---------------------------------------------------------------------------
+// NOTE: a section header for an "ExactCopy W=16 linear variant" used to
+// sit above this test module with no implementation behind it — the Days
+// 17–20 row's ExactCopy ICB variant is not built yet (row drift, tracked
+// in the PR body). The DFA implementation is `kestrel_grammar::DFA`.
 
 #[cfg(test)]
 mod tests {
