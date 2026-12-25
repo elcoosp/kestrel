@@ -21,7 +21,7 @@
 
 use std::time::Instant;
 
-use kestrel_core::{Decision, DraftTree, TreeVerifier};
+use kestrel_core::{Decision, DraftTree, NodeSource, TreeVerifier};
 use kestrel_metal::cpu_ref::{NGRAM_SLOTS, ngram_bulk_insert_cpu, ngram_draft_cpu};
 
 fn percent(sorted: &[u128], p: f64) -> f64 {
@@ -75,7 +75,7 @@ fn main() {
                 if tree.len() >= 8 {
                     break;
                 }
-                tree.add_child(i, token, 0);
+                tree.add_child(i, token, 0, NodeSource::Ngram);
             }
             i += 1;
         }
