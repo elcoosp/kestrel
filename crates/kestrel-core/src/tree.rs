@@ -36,6 +36,125 @@
 /// (accepted path + correction).
 pub const TREE_W_MAX: usize = 8;
 
+/// §7.2.1/§7.3 exact-copy window: "Linear Exact-Copy Chain (`W = 16`)"
+/// — root (the last committed token) plus up to [`EXACT_COPY_W`] − 1
+/// verbatim continuation tokens, no branching (`d_mtp = 0`). The
+/// committed burst spans consecutive §2.2 slots (one `E2aSlot` carries
+/// 8 tokens; a full 15-acceptance burst publishes as two).
+pub const EXACT_COPY_W: usize = 16;
+
+/// §7.2.1 arm gate: "and `α_ngram > 0.85`" — the n-gram source's
+/// acceptance EMA (§7.4 "α is an EMA per (draft source, …)") must
+/// exceed this before `tree_build` emits the long-span chain. The
+/// comparison is strict (`>`, the plan's own inequality).
+pub const EXACT_COPY_ALPHA_GATE: f32 = 0.85;
+
+/// The §7.4 per-draft-source acceptance EMA (α) for the §7.2 source-1
+/// n-gram drafts — the quantity the §7.2.1 exact-copy trigger gates on.
+/// Seeded at the neutral 0.5 prior and updated with weight 0.3 (the
+/// same weight the §7.4 `m_est` EMA uses) from each verify iteration's
+/// observed acceptance rate `accepted / offered`, where `offered` is
+/// the draft nodes the walk decided over (capped by the walk's
+/// acceptance budget — a budget-truncated walk that accepted everything
+/// it was allowed is a fully accepted observation). An iteration that
+/// offered no draft nodes observes nothing: no source evidence either
+/// way, and the EMA keeps its value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NgramAlpha {
+    value: f32,
+}
+
+impl NgramAlpha {
+    /// The neutral prior: the trigger arms only on measured acceptance.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { value: 0.5 }
+    }
+
+    /// The current EMA value (§7.4 α for the n-gram source).
+    #[must_use]
+    pub const fn value(&self) -> f32 {
+        self.value
+    }
+
+    /// Whether the §7.2.1 arm gate holds (`α_ngram > 0.85`).
+    #[must_use]
+    pub const fn over_gate(&self) -> bool {
+        self.value > EXACT_COPY_ALPHA_GATE
+    }
+
+    /// Fold one verify iteration's outcome into the EMA. `offered == 0`
+    /// (a childless root, a §7.2 miss) observes nothing.
+    pub fn observe(&mut self, accepted: usize, offered: usize) {
+        if offered == 0 {
+            return;
+        }
+        let accepted = u32::try_from(accepted).unwrap_or(u32::MAX) as f32;
+        let offered = u32::try_from(offered).unwrap_or(u32::MAX) as f32;
+        let rate = accepted / offered;
+        self.value = 0.7 * self.value + 0.3 * rate;
+    }
+}
+
+impl Default for NgramAlpha {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// §7.3 `tree_build`'s second topology — the Linear Exact-Copy Chain:
+/// "Triggered exclusively on high-confidence 4-gram Tier 1 file
+/// matches; linear causal mask, zero branching overhead" (§7.2.1: "a
+/// linear 16-token chain (no tree branching, `d_mtp = 0`)"). `copy`
+/// holds the §7.2 index's verbatim continuations of the unique 4-gram
+/// match (the daemon passes `cpu_ref::exact_copy_cpu`'s output); the
+/// builder lays them out as a single root-to-leaf path under the
+/// `min(EXACT_COPY_W, w_cap)` window — the §3.1 governor's thermal
+/// de-rate binds the exact-copy window the same way it binds the tree
+/// window — and steps `step(token, dfa_state)` per drafted token, the
+/// §7.3 build-time grammar prune: a token the DFA cannot step never
+/// enters the chain (a linear chain cannot skip a node, so the chain
+/// truncates at the first invalid token and every node keeps a DFA
+/// state the §7.5 walk's masks key on). `None` when nothing is
+/// draftable (empty copy, every token pruned, or a window too small to
+/// draft into) — the caller falls through to the hybrid-tree path.
+pub fn exact_copy_chain(
+    root_token: u32,
+    root_dfa_state: u32,
+    copy: &[u32],
+    w_cap: usize,
+    step: &mut impl FnMut(u32, u32) -> Option<u32>,
+) -> Option<DraftTree> {
+    let chain_max = copy
+        .len()
+        .min(EXACT_COPY_W - 1)
+        .min(w_cap.saturating_sub(1));
+    let mut nodes = Vec::with_capacity(chain_max + 1);
+    nodes.push(DraftNode {
+        parent: None,
+        depth: 0,
+        token: root_token,
+        dfa_state: root_dfa_state,
+    });
+    let mut dfa_state = root_dfa_state;
+    for &token in copy.iter().take(chain_max) {
+        let Some(next) = step(token, dfa_state) else {
+            break;
+        };
+        dfa_state = next;
+        nodes.push(DraftNode {
+            parent: Some(nodes.len() - 1),
+            depth: u8::try_from(nodes.len()).unwrap_or(u8::MAX),
+            token,
+            dfa_state,
+        });
+    }
+    if nodes.len() <= 1 {
+        return None;
+    }
+    Some(DraftTree { nodes })
+}
+
 /// One §7.3 draft-tree node: parent index (`None` for the root — the
 /// last committed token), depth, the drafted token, and the grammar
 /// state the node's path leaves the session DFA in (the daemon's
