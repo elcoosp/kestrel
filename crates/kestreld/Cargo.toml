@@ -31,5 +31,9 @@ harness = false
 name = "engram_gather"
 harness = false
 
+[[bench]]
+name = "tree_verify"
+harness = false
+
 [lints]
 workspace = true
