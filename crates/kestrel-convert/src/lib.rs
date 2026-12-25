@@ -178,7 +178,7 @@ fn put_half2(buf: &mut [u8], d: f32, m: f32) {
     buf[2..4].copy_from_slice(&f32_to_f16(m).to_le_bytes());
 }
 
-fn get_half2(buf: &[u8]) -> (f32, f32) {
+pub(crate) fn get_half2(buf: &[u8]) -> (f32, f32) {
     (
         f16_to_f32(u16::from_le_bytes([buf[0], buf[1]])),
         f16_to_f32(u16::from_le_bytes([buf[2], buf[3]])),
