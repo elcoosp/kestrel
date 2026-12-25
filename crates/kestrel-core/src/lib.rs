@@ -29,7 +29,8 @@ pub use gdn::{DeferredGdn, GdnGeom, GdnInput, delta_rule_step, prefill_chunk};
 pub use kv::{KvPageBytes, PagedKv, QsaLayerKv, dequantize_q8a32, quantize_q8a32};
 pub use persist::{LoadedSnapshot, PersistError, load_snapshot, save_snapshot, snapshot_key};
 pub use tree::{
-    Decision, DraftNode, DraftTree, TREE_W_MAX, TreeVerifier, TreeVerifyOutput, masked_argmax,
+    Decision, DraftNode, DraftTree, EXACT_COPY_ALPHA_GATE, EXACT_COPY_W, NgramAlpha, TREE_W_MAX,
+    TreeVerifier, TreeVerifyOutput, exact_copy_chain, masked_argmax,
 };
 
 /// Reference to pending replay state for GDN rollback (§8.3).
