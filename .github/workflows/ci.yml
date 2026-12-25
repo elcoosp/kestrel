@@ -26,6 +26,10 @@ jobs:
         run: cargo test -p kestrel-metal --bench two_cb_encode --locked
       - name: Row 3 decode-stack CPU encode gate bench
         run: cargo test -p kestrel-metal --bench stack_encode --locked
+      - name: Row 13-16 ring publish p99 gate bench
+        run: cargo test -p kestrel-shm --bench ring_publish --locked
+      - name: Row 13-16 engram gather p99 gate bench
+        run: cargo test -p kestreld --bench engram_gather --locked
       - name: Row 3 layer-0 + decode-stack graph (structure + oracle pins)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
       - name: Deny
@@ -75,5 +79,9 @@ jobs:
         run: cargo test -p kestrel-metal --bench two_cb_encode --locked
       - name: Row 3 decode-stack CPU encode gate bench
         run: cargo test -p kestrel-metal --bench stack_encode --locked
+      - name: Row 13-16 ring publish p99 gate bench
+        run: cargo test -p kestrel-shm --bench ring_publish --locked
+      - name: Row 13-16 engram gather p99 gate bench
+        run: cargo test -p kestreld --bench engram_gather --locked
       - name: Row 3 layer-0 + decode-stack graph (device tests run when a device exists)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
