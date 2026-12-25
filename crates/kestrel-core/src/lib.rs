@@ -14,11 +14,12 @@ pub mod forward;
 pub mod gdn;
 pub mod kv;
 pub mod persist;
+pub mod tree;
 
 pub use config::{ConfigError, ModelConfig};
 pub use controller::{
-    ExpertMajorGroups, RhoReport, estimate_rho, expected_unique_experts, measure_trace,
-    route_select_sort, w_cap_decision,
+    D12Decision, ExpertMajorGroups, RhoReport, d12_decision, estimate_rho, expected_unique_experts,
+    measure_trace, route_select_sort, w_cap_decision,
 };
 pub use forward::{
     AttnWeights, ForwardCapture, ForwardError, ForwardState, GdnLayerWeights, LayerWeights, Matrix,
@@ -27,6 +28,9 @@ pub use forward::{
 pub use gdn::{DeferredGdn, GdnGeom, GdnInput, delta_rule_step, prefill_chunk};
 pub use kv::{KvPageBytes, PagedKv, QsaLayerKv, dequantize_q8a32, quantize_q8a32};
 pub use persist::{LoadedSnapshot, PersistError, load_snapshot, save_snapshot, snapshot_key};
+pub use tree::{
+    Decision, DraftNode, DraftTree, TREE_W_MAX, TreeVerifier, TreeVerifyOutput, masked_argmax,
+};
 
 /// Reference to pending replay state for GDN rollback (§8.3).
 ///
