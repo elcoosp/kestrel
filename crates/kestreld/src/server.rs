@@ -49,9 +49,10 @@ use crate::governor::{Governor, GovernorLimits, PressureLevel, SharedGovernor};
 
 use kestrel_core::{
     Decision, DraftTree, EXACT_COPY_W, ForwardState, LoadedSnapshot, ModelConfig, ModelWeights,
-    NgramAlpha, PageId, RoutingTraceRecorder, Snapshot, TREE_W_MAX, Tier, TrafficModel,
-    TreeVerifier, WindowInputs, WindowMode, WindowPick, exact_copy_chain, load_snapshot,
-    pick_window, save_snapshot, snapshot_key,
+    MtpStepper, NodeAcceptance, NodeSource, PageId, PruneInputs, RoutingTraceRecorder, Snapshot,
+    SourceAlpha, TREE_W_MAX, Tier, TrafficModel, TreeVerifier, WindowInputs, WindowMode,
+    WindowPick, exact_copy_chain, leaf_admitted, load_snapshot, pick_window, save_snapshot,
+    snapshot_key,
 };
 use kestrel_grammar::{MaskCache, TokenDfa};
 use kestrel_metal::EventSignal;
@@ -146,8 +147,21 @@ struct TreeIteration {
 /// The §7.5 walk's result: the accepted draft path, the correcting
 /// argmax (`None` on §9 grammar exhaustion), and the DFA state after
 /// the last forwarded node.
+/// The n-gram frontier expansion's fixed per-iteration context (the
+/// root's DFA state and commit-time draft, the window cap, and the
+/// §7.4 prune inputs).
+struct FrontierContext<'a> {
+    root_dfa: u32,
+    root_draft: &'a [u32],
+    cap: usize,
+    prune_inputs: &'a PruneInputs,
+}
+
 struct WalkResult {
     accepted: Vec<u32>,
+    /// The accepted path's node indices (the §7.4 per-source α
+    /// attribution and acceptance history read the tree with them).
+    accepted_nodes: Vec<usize>,
     correction: Option<u32>,
     dfa_state: u32,
     dead_end: bool,
@@ -233,7 +247,7 @@ struct Session {
     /// §7.4 α EMA for the n-gram draft source (the §7.2.1 exact-copy
     /// trigger's arm gate, `α_ngram > 0.85`), updated per verify
     /// iteration from the walk's accepted/offered draft nodes.
-    alpha_ngram: NgramAlpha,
+    alpha_ngram: SourceAlpha,
     /// §7.2.1 exact-copy iterations the trigger fired for (the chain was
     /// built and walked instead of the hybrid tree).
     exact_copy_queries: u64,
@@ -242,6 +256,25 @@ struct Session {
     window_picks: u64,
     /// The most recent §7.4 window pick.
     last_pick: Option<WindowPick>,
+    /// §7.4 α EMA for the §7.2 source-2 MTP chain (the pick's `d_mtp`
+    /// credit), updated per verify iteration from the MTP-tagged
+    /// nodes' accepted/offered outcomes.
+    alpha_mtp: SourceAlpha,
+    /// Verify iterations that offered the MTP source draft nodes (its
+    /// α EMA's observation count — zero until the bootstrap chain
+    /// measured it).
+    mtp_observations: u64,
+    /// MTP chain drafts taken (§7.2 "sequential fallback: runs
+    /// `d ∈ {0..3}` passes") — the chains `tree_build` merged.
+    mtp_drafts: u64,
+    /// §7.4 cost-aware node pruning: per-path acceptance history ("prefer
+    /// nodes whose parents were accepted often") the builder's frontier
+    /// preference and leaf admissions read.
+    accept_history: NodeAcceptance,
+    /// §7.4 cost-aware node pruning: draft candidates the leaf admission
+    /// dropped ("drop leaf nodes whose expected expert-union
+    /// contribution exceeds their expected accept value").
+    pruned_nodes: u64,
 }
 
 impl Session {
@@ -263,10 +296,15 @@ impl Session {
             m_est: 0.0,
             gpu_iterations: 0,
             tier_spans: Vec::new(),
-            alpha_ngram: NgramAlpha::new(),
+            alpha_ngram: SourceAlpha::new(),
             exact_copy_queries: 0,
             window_picks: 0,
             last_pick: None,
+            alpha_mtp: SourceAlpha::new(),
+            mtp_observations: 0,
+            mtp_drafts: 0,
+            accept_history: NodeAcceptance::new(),
+            pruned_nodes: 0,
         }
     }
 
@@ -1020,6 +1058,32 @@ impl Daemon {
         self.sessions.get(&sid).map(|s| s.alpha_ngram.value())
     }
 
+    /// §7.4 α EMA of `sid`'s §7.2 source-2 MTP chain (the pick's
+    /// `d_mtp` credit; seeded at the neutral 0.5 prior, updated from
+    /// the MTP-tagged nodes' accepted/offered outcomes per verify
+    /// iteration); `None` for an unknown session.
+    #[must_use]
+    pub fn session_alpha_mtp(&self, sid: u64) -> Option<f32> {
+        self.sessions.get(&sid).map(|s| s.alpha_mtp.value())
+    }
+
+    /// MTP chain drafts `sid`'s verify iterations took (§7.2
+    /// "sequential fallback: runs `d ∈ {0..3}` passes" — the chains
+    /// `tree_build` merged per picked `d_mtp`); `None` for an unknown
+    /// session.
+    #[must_use]
+    pub fn session_mtp_drafts(&self, sid: u64) -> Option<u64> {
+        self.sessions.get(&sid).map(|s| s.mtp_drafts)
+    }
+
+    /// §7.4 cost-aware prune drops `sid`'s builder made (draft
+    /// candidates whose expected expert-union contribution exceeded
+    /// their expected accept value); `None` for an unknown session.
+    #[must_use]
+    pub fn session_pruned_nodes(&self, sid: u64) -> Option<u64> {
+        self.sessions.get(&sid).map(|s| s.pruned_nodes)
+    }
+
     /// §7.4 window picks `sid`'s verify iterations ran (one `(mode,
     /// W_cap, d_mtp)` decision per iteration); `None` for an unknown
     /// session.
@@ -1451,52 +1515,49 @@ impl Daemon {
         sid: u64,
         grammar: Option<&Arc<TokenDfa>>,
         w_cap: usize,
-    ) -> Option<BuiltDraftTree> {
+        d_mtp: usize,
+    ) -> Result<BuiltDraftTree, String> {
         let cap = w_cap.clamp(1, TREE_W_MAX);
         let (seed, root_dfa, root_draft) = {
-            let session = self.sessions.get(&sid)?;
+            let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
             (
-                session.tokens.last().copied()?,
+                session
+                    .tokens
+                    .last()
+                    .copied()
+                    .ok_or("generate: empty session")?,
                 session.dfa_state,
                 session.last_draft.clone(),
             )
         };
         let mut tree = DraftTree::root(seed, root_dfa);
         let mut deep_queries = 0u64;
-        {
-            let session = self.sessions.get(&sid)?;
-            // Breadth-first expansion: children append after their
-            // parent, so an index walk visits the tree level by level.
-            let mut i = 0usize;
-            while i < tree.len() && tree.len() < cap {
-                let dfa_state = tree.node(i).map_or(root_dfa, |n| n.dfa_state);
-                let drafts: Vec<u32> = if i == 0 {
-                    root_draft.clone()
-                } else {
-                    let path = tree.path_tokens(i);
-                    deep_queries += 1;
-                    ngram_draft_cpu(&session.ngram_table, &path, path.len().saturating_sub(1))
-                };
-                for token in drafts {
-                    if tree.len() >= cap {
-                        break;
-                    }
-                    let child_dfa = match grammar {
-                        Some(dfa) => {
-                            let next =
-                                dfa.step(usize::try_from(dfa_state).unwrap_or(usize::MAX), token);
-                            match next {
-                                Some(s) => u32::try_from(s).unwrap_or(u32::MAX),
-                                None => continue,
-                            }
-                        }
-                        None => dfa_state,
-                    };
-                    tree.add_child(i, token, child_dfa);
-                }
-                i += 1;
-            }
+        let mut pruned = 0u64;
+        // §7.4 prune inputs: the same conservative ρ column and plan
+        // constants the pick prices the tree with.
+        let prune_inputs = PruneInputs {
+            traffic: TrafficModel::default(),
+            rho: 0.0,
+            n_experts: self.config.n_experts,
+            top_k: self.config.top_k,
+        };
+        // §7.2 source-2 MTP chain (§7.3 "Merges n-gram branch + MTP
+        // branch"): the picked `d_mtp` drafts attach FIRST — the pick
+        // paid their `B_draft`, so the picked depth binds — and the
+        // n-gram branch fills the remaining slots, deduping into the
+        // chain's shared prefixes.
+        if d_mtp > 0 {
+            pruned += self.attach_mtp_chain(sid, grammar, &mut tree, d_mtp, &prune_inputs)?;
         }
+        let frontier = FrontierContext {
+            root_dfa,
+            root_draft: &root_draft,
+            cap,
+            prune_inputs: &prune_inputs,
+        };
+        let (deep, dropped) = self.expand_ngram_frontier(sid, grammar, &frontier, &mut tree);
+        deep_queries += deep;
+        pruned += dropped;
         let masks: Vec<Option<Vec<u64>>> = match grammar {
             Some(dfa) => (0..tree.len())
                 .map(|i| {
@@ -1508,8 +1569,134 @@ impl Daemon {
         };
         if let Some(session) = self.sessions.get_mut(&sid) {
             session.tree_queries += deep_queries;
+            session.pruned_nodes = session.pruned_nodes.saturating_add(pruned);
         }
-        Some((tree, masks, deep_queries))
+        Ok((tree, masks, deep_queries))
+    }
+
+    /// §7.2 source-2 MTP chain attach (§7.3 "Merges n-gram branch + MTP
+    /// branch"): the picked `d_mtp` drafts attach FIRST — the pick paid
+    /// their `B_draft`, so the picked depth binds — and the n-gram
+    /// branch later fills the remaining slots, deduping into the
+    /// chain's shared prefixes. Each chain candidate passes the §7.4
+    /// leaf admission; a rejected one truncates the chain (a linear
+    /// chain cannot skip a node). Adds the taken drafts to the
+    /// session's `mtp_drafts` counter; returns the admission drops.
+    fn attach_mtp_chain(
+        &mut self,
+        sid: u64,
+        grammar: Option<&Arc<TokenDfa>>,
+        tree: &mut DraftTree,
+        d_mtp: usize,
+        prune_inputs: &PruneInputs,
+    ) -> Result<u64, String> {
+        let mtp_drafts = self.mtp_draft_chain(sid, grammar, d_mtp)?;
+        if mtp_drafts.is_empty() {
+            return Ok(0);
+        }
+        let mut chain_pruned = 0u64;
+        {
+            let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
+            let history = &session.accept_history;
+            let mut admit = |parent_path: &[u32], window: usize| {
+                let ok = leaf_admitted(parent_path, window, prune_inputs, history);
+                if !ok {
+                    chain_pruned += 1;
+                }
+                ok
+            };
+            tree.attach_chain(0, &mtp_drafts, NodeSource::Mtp, &mut admit);
+        }
+        if let Some(session) = self.sessions.get_mut(&sid) {
+            session.mtp_drafts = session
+                .mtp_drafts
+                .saturating_add(u64::try_from(mtp_drafts.len()).unwrap_or(u64::MAX));
+        }
+        Ok(chain_pruned)
+    }
+
+    /// The n-gram branch's expansion (§7.3 "every deeper node expands
+    /// its own path through the same standard-mode oracle"). The
+    /// frontier is visited in the §7.4 preference order — "prefer
+    /// nodes whose parents were accepted often": the unexpanded node
+    /// whose parent path holds the highest acceptance rate expands
+    /// first (ties keep insertion order, so an unmeasured history
+    /// behaves exactly like the plain index walk). Candidates pass the
+    /// build-time grammar prune (§7.3 "The gap thread prunes
+    /// grammar-invalid nodes via `node_active`" — a token the DFA
+    /// cannot step is never proposed) and the §7.4 leaf admission.
+    /// Returns the deep draft probes taken and the admission drops.
+    fn expand_ngram_frontier(
+        &self,
+        sid: u64,
+        grammar: Option<&Arc<TokenDfa>>,
+        ctx: &FrontierContext<'_>,
+        tree: &mut DraftTree,
+    ) -> (u64, u64) {
+        let Some(session) = self.sessions.get(&sid) else {
+            return (0, 0);
+        };
+        let history = &session.accept_history;
+        let mut deep_queries = 0u64;
+        let mut dropped = 0u64;
+        let mut expanded: Vec<bool> = Vec::new();
+        loop {
+            if tree.len() >= ctx.cap {
+                break;
+            }
+            expanded.resize(tree.len(), false);
+            let mut best: Option<(usize, f32)> = None;
+            for (i, done) in expanded.iter().enumerate() {
+                if *done {
+                    continue;
+                }
+                let path = tree.path_tokens(i);
+                let parent = &path[..path.len().saturating_sub(1)];
+                let key = history.acceptance_of(parent);
+                if best.is_none_or(|(_, b)| key > b) {
+                    best = Some((i, key));
+                }
+            }
+            let Some((i, _)) = best else {
+                break;
+            };
+            expanded[i] = true;
+            let dfa_state = tree.node(i).map_or(ctx.root_dfa, |n| n.dfa_state);
+            let drafts: Vec<u32> = if i == 0 {
+                ctx.root_draft.to_vec()
+            } else {
+                let path = tree.path_tokens(i);
+                deep_queries += 1;
+                ngram_draft_cpu(&session.ngram_table, &path, path.len().saturating_sub(1))
+            };
+            for token in drafts {
+                if tree.len() >= ctx.cap {
+                    break;
+                }
+                let child_dfa = match grammar {
+                    Some(dfa) => {
+                        let next =
+                            dfa.step(usize::try_from(dfa_state).unwrap_or(usize::MAX), token);
+                        match next {
+                            Some(s) => u32::try_from(s).unwrap_or(u32::MAX),
+                            None => continue,
+                        }
+                    }
+                    None => dfa_state,
+                };
+                // §7.4 leaf admission ("drop leaf nodes whose expected
+                // expert-union contribution exceeds their expected
+                // accept value"): the candidate's parent path's
+                // acceptance rate prices it.
+                let parent_path = tree.path_tokens(i);
+                if !leaf_admitted(&parent_path, tree.len(), ctx.prune_inputs, history) {
+                    dropped += 1;
+                    continue;
+                }
+                tree.add_child(i, token, child_dfa, NodeSource::Ngram);
+            }
+        }
+        (deep_queries, dropped)
     }
 
     /// The §7.5 "temperature = 0: argmax comparison along the tree
@@ -1559,6 +1746,7 @@ impl Daemon {
             }
         }
         let accepted = verifier.accepted().to_vec();
+        let accepted_nodes = verifier.accepted_nodes().to_vec();
         let correction = if dead_end {
             None
         } else {
@@ -1566,6 +1754,7 @@ impl Daemon {
         };
         Ok(WalkResult {
             accepted,
+            accepted_nodes,
             correction,
             dfa_state,
             dead_end,
@@ -1698,6 +1887,14 @@ impl Daemon {
         if let Some(session) = self.sessions.get_mut(&sid) {
             session.exact_copy_queries = session.exact_copy_queries.saturating_add(1);
             session.alpha_ngram.observe(walk.accepted.len(), offered);
+            // The chain's draft outcomes feed the §7.4 acceptance
+            // history the same way the hybrid tree's do (the chain is
+            // source 1's long-span mode; its nodes tag Ngram).
+            for idx in 1..tree.len() {
+                session
+                    .accept_history
+                    .observe(&tree.path_tokens(idx), walk.accepted_nodes.contains(&idx));
+            }
             session.last_accepted_depth = depth_of(walk.accepted.len());
             session.max_accepted_depth = session
                 .max_accepted_depth
@@ -1754,14 +1951,16 @@ impl Daemon {
     /// d_mtp)` among the precompiled ICB variants (`Tree W≤8`,
     /// `ExactCopy W=16`) by the gain formula ("Per iteration pick
     /// (`mode`, `W_cap`, `d_mtp`) among precompiled ICB variants to maximize
-    /// gain", §7.4). The inputs are the session's α EMA, the governor's
+    /// gain", §7.4). The inputs are the session's per-source α EMAs
+    /// (the n-gram source and the §7.2 source-2 MTP chain — the chain
+    /// drafts at the EMA's current value, seeded at the neutral 0.5
+    /// prior like the n-gram source's first tree, so its acceptance is
+    /// measured from the walks that picked it), the governor's
     /// §3.1 caps (`w_cap`/`d_mtp_cap`, with `thermal` binding the chain
     /// window 16→4 the way the tree cap binds 8→4) and the config
-    /// geometry. The MTP source does not draft yet (the row's remaining
-    /// slice), so `mtp_available` is false and the pick's `d_mtp` stays
-    /// 0; ρ prices the tree union at the conservative 0.0 column and
-    /// the chain's at the §7.2.1 verbatim-span locality ("high temporal
-    /// locality (ρ ≥ 0.5)").
+    /// geometry. ρ prices the tree union at the conservative 0.0
+    /// column and the chain's at the §7.2.1 verbatim-span locality
+    /// ("high temporal locality (ρ ≥ 0.5)").
     fn window_pick(
         &self,
         sid: u64,
@@ -1770,14 +1969,18 @@ impl Daemon {
         thermal: bool,
         armed: bool,
     ) -> Result<WindowPick, String> {
-        let (alpha_ngram, mtp_kmax) = {
+        let (alpha_ngram, alpha_mtp, mtp_kmax) = {
             let s = self.sessions.get(&sid).ok_or("generate: session gone")?;
-            (s.alpha_ngram.value(), self.config.mtp_kmax)
+            (
+                s.alpha_ngram.value(),
+                s.alpha_mtp.value(),
+                self.config.mtp_kmax,
+            )
         };
         let inputs = WindowInputs {
             alpha_ngram,
-            mtp_available: false,
-            alpha_mtp: None,
+            mtp_available: true,
+            alpha_mtp: Some(alpha_mtp),
             mtp_kmax,
             d_mtp_cap,
             w_cap: w_cap.min(TREE_W_MAX),
@@ -1790,6 +1993,108 @@ impl Daemon {
             traffic: TrafficModel::default(),
         };
         Ok(pick_window(&inputs))
+    }
+
+    /// The §7.2 source-2 MTP chain's drafts for one verify iteration
+    /// (§7.2 "sequential fallback: runs `d ∈ {0..3}` passes"): the
+    /// daemon drives [`MtpStepper`] from the hidden state at the
+    /// accepted position (the session's committed `last_hidden`),
+    /// feeding each pass the grammar row for the DFA state the chain
+    /// is drafting from — the masked head reads only the allowed rows
+    /// (§5.6 `lm_head_rows`), so a grammar-constrained chain proposes
+    /// only legal tokens. Each drafted token's DFA successor is
+    /// stepped here (the node state §7.3 "DFA state id" carries); a
+    /// dead mask or an illegal token truncates the chain (a linear
+    /// chain cannot skip a node).
+    /// Returns `(token, dfa_state_after)` pairs in draft order.
+    fn mtp_draft_chain(
+        &self,
+        sid: u64,
+        grammar: Option<&Arc<TokenDfa>>,
+        depth: usize,
+    ) -> Result<Vec<(u32, u32)>, String> {
+        if depth == 0 {
+            return Ok(Vec::new());
+        }
+        let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
+        let mut stepper = MtpStepper::new(&self.weights, &session.last_hidden)
+            .map_err(|e| format!("generate: mtp chain: {e}"))?;
+        let mut dfa_state = session.dfa_state;
+        let mut drafts = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            let mask = grammar.map(|dfa| self.grammar_mask(dfa, dfa_state));
+            let Some(token) = stepper
+                .step(mask.as_deref())
+                .map_err(|e| format!("generate: mtp chain: {e}"))?
+            else {
+                break;
+            };
+            let next = match grammar {
+                Some(dfa) => dfa
+                    .step(usize::try_from(dfa_state).unwrap_or(usize::MAX), token)
+                    .and_then(|s| u32::try_from(s).ok()),
+                None => Some(dfa_state),
+            };
+            let Some(next) = next else {
+                break;
+            };
+            drafts.push((token, next));
+            dfa_state = next;
+        }
+        Ok(drafts)
+    }
+
+    /// §7.4 measurement for one verify iteration: the per-source α
+    /// EMAs (the n-gram index and the MTP chain — offered = the
+    /// source's draft nodes, capped by the walk's acceptance budget;
+    /// accepted = the budget-capped walk's accepted nodes of that
+    /// source, via the node source tags §7.3 carries) and the
+    /// acceptance history the cost-aware prune reads ("prefer nodes
+    /// whose parents were accepted often" — one entry per draft node's
+    /// own path). Bumps `mtp_observations` when the MTP source was
+    /// offered drafts (its EMA's observation count).
+    fn observe_iteration(
+        &mut self,
+        sid: u64,
+        tree: &DraftTree,
+        walk: &WalkResult,
+        max_accepted: usize,
+    ) {
+        let mut ngram_acc = 0usize;
+        let mut ngram_off = 0usize;
+        let mut mtp_acc = 0usize;
+        let mut mtp_off = 0usize;
+        for idx in 1..tree.len() {
+            let Some(node) = tree.node(idx) else {
+                continue;
+            };
+            let accepted = usize::from(walk.accepted_nodes.contains(&idx));
+            match node.source {
+                Some(NodeSource::Ngram) => {
+                    ngram_acc += accepted;
+                    ngram_off += 1;
+                }
+                Some(NodeSource::Mtp) => {
+                    mtp_acc += accepted;
+                    mtp_off += 1;
+                }
+                None => {}
+            }
+        }
+        ngram_off = ngram_off.min(max_accepted);
+        mtp_off = mtp_off.min(max_accepted);
+        if let Some(session) = self.sessions.get_mut(&sid) {
+            session.alpha_ngram.observe(ngram_acc, ngram_off);
+            session.alpha_mtp.observe(mtp_acc, mtp_off);
+            if mtp_off > 0 {
+                session.mtp_observations = session.mtp_observations.saturating_add(1);
+            }
+            for idx in 1..tree.len() {
+                session
+                    .accept_history
+                    .observe(&tree.path_tokens(idx), walk.accepted_nodes.contains(&idx));
+            }
+        }
     }
 
     /// One §7.3/§7.5 tree-verify iteration for the just-committed seed:
@@ -1873,19 +2178,28 @@ impl Daemon {
         {
             return Ok(iteration);
         }
-        let Some((tree, masks, _deep)) = self.build_draft_tree(sid, grammar, pick.w_cap) else {
-            return Err("generate: session gone".to_string());
+        // The §7.2 source-2 chain's depth: the pick's `d_mtp` — except
+        // on a session's first measurement, where the chain drafts at
+        // the governor's cap so its α EMA gains its first observation
+        // (an unmeasured source can never win the argmax: its `d`
+        // candidates enumerate but the neutral prior's E credit loses
+        // to the `B_draft` cost, so without one bootstrap measurement
+        // the source would never be measured — and the row's kill
+        // criterion, "kill neural MTP if <0.4B-incremental assumption
+        // fails", presumes the measurement ran). From the first
+        // measurement on the pick's argmax governs the depth alone.
+        let mtp_observations = self.sessions.get(&sid).map_or(0u64, |s| s.mtp_observations);
+        let mtp_depth = if mtp_observations == 0 {
+            d_mtp_cap.min(self.config.mtp_kmax)
+        } else {
+            pick.d_mtp
         };
+        let (tree, masks, _deep) = self.build_draft_tree(sid, grammar, pick.w_cap, mtp_depth)?;
         let max_accepted = (TREE_W_MAX - 1 - usize::from(first))
             .min(tree.len().saturating_sub(1))
             .min(accept_budget);
         let walk = self.verify_walk(sid, grammar, &tree, &masks, max_accepted)?;
-        // §7.4 α EMA for the n-gram source: offered = the drafted nodes
-        // the walk decided over, capped by the walk's acceptance budget.
-        let offered = tree.len().saturating_sub(1).min(max_accepted);
-        if let Some(session) = self.sessions.get_mut(&sid) {
-            session.alpha_ngram.observe(walk.accepted.len(), offered);
-        }
+        self.observe_iteration(sid, &tree, &walk, max_accepted);
         if walk.dead_end {
             burst.extend_from_slice(&walk.accepted);
             return Ok(TreeIteration {
@@ -2727,6 +3041,11 @@ impl Daemon {
             exact_copy_queries: src.exact_copy_queries,
             window_picks: src.window_picks,
             last_pick: src.last_pick,
+            alpha_mtp: src.alpha_mtp.clone(),
+            mtp_observations: src.mtp_observations,
+            mtp_drafts: src.mtp_drafts,
+            accept_history: src.accept_history.clone(),
+            pruned_nodes: src.pruned_nodes,
         });
         if let Some(mut session) = cloned {
             // A fresh session id: the device mirror re-seeds for it on
