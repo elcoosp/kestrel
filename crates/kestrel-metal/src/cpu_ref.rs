@@ -202,6 +202,41 @@ pub fn sample_mask_cpu(logits: &mut [f32], mask: &[u8]) {
     }
 }
 
+/// The §9 fused sampler's row-set form (Days 21–23): zero the logits of
+/// every token the 64-bit mask row disallows (the `sample_mask`
+/// kernel's `ulong` word reads — one bit per token). The byte-form
+/// [`sample_mask_cpu`] stays for the byte-masked callers; the row form
+/// is the one the decode head's armed iteration verifies against.
+pub fn apply_mask_row_cpu(logits: &mut [f32], row: &[u64]) {
+    for (i, l) in logits.iter_mut().enumerate() {
+        let word = row.get(i / 64).copied().unwrap_or(0);
+        if word & (1u64 << (i % 64)) == 0 {
+            *l = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// The §9 masked-row argmax's host mirror (Days 21–23): the first
+/// strict maximum over `logits` — the same scan the
+/// `sample_argmax_part`/`sample_argmax_final` pair reduces (ascending
+/// 256-token chunks partition the rows in order, each chunk scans
+/// ascending, the final combine keeps the earliest chunk on a tie, so
+/// the reduction is this sequential scan). All-`-inf` logits degenerate
+/// to token 0 (the kernels' init) — unreachable for real forward
+/// logits, which are finite f32.
+#[must_use]
+pub fn sample_argmax_cpu(logits: &[f32]) -> u32 {
+    let mut best = f32::NEG_INFINITY;
+    let mut idx = 0usize;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best {
+            best = v;
+            idx = i;
+        }
+    }
+    u32::try_from(idx).unwrap_or(u32::MAX)
+}
+
 // ---------- §7.2 n-gram & exact-copy index (Days 17–20 slice 1) ----------
 //
 // The plan's source-1 draft index: "An open-addressed table in a GPU
