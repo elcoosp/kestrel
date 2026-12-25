@@ -35,5 +35,9 @@ harness = false
 name = "tree_verify"
 harness = false
 
+[[bench]]
+name = "exact_copy"
+harness = false
+
 [lints]
 workspace = true
