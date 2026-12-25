@@ -5,7 +5,7 @@ A Rust inference-engine workspace for Apple Silicon (see
 
 ## Status
 
-**All subsystems implemented and tested (184 tests)** against
+**All subsystems implemented and tested (194 tests)** against
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), with honestly documented
 scope limits instead of silent stubs:
 
@@ -82,19 +82,43 @@ scope limits instead of silent stubs:
   per-iteration probe-chain/draft checks) against the host oracle,
   fail-open. The gap-thread share is pinned by the `ngram_draft` bench:
   insert+draft p99 ≈2 µs (gate <50 µs — the §6 gap budget's tight
-  floor is 50 µs). Remaining row slices (tree verify, `ExactCopy W=16`,
-  the §7.4 controller, the MTP chain) are not started.
+  floor is 50 µs).
+- The §12 Days 17–20 row's **slice 2 — tree verify** lands end-to-end:
+  the §7.3 "Hybrid Tree (`W ≤ 8`) … root = last committed token" is
+  built per iteration in the daemon from the §7.2 n-gram index (the
+  root level drafts from the commit-time query; every deeper node
+  expands its own path through the same standard-mode oracle;
+  grammar-invalid tokens are pruned at build time and the §3.1 thermal
+  `W_max` binds the window cap), and the §7.5 "temperature = 0: argmax
+  comparison along the tree path" walk accepts the argmax-matching
+  branch — accepted draft nodes commit through the real forward (each
+  with its own engram gather and two-CB iteration) and the burst goes
+  out in one E2aSlot with `accepted_depth` set (§2.2 "One E2aSlot per
+  iteration carries up to 8 committed tokens"). The walk is the host
+  reference the GPU verify window will pin: the core tests prove the
+  committed burst is token-exact against sequential decode and the
+  committed state is bitwise the sequential run's (the row's
+  "byte-identical record/replay" gate) for perfect, wrong, and
+  branching drafts; the daemon e2e tests pin burst commits through the
+  real serving path (a grammar-forced cycle accepts
+  `accepted_depth ≥ 1`) and stream equality against a host sequential
+  reference. The decision layer's gap share is pinned by the
+  `tree_verify` bench: tree build + walk p99 ≈29 µs (gate <50 µs — the
+  §6 gap budget's tight floor). The seeded-sampler path (§7.5
+  temperature > 0) and the GPU W-node verify window are later slices.
+  Remaining row slices (`ExactCopy W=16`, the §7.4 controller, the MTP
+  chain) are not started.
 
 | Crate | Contents | Status |
 |---|---|---|
 | `kestrel-shm` | POSIX SHM (one 28 MiB mapping, 6 regions), SPSC rings, 128-byte UDS frames + handshake, `SCM_RIGHTS` fd passing, n-gram/tier-1 indexes | Implemented |
 | `kestrel-grammar` | Byte-level DFA + token-level DFA/mask rows, literal + regex-subset compilers | Implemented |
 | `kestrel-tokenizer` | Lexical tokenizer + BPE (`vocab.json`/`merges.txt` loader, u32 ids) | Implemented |
-| `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v2 persistence, dense+sparse rollback | Implemented |
+| `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v2 persistence, dense+sparse rollback, the §7.3 draft-tree + §7.5 tree-verify walk (token-exact vs sequential decode) | Implemented |
 | `kestrel-sdk` | Client API (open/append/generate/grammar/pin/fork/rewind/checkpoint) + C ABI | Implemented |
 | `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, §5.4 `gdn_recurrence`, §5.5 `qkv_rope_append`/`qsa_block_select`/`qsa_select_pages`/`flash_decode_sparse`/`fd_reduce_oproj`, §5.3 `route_select_sort` + expert compute, plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle with the decode-stack graph (`graph`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows incl. the QSA window at offset 48 and the §7.2 n-gram window at offset 56, `MTLSharedEvent` wait/signal) covering the full **hybrid** layer stack + §5.6 head + the §7.2 n-gram tail (`ngram_insert`/`ngram_draft`), CPU references incl. the layer-0, GDN-stack and hybrid-stack forward mirrors, the n-gram oracle (`ngram_insert_cpu`/`ngram_bulk_insert_cpu`/`ngram_draft_cpu`, §7.2 semantics), the §6.3 `engram_fuse` CB_B prologue (staged rows bitwise the oracle) | Implemented |
 | `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) with §4.3 Engram-tier mechanics: `F_RDADVISE`/`MADV_WILLNEED` row prefetch, per-row Q6A256 dequant, `mincore` sampling + `MADV_DONTNEED` hot-set eviction | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
-| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads (T4 polls the §3.1 governor every 5 s), real hybrid forward generation, §6 two-CB decode loop per committed token driving the full hybrid decode stack (GDN + §5.5 QSA blocks) + head + the §6.3 `engram_fuse` prologue + the §7.2 n-gram tail inside the static ICBs (macOS; fail-open to CPU elsewhere or on any GPU failure), §6.2 Engram gather into the `engram_stage` region, per-session §7.2 n-gram index (prefill bulk insert, per-commit insert, standard-mode draft query) with the device mirror verified bitwise against the host oracle, §3.1 pressure/thermal governor with context admission and checkpoint-ring trim | Implemented |
+| `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads (T4 polls the §3.1 governor every 5 s), real hybrid forward generation, §6 two-CB decode loop per committed token driving the full hybrid decode stack (GDN + §5.5 QSA blocks) + head + the §6.3 `engram_fuse` prologue + the §7.2 n-gram tail inside the static ICBs (macOS; fail-open to CPU elsewhere or on any GPU failure), §6.2 Engram gather into the `engram_stage` region, per-session §7.2 n-gram index (prefill bulk insert, per-commit insert, standard-mode draft query) with the device mirror verified bitwise against the host oracle, §3.1 pressure/thermal governor with context admission and checkpoint-ring trim, §7.3/§7.5 tree-verify bursts per iteration (E2aSlot `accepted_depth`) | Implemented |
 | `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s CPU + real-Metal GPU GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT) | Implemented |
 
 ## Build and test
@@ -123,6 +147,7 @@ cargo run -p kestreld --example daemon_forward          # Days 9–12 slice 1: d
 cargo run -p kestreld --example two_cb_loop             # Days 9–12 remaining slice: §6 hybrid decode stack (GDN + QSA layers + head) per token
 cargo run -p kestreld --example engram_tier             # Days 13–16: F_RDADVISE gather → engram_stage region → governor
 cargo run -p kestreld --example ngram_draft             # Days 17–20 slice 1: §7.2 n-gram index → bulk/commit inserts → standard-mode draft
+cargo run -p kestreld --example tree_verify            # Days 17–20 slice 2: §7.3 tree build → §7.5 walk → burst commits
 ```
 
 ## Layout notes
