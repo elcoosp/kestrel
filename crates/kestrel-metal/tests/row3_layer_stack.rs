@@ -74,12 +74,12 @@ fn row3_layer0_graph_pins_the_plan_split() {
     let bufs = Layer0Buffers::placeholder(&geom);
     let (prologue, _layers) = kestrel_metal::graph::build_layer0_graph(&geom, &bufs);
 
-    // ---- CB_A: embed → GDN layer-0 attention block → router (§6.1).
+    // ---- `CB_A`: embed → GDN layer-0 attention block → router (§6.1).
     let kernels: Vec<&str> = prologue.iter().map(|c| c.kernel.as_str()).collect();
     assert_eq!(
         kernels,
         vec![
-            "embed",          // §5.7 embed (tree nodes) — CB_A's first dispatch
+            "embed",          // §5.7 embed (tree nodes) — `CB_A`'s first dispatch
             "rmsnorm",        // norm_attn over the embed row
             "dense_gemv",     // wq
             "dense_gemv",     // wk
@@ -94,7 +94,7 @@ fn row3_layer0_graph_pins_the_plan_split() {
             "rmsnorm",        // norm_moe over the post-attention hidden
             "dense_gemv",     // layer-0 router over the true input
         ],
-        "CB_A command chain"
+        "`CB_A` command chain"
     );
     // §5.1 barriers: every dependent dispatch starts a new segment; the
     // five in-projections (and the two sigmoids) are mutually
@@ -103,14 +103,14 @@ fn row3_layer0_graph_pins_the_plan_split() {
     assert_eq!(
         barrier,
         vec![
-            false, // embed: CB_A starts without CPU involvement (§6.1)
+            false, // embed: `CB_A` starts without CPU involvement (§6.1)
             true, true, true, true, true, true,  // in-projs depend on the norm…
             true,  // sigmoid β (after the projections)
             false, // sigmoid α independent of β — same segment
             true, true, true, // recurrence → wo → residual
             true, true, // norm_moe → router
         ],
-        "CB_A §5.1 barrier segments"
+        "`CB_A` §5.1 barrier segments"
     );
     // Embed: data buffers bind at 0, the §5.1 argument buffer at the
     // Frame's embed window (36) — the kernel reads its params there.
@@ -164,7 +164,7 @@ fn row3_layer0_cb_b_pins_the_expert_major_block() {
     }
     want.push("moe_down");
     want.push("residual_add");
-    assert_eq!(layer_kernels, want, "CB_B command chain");
+    assert_eq!(layer_kernels, want, "`CB_B` command chain");
     let layer_barrier: Vec<bool> = layers.iter().map(|c| c.barrier_before).collect();
     assert_eq!(
         layer_barrier,
@@ -176,7 +176,7 @@ fn row3_layer0_cb_b_pins_the_expert_major_block() {
             b.push(true); // residual after the MoE output
             b
         },
-        "CB_B §5.1 barrier segments"
+        "`CB_B` §5.1 barrier segments"
     );
     // Sort: data buffers at 0, the argument buffer at the Frame's sort
     // window (4) — the previous all-offsets binding misbound the data
@@ -355,11 +355,15 @@ fn row3_stack_graph_pins_the_day9_split() {
     let config = gdn_only_config(2);
     let geom = StackGeom::from_config(&config).expect("stack geometry");
     assert_eq!(geom.n_layers, 2);
-    assert_eq!(geom.cb_a_layers(), 2, "§6: CB_A carries embed + layers 0–1");
+    assert_eq!(
+        geom.cb_a_layers(),
+        2,
+        "§6: `CB_A` carries embed + layers 0–1"
+    );
     let bufs = StackBuffers::placeholder(&geom);
     let (prologue, layers) = kestrel_metal::graph::build_decode_stack_graph(&geom, &bufs);
 
-    // ---- CB_A: embed + layer-0 block + layer-1 block (§6.1).
+    // ---- `CB_A`: embed + layer-0 block + layer-1 block (§6.1).
     let top_k = geom.graph.top_k;
     let mut want = vec!["embed"];
     want.extend(attn_block_kernels(true));
@@ -367,17 +371,18 @@ fn row3_stack_graph_pins_the_day9_split() {
     want.extend(attn_block_kernels(false));
     want.extend(expert_block_kernels(top_k));
     let kernels: Vec<&str> = prologue.iter().map(|c| c.kernel.as_str()).collect();
-    assert_eq!(kernels, want, "CB_A command chain (embed + L0 + L1)");
+    assert_eq!(kernels, want, "`CB_A` command chain (embed + L0 + L1)");
 
-    // ---- CB_B: final RMSNorm + lm_head (§5.6 head; layers 2..N empty).
+    // ---- `CB_B`: the §6.3 engram_fuse prologue + final RMSNorm + lm_head
+    // (§5.6 head; layers 2..N empty).
     let head_kernels: Vec<&str> = layers.iter().map(|c| c.kernel.as_str()).collect();
     assert_eq!(
         head_kernels,
-        vec!["rmsnorm", "dense_gemv"],
-        "CB_B head chain"
+        vec!["engram_fuse", "rmsnorm", "dense_gemv"],
+        "`CB_B` chain (engram prologue + head)"
     );
 
-    // §5.1 barriers: the embed starts CB_A; each dependent dispatch
+    // §5.1 barriers: the embed starts `CB_A`; each dependent dispatch
     // starts a new segment; the five in-projections and the two
     // sigmoids keep the layer-0 segments; the sort lands after the
     // router projection; the head's norm and GEMV chain.
@@ -396,11 +401,11 @@ fn row3_stack_graph_pins_the_day9_split() {
         want_barrier.extend(attn_barrier);
         want_barrier.extend(expert_barrier.clone());
     }
-    assert_eq!(barrier, want_barrier, "CB_A §5.1 barrier segments");
+    assert_eq!(barrier, want_barrier, "`CB_A` §5.1 barrier segments");
     assert_eq!(
         layers.iter().map(|c| c.barrier_before).collect::<Vec<_>>(),
-        vec![true, true],
-        "CB_B head barriers"
+        vec![true, true, true],
+        "`CB_B` barriers (engram prologue + head, all behind segments)"
     );
 
     // Argument-buffer windows: the embed binds the Frame's embed window
@@ -424,9 +429,10 @@ fn row3_stack_graph_pins_the_day9_split() {
     );
 
     // Static per-model params: the head GEMV is vocab rows over d_model
-    // into the logits buffer; the final norm carries VecParams{d_model}.
+    // into the logits buffer; the final norm carries VecParams{d_model};
+    // the engram prologue opens `CB_B` with EngramParams{d, rounds, rows}.
     let d = geom.graph.d_model;
-    let head_gemv = &layers[1];
+    let head_gemv = &layers[2];
     assert_eq!(
         le_u32(&head_gemv.params, 0),
         u32v(config.vocab),
@@ -434,7 +440,18 @@ fn row3_stack_graph_pins_the_day9_split() {
     );
     assert_eq!(le_u32(&head_gemv.params, 4), u32v(d), "lm_head cols");
     assert_eq!(head_gemv.threads, config.vocab, "one thread per logits row");
-    assert_eq!(le_u32(&layers[0].params, 0), u32v(d));
+    assert_eq!(le_u32(&layers[1].params, 0), u32v(d), "rmsnorm width");
+    assert_eq!(le_u32(&layers[0].params, 0), u32v(d), "engram d");
+    assert_eq!(
+        le_u32(&layers[0].params, 4),
+        u32v(config.engram_r),
+        "engram rounds"
+    );
+    assert_eq!(
+        le_u32(&layers[0].params, 8),
+        u32v(config.engram_r),
+        "engram staged rows"
+    );
     // The recurrence of layer 1 stages through its own state buffer
     // (per-layer GDN state, §5.4): same GdnParams geometry as layer 0.
     let l1_attn_start = 1 + attn_block_kernels(true).len() + expert_block_kernels(top_k).len();
@@ -451,7 +468,7 @@ fn row3_stack_graph_pins_the_day9_split() {
 fn row3_stack_graph_splits_layers_two_plus_into_cb_b() {
     let config = gdn_only_config(4);
     let geom = StackGeom::from_config(&config).expect("stack geometry");
-    assert_eq!(geom.cb_a_layers(), 2, "§6: CB_A boundary after layer 1");
+    assert_eq!(geom.cb_a_layers(), 2, "§6: `CB_A` boundary after layer 1");
     let bufs = StackBuffers::placeholder(&geom);
     let (prologue, layers) = kestrel_metal::graph::build_decode_stack_graph(&geom, &bufs);
     let top_k = geom.graph.top_k;
@@ -462,19 +479,22 @@ fn row3_stack_graph_splits_layers_two_plus_into_cb_b() {
         want.extend(expert_block_kernels(top_k));
     }
     let kernels: Vec<&str> = prologue.iter().map(|c| c.kernel.as_str()).collect();
-    assert_eq!(kernels, want, "CB_A = embed + layers 0–1");
+    assert_eq!(kernels, want, "`CB_A` = embed + layers 0–1");
 
-    let mut want_b: Vec<&str> = Vec::new();
+    let mut want_b: Vec<&str> = vec!["engram_fuse"];
     for _ in 0..2 {
         want_b.extend(attn_block_kernels(false));
         want_b.extend(expert_block_kernels(top_k));
     }
     want_b.extend(["rmsnorm", "dense_gemv"]);
     let kernels_b: Vec<&str> = layers.iter().map(|c| c.kernel.as_str()).collect();
-    assert_eq!(kernels_b, want_b, "CB_B = layers 2–3 + head");
+    assert_eq!(
+        kernels_b, want_b,
+        "`CB_B` = engram prologue + layers 2–3 + head"
+    );
 
-    // The CB_B layer blocks chain behind the E wait (§6.3): the first
-    // command of CB_B depends on CB_A's stream (new segment).
+    // The `CB_B` layer blocks chain behind the E wait (§6.3): the first
+    // command of `CB_B` depends on `CB_A`'s stream (new segment).
     assert!(layers.first().is_some_and(|c| c.barrier_before));
 }
 
@@ -517,6 +537,7 @@ fn row3_stack_oracle_is_bitwise_the_real_forward() {
             &pre_states,
             &selections,
             &no_qsa_kv(),
+            None,
         )
         .expect("stack mirror");
         assert_eq!(
@@ -563,6 +584,7 @@ fn row3_stack_oracle_rejects_bad_inputs() {
             std::slice::from_ref(&zero),
             &sels_empty,
             &no_qsa_kv(),
+            None,
         )
         .is_err()
     );
@@ -577,6 +599,7 @@ fn row3_stack_oracle_rejects_bad_inputs() {
             &states,
             &sels_one,
             &no_qsa_kv(),
+            None,
         )
         .is_err()
     );
@@ -596,6 +619,7 @@ fn row3_stack_oracle_rejects_bad_inputs() {
             &hybrid_states,
             &hybrid_sels,
             &no_qsa_kv(),
+            None,
         )
         .is_err(),
         "a hybrid stack needs one KV view per QSA layer"
@@ -610,6 +634,7 @@ fn row3_stack_oracle_rejects_bad_inputs() {
         &states,
         &sels_empty,
         &no_qsa_kv(),
+        None,
     )
     .expect("empty selections are a zero-MoE layer");
     assert!(
@@ -628,6 +653,7 @@ fn row3_stack_oracle_rejects_bad_inputs() {
             &states,
             &sels,
             &no_qsa_kv(),
+            None,
         )
         .is_err()
     );
@@ -842,11 +868,11 @@ mod gpu {
         weights.validate(&config).expect("weights match config");
         let geom = GraphGeom::from_config(&config);
         let mut loop_ = build(&rt, &config, &weights);
-        assert_eq!(loop_.two_cb.prologue_len(), 14, "CB_A command count");
+        assert_eq!(loop_.two_cb.prologue_len(), 14, "`CB_A` command count");
         assert_eq!(
             loop_.two_cb.layers_len(),
             3 + geom.top_k,
-            "CB_B command count"
+            "`CB_B` command count"
         );
 
         // Two committed tokens through the real forward; the GPU graph
@@ -917,9 +943,13 @@ mod gpu {
         assert_eq!(
             two_cb.prologue_len(),
             1 + 2 * (13 + 3 + top_k),
-            "CB_A command count (embed + two full layer blocks)"
+            "`CB_A` command count (embed + two full layer blocks)"
         );
-        assert_eq!(two_cb.layers_len(), 2, "CB_B head command count");
+        assert_eq!(
+            two_cb.layers_len(),
+            3,
+            "`CB_B` command count (engram prologue + head)"
+        );
 
         let mut fs = ForwardState::new(&config);
         let mut pre_states: Vec<Vec<f32>> = (0..config.n_gdn_layers)
@@ -950,6 +980,7 @@ mod gpu {
                 &pre_states,
                 &selections,
                 &no_qsa_kv(),
+                None,
             )
             .expect("decode-window staging");
             let params = SortParams {
@@ -981,6 +1012,7 @@ mod gpu {
                 &pre_states,
                 &selections,
                 &no_qsa_kv(),
+                None,
             )
             .expect("every decode-stack stage matches the CPU oracle");
             assert_eq!(uniques.len(), config.n_layers, "per-layer U");
@@ -1000,4 +1032,80 @@ mod gpu {
         // the daemon's CPU path produced them; the GPU mirrored the
         // full GDN stack + head verifiably.
     }
+}
+
+/// §6.3 engram prologue: the oracle applies the `CB_B` `engram_fuse` add
+/// at the `CB_A`/`CB_B` boundary — the staged rows gate into the stream
+/// before layer 2, the `CB_A` layers stay bitwise identical, and the head
+/// sees the fused stream (the same fixed-order arithmetic the kernel
+/// runs).
+#[test]
+fn row3_stack_oracle_fuses_the_engram_rows_at_the_cb_boundary() {
+    let config = gdn_only_config(4);
+    let weights = ModelWeights::for_config(&config, 0x6b_65_73_74_72_65_6c);
+    weights.validate(&config).expect("weights match config");
+    let mut fs = ForwardState::new(&config);
+    let mut trace = RoutingTraceRecorder::new();
+    fs.decode_step(&weights, 41, Some(&mut trace))
+        .expect("decode step");
+    let sels: Vec<Vec<(u32, f32)>> = trace
+        .events()
+        .iter()
+        .map(|ev| ev.selections.clone())
+        .collect();
+    let kv = kestrel_metal::cpu_ref::DecodeKv { layers: Vec::new() };
+    let pre_states: Vec<Vec<f32>> = (0..config.n_gdn_layers)
+        .map(|_| vec![0.0f32; GdnGeom::from_config(&config).state_elems()])
+        .collect();
+
+    // The staged gather: R rows of d_model (the gather's §6.2 output),
+    // slot indices and unit gains.
+    let d = config.d_model;
+    let r = config.engram_r;
+    let table: Vec<f32> = (0..r * d).map(|i| ((i % 17) as f32 - 8.0) / 4.0).collect();
+    let hashes: Vec<u32> = (0..r as u32).collect();
+    let scales: Vec<f32> = vec![0.5; r];
+    let engram = kestrel_metal::cpu_ref::StackEngram {
+        table: table.clone(),
+        hashes: hashes.clone(),
+        scales: scales.clone(),
+    };
+
+    let plain = kestrel_metal::cpu_ref::decode_stack_cpu(
+        &config,
+        &weights,
+        41,
+        &pre_states,
+        &sels,
+        &kv,
+        None,
+    )
+    .expect("unfused oracle");
+    let fused = kestrel_metal::cpu_ref::decode_stack_cpu(
+        &config,
+        &weights,
+        41,
+        &pre_states,
+        &sels,
+        &kv,
+        Some(&engram),
+    )
+    .expect("fused oracle");
+
+    // `CB_A` layers (0..boundary) are untouched by the `CB_B` prologue.
+    let boundary = kestrel_metal::graph::stack_cb_a_boundary(config.n_layers);
+    for l in 0..boundary {
+        assert_eq!(plain.layers[l], fused.layers[l], "layer {l} pre-boundary");
+    }
+    // The fused stream is exactly engram_fuse_cpu at the boundary.
+    let mut expect_x = plain.layers[boundary - 1].post_moe().clone();
+    kestrel_metal::cpu_ref::engram_fuse_cpu(&table, r, d, &hashes, &scales, &mut expect_x);
+    assert_eq!(
+        fused.engram_fused.as_ref().expect("fused stream recorded"),
+        &expect_x,
+        "`CB_B` prologue fuse is bitwise engram_fuse_cpu"
+    );
+    // Layers at/after the boundary and the head consume the fused stream.
+    assert_ne!(plain.layers[boundary], fused.layers[boundary]);
+    assert_ne!(plain.logits, fused.logits, "head sees the fused stream");
 }
