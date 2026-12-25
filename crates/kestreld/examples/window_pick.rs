@@ -33,8 +33,8 @@ fn main() {
     for &alpha in &[0.5f32, 0.65, 0.745, 0.85, 0.875, 0.94] {
         let inputs = WindowInputs {
             alpha_ngram: alpha,
-            mtp_available: false,
-            alpha_mtp: None,
+            mtp_available: true,
+            alpha_mtp: Some(alpha),
             mtp_kmax: 3,
             d_mtp_cap: 3,
             w_cap: 8,
