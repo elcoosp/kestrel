@@ -245,7 +245,7 @@ mod device {
             return;
         };
         let slots = 1u32 << 16;
-        let history = vec![11, 12, 13, 14, 15, 16, 17, 11, 12, 13];
+        let history: Vec<u32> = vec![11, 12, 13, 14, 15, 16, 17, 11, 12, 13];
         let table_bytes = slots as usize * 8;
         let table = rt.buffer_zeroed(table_bytes).expect("table buffer");
         let hist_u8: Vec<u8> = history.iter().flat_map(|t| t.to_le_bytes()).collect();
