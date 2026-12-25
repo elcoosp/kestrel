@@ -5,9 +5,11 @@
 //! and serves clients until a Shutdown frame arrives.
 //! `--smoke` forces the smoke path even with other args absent.
 
+use std::io;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use kestreld::server::{Daemon, DaemonConfigFile};
 
@@ -44,13 +46,17 @@ fn has_flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
 }
 
-/// Validate `model` (.q4m4) at startup through the real §4.1 container
+/// Load `model` (.q4m4) at startup through the real §4.1 container
 /// loader (magic, version, checksums, section alignment); when an
 /// expected hash is configured it must match the container's
-/// config-compat hash (§2.1).
-fn validate_model_file(file: &DaemonConfigFile) -> Result<(), String> {
+/// config-compat hash (§2.1). The loaded mapping (with its §4.3 Engram
+/// section, when present) hands to the daemon for the Days 13–16
+/// Engram tier (§6.2 gather + §3.1 governor evictions).
+fn load_model_mapping(
+    file: &DaemonConfigFile,
+) -> Result<Option<std::sync::Arc<kestrel_convert::loader::Q4m4Mapping>>, String> {
     let Some(model_path) = &file.model else {
-        return Ok(());
+        return Ok(None);
     };
     match kestrel_convert::loader::Q4m4Mapping::open(Path::new(model_path)) {
         Ok(mapping) => {
@@ -61,11 +67,32 @@ fn validate_model_file(file: &DaemonConfigFile) -> Result<(), String> {
                     "error: model {model_path} config hash does not match expected_hash_hex"
                 ))
             } else {
-                Ok(())
+                Ok(Some(std::sync::Arc::new(mapping)))
             }
         }
         Err(e) => Err(format!("error: cannot load model {model_path}: {e}")),
     }
+}
+
+/// Construct the daemon (config, checkpoint dir, and the loaded
+/// container's Days 13–16 Engram tier: the §6.2 gather + §3.1
+/// governor's hot-set evictions).
+fn build_daemon(
+    model_config: kestrel_core::ModelConfig,
+    file: &DaemonConfigFile,
+    mapping: Option<Arc<kestrel_convert::loader::Q4m4Mapping>>,
+    checkpoint_dir: PathBuf,
+) -> io::Result<Daemon> {
+    let mut daemon = Daemon::new(
+        model_config,
+        "/kestrel-main",
+        file.expected_hash(),
+        checkpoint_dir,
+    )?;
+    if let Some(mapping) = mapping {
+        daemon.attach_engram_mapping(mapping);
+    }
+    Ok(daemon)
 }
 
 fn serve(config_path: Option<String>, ctl_override: Option<String>) -> ExitCode {
@@ -98,10 +125,13 @@ fn serve(config_path: Option<String>, ctl_override: Option<String>) -> ExitCode 
         }
         None => kestrel_core::ModelConfig::default(),
     };
-    if let Err(msg) = validate_model_file(&file) {
-        eprintln!("{msg}");
-        return ExitCode::FAILURE;
-    }
+    let mapping = match load_model_mapping(&file) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     let ctl_path: PathBuf = ctl_override
         .map(PathBuf::from)
         .or_else(|| file.ctl_sock.clone().map(PathBuf::from))
@@ -133,12 +163,7 @@ fn serve(config_path: Option<String>, ctl_override: Option<String>) -> ExitCode 
         );
         return ExitCode::FAILURE;
     }
-    let mut daemon = match Daemon::new(
-        model_config,
-        "/kestrel-main",
-        file.expected_hash(),
-        checkpoint_dir,
-    ) {
+    let mut daemon = match build_daemon(model_config, &file, mapping, checkpoint_dir) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("error: daemon init failed: {e}");
