@@ -1702,7 +1702,6 @@ fn engram_params_bytes(d: usize, rounds: usize, rows: usize) -> Vec<u8> {
 /// rows into the stream before layer 2's block. Static params; the
 /// dynamic rows/indices/scales ride the staged buffers. `barrier_before`
 /// orders it after `CB_A`'s layer segments (§5.1, R5).
-#[allow(dead_code)]
 fn engram_fuse_command(g: &GraphGeom, b: &StackBuffers) -> IndirectCommand {
     let mut cmd = IndirectCommand::new(
         "engram_fuse",
@@ -1861,6 +1860,60 @@ pub fn build_decode_stack_graph(
     cmd.barrier_before = true;
     cb_b.push(cmd);
     (cb_a, cb_b)
+}
+
+/// The §7.2 `CB_B` tail (Days 17–20 slice 1): `ngram_insert` — the
+/// committed token's 3-gram/2-gram at the accept seam — then
+/// `ngram_draft` — the standard-mode last-3 (fallback last-2) probe
+/// copying ≤ 6 continuation tokens. Both are one-thread
+/// argument-buffer commands (window = the Frame's n-gram window,
+/// [`NgramWindow::FRAME_OFFSET`]; static slots/mask baked), each behind
+/// a §5.1 barrier: the insert follows the head's logits write, the
+/// draft reads the insert's table entries. The daemon appends the
+/// returned commands to the decode-stack `CB_B` list; the builder is
+/// pure over the buffer handles (the structure test runs where the
+/// byte placeholders exist; the macOS device test pins the kernels the
+/// commands encode).
+///
+/// `slots` is the §7.2 table geometry in slots (2²² per the plan's
+/// "2²² slots × 8 B"; the static params carry `slots` and `slots − 1`
+/// as the probe mask).
+#[must_use]
+pub fn ngram_tail_commands(
+    history: &crate::GpuBuffer,
+    table: &crate::GpuBuffer,
+    draft_out: &crate::GpuBuffer,
+    arg: &crate::GpuBuffer,
+    slots: usize,
+) -> Vec<IndirectCommand> {
+    let slots_u32 = u32::try_from(slots).unwrap_or(u32::MAX);
+    let mut params = Vec::with_capacity(8);
+    params.extend_from_slice(&slots_u32.to_le_bytes());
+    params.extend_from_slice(&slots_u32.wrapping_sub(1).to_le_bytes());
+    let insert = IndirectCommand::with_arg_offset(
+        "ngram_insert",
+        vec![table.clone(), history.clone(), arg.clone()],
+        crate::two_cb::NgramWindow::FRAME_OFFSET,
+        params.clone(),
+        1,
+        1,
+        true,
+    );
+    let draft = IndirectCommand::with_arg_offset(
+        "ngram_draft",
+        vec![
+            table.clone(),
+            history.clone(),
+            draft_out.clone(),
+            arg.clone(),
+        ],
+        crate::two_cb::NgramWindow::FRAME_OFFSET,
+        params,
+        1,
+        1,
+        true,
+    );
+    vec![insert, draft]
 }
 
 /// Per-stage fail-open tolerance: the GPU kernels and the CPU mirror
