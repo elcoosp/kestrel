@@ -179,6 +179,12 @@ pub enum NodeSource {
     Ngram,
     /// §7.2 source 2: the native MTP chain's sequential passes.
     Mtp,
+    /// §7.2 source 3 ("Grammar-forced tokens. When the DFA has exactly
+    /// one legal continuation …, tokens are _forced_ — `W` grows for
+    /// free and acceptance is 1.0"): the builder's forced continuations
+    /// — each node's DFA state leaves exactly one legal token, so the
+    /// §7.5 walk accepts it with probability 1 and no sampler runs.
+    Forced,
 }
 
 impl NodeSource {
@@ -188,6 +194,7 @@ impl NodeSource {
         match self {
             Self::Ngram => "ngram",
             Self::Mtp => "mtp",
+            Self::Forced => "forced",
         }
     }
 }
