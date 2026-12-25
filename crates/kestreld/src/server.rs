@@ -47,8 +47,9 @@ use crate::engram::{self, EngramSource};
 use crate::governor::{Governor, GovernorLimits, PressureLevel, SharedGovernor};
 
 use kestrel_core::{
-    ForwardState, LoadedSnapshot, ModelConfig, ModelWeights, PageId, RoutingTraceRecorder,
-    Snapshot, Tier, load_snapshot, save_snapshot, snapshot_key,
+    Decision, DraftTree, ForwardState, LoadedSnapshot, ModelConfig, ModelWeights, PageId,
+    RoutingTraceRecorder, Snapshot, TREE_W_MAX, Tier, TreeVerifier, load_snapshot, save_snapshot,
+    snapshot_key,
 };
 use kestrel_grammar::{MaskCache, TokenDfa};
 use kestrel_metal::EventSignal;
@@ -117,6 +118,39 @@ impl DaemonConfigFile {
 /// decode token commits and consumed by the two-CB iteration.
 type PreStepInputs = (Vec<Vec<f32>>, kestrel_metal::cpu_ref::DecodeKv);
 
+/// What one §7.3 tree build produced: the draft tree, the per-node
+/// grammar mask rows the §7.5 walk decides under, and the deep draft
+/// probes taken (counted separately from the commit-time queries).
+type BuiltDraftTree = (DraftTree, Vec<Option<Vec<u64>>>, u64);
+
+/// One §7.3/§7.5 tree-verify iteration's outcome: the §2.2 burst to
+/// publish in one `E2aSlot` and what the loop carries into the next
+/// iteration.
+struct TreeIteration {
+    /// The burst tokens (first-iteration seed if unreported, accepted
+    /// path, correction — or the accepted prefix alone on exhaustion).
+    burst: Vec<u32>,
+    /// Position of the burst's first token.
+    pos: u32,
+    /// DFA state after the burst's last forwarded node.
+    dfa_state: u32,
+    /// The next iteration's seed (the correction); `None` when the
+    /// round is over.
+    next_seed: Option<u32>,
+    /// The burst carries the round's finish terminator.
+    finish: bool,
+}
+
+/// The §7.5 walk's result: the accepted draft path, the correcting
+/// argmax (`None` on §9 grammar exhaustion), and the DFA state after
+/// the last forwarded node.
+struct WalkResult {
+    accepted: Vec<u32>,
+    correction: Option<u32>,
+    dfa_state: u32,
+    dead_end: bool,
+}
+
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = x;
@@ -160,6 +194,16 @@ struct Session {
     last_draft: Vec<u32>,
     /// Commits whose draft was taken (one per generate iteration).
     draft_queries: u64,
+    /// §7.3 tree-build draft probes beyond the root query (one per
+    /// drafted node expanded past the root — the per-node continuations
+    /// the walk may descend into).
+    tree_queries: u64,
+    /// §2.2 `accepted_depth` of the most recent verify burst (0 when
+    /// the last iteration accepted no draft).
+    last_accepted_depth: u8,
+    /// Deepest §7.5 acceptance the session has verified (the burst
+    /// evidence across the whole session).
+    max_accepted_depth: u8,
     /// The n-gram mirror epoch this session was (re)built with: the
     /// device mirror re-seeds whenever the epoch, session id or staged
     /// history length drifts (rewind/restore/re-open replace the table
@@ -184,6 +228,9 @@ impl Session {
             ngram_table: vec![0u64; NGRAM_SLOTS as usize],
             last_draft: Vec::new(),
             draft_queries: 0,
+            tree_queries: 0,
+            last_accepted_depth: 0,
+            max_accepted_depth: 0,
             ngram_epoch: 0,
             m_est: 0.0,
             gpu_iterations: 0,
@@ -895,6 +942,29 @@ impl Daemon {
         self.sessions.get(&sid).map(|s| s.draft_queries)
     }
 
+    /// §7.3 tree-build draft probes for `sid` (the per-node expansions
+    /// past the root's commit-time query; `None` for an unknown
+    /// session).
+    #[must_use]
+    pub fn session_tree_queries(&self, sid: u64) -> Option<u64> {
+        self.sessions.get(&sid).map(|s| s.tree_queries)
+    }
+
+    /// §2.2 `accepted_depth` of the most recent verify burst for `sid`
+    /// (`None` for an unknown session; 0 when the last iteration
+    /// accepted no draft).
+    #[must_use]
+    pub fn session_last_accepted_depth(&self, sid: u64) -> Option<u8> {
+        self.sessions.get(&sid).map(|s| s.last_accepted_depth)
+    }
+
+    /// Deepest §7.5 acceptance `sid` has verified (0 when no draft ever
+    /// matched; `None` for an unknown session).
+    #[must_use]
+    pub fn session_max_accepted_depth(&self, sid: u64) -> Option<u8> {
+        self.sessions.get(&sid).map(|s| s.max_accepted_depth)
+    }
+
     /// §7.2 n-gram inserts the host oracle rejected (bad geometry or a
     /// full table — the kernels drop the same insert, so host/GPU
     /// equivalence holds).
@@ -1244,6 +1314,302 @@ impl Daemon {
             self.ngram_errors += 1;
         }
         Ok((session.dfa_state, pre_step))
+    }
+
+    /// §6.2 publication for one forwarded token: the engram gather into
+    /// the `engram_stage` region and (macOS) the two-CB iteration that
+    /// stages the just-committed window and verifies it against the
+    /// oracle. The §7.3 walk forwards accepted draft nodes through this
+    /// same path as the seed.
+    fn publish_forwarded(&mut self, sid: u64, pre_step: &PreStepInputs) {
+        let engram_stage = self.gather_engram(sid);
+        #[cfg(target_os = "macos")]
+        self.run_gpu_iteration(sid, &pre_step.0, &pre_step.1, engram_stage.as_ref());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = engram_stage;
+        }
+        let _ = pre_step;
+    }
+
+    /// §7.3 `tree_build` (host side): the draft tree for one verify
+    /// iteration, rooted at the just-committed seed ("root = last
+    /// committed token"). The root level drafts from the commit-time
+    /// query (`Session::last_draft` — §7.2 "copies up to 6 continuation
+    /// tokens into the hybrid tree"); every deeper node expands its own
+    /// path through the same standard-mode oracle
+    /// (`ngram_draft_cpu` keyed on the node's last-3/last-2 path
+    /// tokens). Grammar-invalid nodes are pruned at build time (§7.3
+    /// "The gap thread prunes grammar-invalid nodes via `node_active`"
+    /// — a token the DFA cannot step is never proposed), siblings
+    /// deduplicate, and the node count obeys the window cap
+    /// `min(§7.3 W ≤ 8, governor W_max)` (§3.1 thermal cap). Returns
+    /// the tree, the per-node grammar mask rows the §7.5 walk decides
+    /// under, and the deep draft probes taken (counted separately from
+    /// the commit-time queries).
+    fn build_draft_tree(
+        &mut self,
+        sid: u64,
+        grammar: Option<&Arc<TokenDfa>>,
+        w_cap: usize,
+    ) -> Option<BuiltDraftTree> {
+        let cap = w_cap.clamp(1, TREE_W_MAX);
+        let (seed, root_dfa, root_draft) = {
+            let session = self.sessions.get(&sid)?;
+            (
+                session.tokens.last().copied()?,
+                session.dfa_state,
+                session.last_draft.clone(),
+            )
+        };
+        let mut tree = DraftTree::root(seed, root_dfa);
+        let mut deep_queries = 0u64;
+        {
+            let session = self.sessions.get(&sid)?;
+            // Breadth-first expansion: children append after their
+            // parent, so an index walk visits the tree level by level.
+            let mut i = 0usize;
+            while i < tree.len() && tree.len() < cap {
+                let dfa_state = tree.node(i).map_or(root_dfa, |n| n.dfa_state);
+                let drafts: Vec<u32> = if i == 0 {
+                    root_draft.clone()
+                } else {
+                    let path = tree.path_tokens(i);
+                    deep_queries += 1;
+                    ngram_draft_cpu(&session.ngram_table, &path, path.len().saturating_sub(1))
+                };
+                for token in drafts {
+                    if tree.len() >= cap {
+                        break;
+                    }
+                    let child_dfa = match grammar {
+                        Some(dfa) => {
+                            let next =
+                                dfa.step(usize::try_from(dfa_state).unwrap_or(usize::MAX), token);
+                            match next {
+                                Some(s) => u32::try_from(s).unwrap_or(u32::MAX),
+                                None => continue,
+                            }
+                        }
+                        None => dfa_state,
+                    };
+                    tree.add_child(i, token, child_dfa);
+                }
+                i += 1;
+            }
+        }
+        let masks: Vec<Option<Vec<u64>>> = match grammar {
+            Some(dfa) => (0..tree.len())
+                .map(|i| {
+                    let st = tree.node(i).map_or(root_dfa, |n| n.dfa_state);
+                    Some(self.grammar_mask(dfa, st))
+                })
+                .collect(),
+            None => vec![None; tree.len()],
+        };
+        if let Some(session) = self.sessions.get_mut(&sid) {
+            session.tree_queries += deep_queries;
+        }
+        Some((tree, masks, deep_queries))
+    }
+
+    /// The §7.5 "temperature = 0: argmax comparison along the tree
+    /// path" walk over `tree`: at each visited node the decision runs
+    /// on the real forward's `lm_head` logits; an accepted child is
+    /// committed through the same decode path as the seed (with its own
+    /// engram gather and two-CB iteration). Returns the accepted path,
+    /// the correcting argmax (`None` on §9 grammar exhaustion), and the
+    /// DFA state after the last forwarded node.
+    fn verify_walk(
+        &mut self,
+        sid: u64,
+        grammar: Option<&Arc<TokenDfa>>,
+        tree: &DraftTree,
+        masks: &[Option<Vec<u64>>],
+        max_accepted: usize,
+    ) -> Result<WalkResult, String> {
+        let mut verifier = TreeVerifier::new(tree, masks, max_accepted);
+        let mut dfa_state = self.sessions.get(&sid).map_or(0, |s| s.dfa_state);
+        let mut dead_end = false;
+        loop {
+            let logits = match self.sessions.get(&sid) {
+                Some(s) => {
+                    s.fs.logits(&self.weights, &s.last_hidden)
+                        .map_err(|e| format!("generate: logits: {e}"))
+                }
+                None => return Err("generate: session gone".to_string()),
+            };
+            match verifier.decide(&logits?) {
+                Decision::Descend { node, token } => {
+                    // §5.2 decode + commit of the accepted draft node —
+                    // the same real forward path the seed commits
+                    // through.
+                    let (dfa, pre) = self.commit_decode_step(sid, token, grammar)?;
+                    self.publish_forwarded(sid, &pre);
+                    dfa_state = dfa;
+                    verifier.descend(node);
+                }
+                Decision::Commit(_) => break,
+                Decision::DeadEnd => {
+                    // §9 grammar exhaustion mid-walk: no legal
+                    // correction exists; the accepted prefix is the
+                    // caller's final burst.
+                    dead_end = true;
+                    break;
+                }
+            }
+        }
+        let accepted = verifier.accepted().to_vec();
+        let correction = if dead_end {
+            None
+        } else {
+            Some(verifier.finish().correction)
+        };
+        Ok(WalkResult {
+            accepted,
+            correction,
+            dfa_state,
+            dead_end,
+        })
+    }
+
+    /// The seeded-sampler iteration (§7.5 temperature > 0): one token
+    /// per round into the 8-slot batch accumulator — the pre-tree path,
+    /// untouched by the verify slice.
+    fn sampler_iteration(
+        &mut self,
+        sid: u64,
+        seed: u32,
+        batch: &mut Vec<u32>,
+        batch_pos: &mut u32,
+        slot_dfa: u32,
+    ) -> io::Result<()> {
+        batch.push(seed);
+        if batch.len() == 8 {
+            self.push_e2a(batch, false, *batch_pos, slot_dfa)?;
+            batch.clear();
+            *batch_pos = self.sessions.get(&sid).map_or(*batch_pos, |s| {
+                u32::try_from(s.tokens.len()).unwrap_or(u32::MAX)
+            });
+        }
+        Ok(())
+    }
+
+    /// The round's finish terminator: burst rounds end at an empty
+    /// slot (every committed token went out in its iteration's burst);
+    /// the sampler path carries its remaining batch.
+    fn push_round_terminator(
+        &mut self,
+        sid: u64,
+        use_tree: bool,
+        batch: &mut [u32],
+        batch_pos: u32,
+    ) -> io::Result<()> {
+        let dfa_state = self.sessions.get(&sid).map_or(0, |s| s.dfa_state);
+        if use_tree {
+            self.push_e2a(&[], true, batch_pos, dfa_state)
+        } else {
+            self.push_e2a(batch, true, batch_pos, dfa_state)
+        }
+    }
+
+    /// The iteration's seed: the previous correction, or (first
+    /// iteration) the masked argmax over the prompt tail — the
+    /// pre-tree path. `Ok(None)` = §9 dead end before the first
+    /// decision (the round ends at the empty finish terminator).
+    fn iteration_seed(
+        &mut self,
+        sid: u64,
+        grammar: Option<&Arc<TokenDfa>>,
+        sampler: u32,
+        pending_seed: &mut Option<u32>,
+    ) -> Result<Option<u32>, String> {
+        match pending_seed.take() {
+            Some(t) => Ok(Some(t)),
+            None => self.next_token(sid, grammar, sampler),
+        }
+    }
+
+    /// One §7.3/§7.5 tree-verify iteration for the just-committed seed:
+    /// the §2.2 burst budget, the §7.3 tree build, the §7.5 walk, and
+    /// the burst assembly (accepted path + correction, or the accepted
+    /// prefix alone when the grammar exhausts). The seed's commit and
+    /// publication are the caller's; the burst slot push is too.
+    fn tree_iteration(
+        &mut self,
+        sid: u64,
+        grammar: Option<&Arc<TokenDfa>>,
+        seed: u32,
+        first: bool,
+        remaining: usize,
+    ) -> Result<TreeIteration, String> {
+        let burst_pos = self
+            .sessions
+            .get(&sid)
+            .map_or(0, |s| u32::try_from(s.tokens.len()).unwrap_or(u32::MAX));
+        let mut burst: Vec<u32> = if first { vec![seed] } else { Vec::new() };
+        let pos = if first {
+            burst_pos
+        } else {
+            burst_pos.saturating_add(1)
+        };
+        let seed_dfa = self.sessions.get(&sid).map_or(0, |s| s.dfa_state);
+        let depth_of = |n: usize| u8::try_from(n).unwrap_or(u8::MAX);
+        // §2.2 burst budget: accepted path + correction fit the
+        // remaining Generate round (and the 8-token slot).
+        let accept_budget = remaining.saturating_sub(usize::from(first) + 1);
+        if first && remaining < 2 {
+            // Only room for the seed itself (max_out == 1 on the first
+            // iteration): a plain single-token slot. Any other
+            // zero-budget case still walks — a walk with
+            // `max_accepted = 0` commits exactly the correction, which
+            // fits the remaining round.
+            return Ok(TreeIteration {
+                burst,
+                pos,
+                dfa_state: seed_dfa,
+                next_seed: None,
+                finish: false,
+            });
+        }
+        // §3.1 thermal W_max binds the §7.3 window cap.
+        let w_cap = self
+            .governor
+            .lock()
+            .map_or(TREE_W_MAX, |gov| gov.w_cap())
+            .min(TREE_W_MAX);
+        let Some((tree, masks, _deep)) = self.build_draft_tree(sid, grammar, w_cap) else {
+            return Err("generate: session gone".to_string());
+        };
+        let max_accepted = (TREE_W_MAX - 1 - usize::from(first))
+            .min(tree.len().saturating_sub(1))
+            .min(accept_budget);
+        let walk = self.verify_walk(sid, grammar, &tree, &masks, max_accepted)?;
+        if walk.dead_end {
+            burst.extend_from_slice(&walk.accepted);
+            return Ok(TreeIteration {
+                burst,
+                pos,
+                dfa_state: walk.dfa_state,
+                next_seed: None,
+                finish: true,
+            });
+        }
+        let correction = walk.correction.unwrap_or(u32::MAX);
+        burst.extend_from_slice(&walk.accepted);
+        burst.push(correction);
+        let depth = depth_of(walk.accepted.len());
+        if let Some(session) = self.sessions.get_mut(&sid) {
+            session.last_accepted_depth = depth;
+            session.max_accepted_depth = session.max_accepted_depth.max(depth);
+        }
+        Ok(TreeIteration {
+            burst,
+            pos,
+            dfa_state: walk.dfa_state,
+            next_seed: Some(correction),
+            finish: false,
+        })
     }
 
     /// Drive one §6 two-CB iteration for the just-committed token. The
@@ -1787,24 +2153,45 @@ impl Daemon {
             session.grammar_id = generate.grammar_id;
         }
         let epoch = self.cancel_epoch.load(Ordering::Relaxed);
+        // §7.5 temperature-0 verification drives the burst path; the
+        // seeded-sampler path keeps the sequential loop (the §7.5
+        // temperature > 0 rejection-sampling integration is a later
+        // slice of the row).
+        let use_tree = generate.sampler == 0;
         let mut batch: Vec<u32> = Vec::new();
         let mut batch_pos = self
             .sessions
             .get(&sid)
             .map_or(0, |s| u32::try_from(s.tokens.len()).unwrap_or(u32::MAX));
+        let mut pending_seed: Option<u32> = None;
         let mut generated = 0u32;
         let mut failure: Option<String> = None;
+        // A finish terminator already went out mid-round (§9 grammar
+        // exhaustion): the trailing terminator must not double-push, or
+        // the next Generate round would pop it first.
+        let mut round_finished = false;
         while generated < generate.max_out {
             if self.cancel_epoch.load(Ordering::Relaxed) != epoch {
                 break;
             }
             let iter_start = Instant::now();
-            let token = match self.next_token(sid, grammar.as_ref(), generate.sampler) {
+            // First iteration's seed is not any previous correction's
+            // slot tail: tree bursts open with it.
+            let first = pending_seed.is_none();
+            // §7.3 "root = last committed token": each iteration's seed
+            // is the previous iteration's correction (committed and
+            // forwarded here); the first iteration's seed is the masked
+            // argmax over the prompt tail (the pre-tree path).
+            let seed = match self.iteration_seed(
+                sid,
+                grammar.as_ref(),
+                generate.sampler,
+                &mut pending_seed,
+            ) {
                 Ok(Some(t)) => t,
-                Ok(None) => {
-                    failure = Some("no candidate tokens (grammar dead end)".into());
-                    break;
-                }
+                // §9 dead end before the first decision: the round ends
+                // at the (empty) finish terminator.
+                Ok(None) => break,
                 Err(msg) => {
                     failure = Some(msg);
                     break;
@@ -1812,52 +2199,76 @@ impl Daemon {
             };
             // §5.2 decode + commit, with the pre-step GPU staging
             // inputs captured before the commit (§6.2).
-            let (dfa_state, _pre_step) = match self.commit_decode_step(sid, token, grammar.as_ref())
-            {
+            let (seed_dfa, pre_step) = match self.commit_decode_step(sid, seed, grammar.as_ref()) {
                 Ok(out) => out,
                 Err(msg) => {
                     failure = Some(msg);
                     break;
                 }
             };
-            // §6.2 engram gather: the committed token's rows land in
-            // the `engram_stage` region and (macOS) stage into the `CB_B`
-            // `engram_fuse` prologue. Fail-open without a container.
-            let engram_stage = self.gather_engram(sid);
-            // §6 two-CB iteration (macOS + device): stage the decode
-            // window, submit the static ICBs, verify every stage output
-            // against the CPU oracle, and fold `U` into `m_est`.
-            #[cfg(target_os = "macos")]
-            {
-                self.run_gpu_iteration(sid, &_pre_step.0, &_pre_step.1, engram_stage.as_ref());
+            // §6.2 engram gather + (macOS) two-CB iteration for the
+            // just-forwarded seed.
+            self.publish_forwarded(sid, &pre_step);
+            let mut slot_dfa = seed_dfa;
+            let mut failure_slot: Option<String> = None;
+            if use_tree {
+                let remaining = usize::try_from(generate.max_out - generated).unwrap_or(usize::MAX);
+                match self.tree_iteration(sid, grammar.as_ref(), seed, first, remaining) {
+                    Ok(it) => {
+                        generated += u32::try_from(it.burst.len()).unwrap_or(u32::MAX);
+                        pending_seed = it.next_seed;
+                        slot_dfa = it.dfa_state;
+                        if it.finish {
+                            round_finished = true;
+                        }
+                        // §2.2 "One E2aSlot per iteration carries up to
+                        // 8 committed tokens: the harness sees bursts."
+                        if let Err(e) = self.push_e2a(&it.burst, it.finish, it.pos, slot_dfa) {
+                            failure_slot = Some(e.to_string());
+                        }
+                    }
+                    Err(msg) => failure_slot = Some(msg),
+                }
+            } else {
+                let pushed =
+                    self.sampler_iteration(sid, seed, &mut batch, &mut batch_pos, slot_dfa);
+                generated += 1;
+                if let Err(e) = pushed {
+                    failure_slot = Some(e.to_string());
+                }
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = engram_stage;
+            if let Some(msg) = failure_slot {
+                failure = Some(msg);
+                break;
+            }
+            if round_finished {
+                break;
             }
             // §3.1 thermal governor input: the 60 s EMA of
             // ms/iteration vs. the calibrated baseline.
             if let Ok(mut gov) = self.governor.lock() {
                 gov.observe_iteration_ms(iter_start.elapsed().as_secs_f32() * 1_000.0);
             }
-            batch.push(token);
-            generated += 1;
-            if batch.len() == 8 {
-                if let Err(e) = self.push_e2a(&batch, false, batch_pos, dfa_state) {
-                    failure = Some(e.to_string());
-                    break;
-                }
-                batch.clear();
-                batch_pos = self.sessions.get(&sid).map_or(batch_pos, |s| {
-                    u32::try_from(s.tokens.len()).unwrap_or(u32::MAX)
-                });
+        }
+        // The last burst's correction was reported but not forwarded
+        // (it seeds an iteration that never runs at `max_out`): commit
+        // it through the real forward so the session state matches the
+        // reported stream — the §7.3 "root = last committed token"
+        // invariant every later round, checkpoint and fork relies on
+        // (one routing event per (layer, token), §12 Days 4–8).
+        if failure.is_none()
+            && let Some(corr) = pending_seed
+        {
+            match self.commit_decode_step(sid, corr, grammar.as_ref()) {
+                Ok((_dfa, pre_step)) => self.publish_forwarded(sid, &pre_step),
+                Err(msg) => failure = Some(msg),
             }
         }
-        if failure.is_none() {
-            let dfa_state = self.sessions.get(&sid).map_or(0, |s| s.dfa_state);
-            if let Err(e) = self.push_e2a(&batch, true, batch_pos, dfa_state) {
-                failure = Some(e.to_string());
-            }
+        if failure.is_none()
+            && !round_finished
+            && let Err(e) = self.push_round_terminator(sid, use_tree, &mut batch, batch_pos)
+        {
+            failure = Some(e.to_string());
         }
         if let Some(msg) = failure {
             Self::write_error(stream, 6, &msg)?;
@@ -1990,6 +2401,9 @@ impl Daemon {
             ngram_table: src.ngram_table.clone(),
             last_draft: src.last_draft.clone(),
             draft_queries: src.draft_queries,
+            tree_queries: src.tree_queries,
+            last_accepted_depth: src.last_accepted_depth,
+            max_accepted_depth: src.max_accepted_depth,
             ngram_epoch: src.ngram_epoch,
             m_est: src.m_est,
             gpu_iterations: src.gpu_iterations,
