@@ -13,7 +13,7 @@
 //! prune (§7.3 "The gap thread prunes grammar-invalid nodes"), and the
 //! §7.4 per-source α EMA whose `α_ngram > 0.85` gate arms the trigger.
 
-use kestrel_core::tree::{EXACT_COPY_ALPHA_GATE, EXACT_COPY_W, NgramAlpha, exact_copy_chain};
+use kestrel_core::tree::{EXACT_COPY_ALPHA_GATE, EXACT_COPY_W, SourceAlpha, exact_copy_chain};
 
 /// Identity grammar stepper: every token is legal, the DFA state never
 /// moves (the no-grammar case the daemon models with a pass-through).
@@ -117,7 +117,7 @@ fn exact_copy_chain_needs_draftable_tokens() {
 /// gate; rejected drafts drop it back out.
 #[test]
 fn alpha_ema_gates_the_exact_copy_trigger() {
-    let mut alpha = NgramAlpha::new();
+    let mut alpha = SourceAlpha::new();
     assert_eq!(alpha.value(), 0.5, "the neutral prior");
     assert!(!alpha.over_gate(), "the gate is measured, not assumed");
     // Iterations that offer no draft nodes observe nothing (no source
