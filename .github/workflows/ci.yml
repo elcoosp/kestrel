@@ -40,6 +40,10 @@ jobs:
         run: cargo test -p kestreld --test tree_verify_bursts --locked
       - name: Row 17-20 tree verify gap-share gate bench
         run: cargo test -p kestreld --bench tree_verify --locked
+      - name: Row 17-20 exact-copy daemon e2e
+        run: cargo test -p kestreld --test exact_copy_bursts --locked
+      - name: Row 17-20 exact-copy gap-share gate bench
+        run: cargo test -p kestreld --bench exact_copy --locked
       - name: Row 3 layer-0 + decode-stack graph (structure + oracle pins)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
       - name: Deny
@@ -103,5 +107,9 @@ jobs:
         run: cargo test -p kestreld --test tree_verify_bursts --locked
       - name: Row 17-20 tree verify gap-share gate bench
         run: cargo test -p kestreld --bench tree_verify --locked
+      - name: Row 17-20 exact-copy daemon e2e
+        run: cargo test -p kestreld --test exact_copy_bursts --locked
+      - name: Row 17-20 exact-copy gap-share gate bench
+        run: cargo test -p kestreld --bench exact_copy --locked
       - name: Row 3 layer-0 + decode-stack graph (device tests run when a device exists)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
