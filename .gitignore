@@ -3,3 +3,5 @@ target
 .DS_Store
 ship.toml
 .github/pr-body.md
+ship.toml
+.github/pr-body.md
