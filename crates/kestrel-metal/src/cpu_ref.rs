@@ -201,6 +201,236 @@ pub fn sample_mask_cpu(logits: &mut [f32], mask: &[u8]) {
     }
 }
 
+// ---------- §7.2 n-gram & exact-copy index (Days 17–20 slice 1) ----------
+//
+// The plan's source-1 draft index: "An open-addressed table in a GPU
+// buffer (2²² slots × 8 B: 32-bit key hash of the last 3 or 4 committed
+// tokens → history position) over (a) Tier 0/1 repo files and tool
+// schemas inserted by a bulk kernel at prefill, and (b) every committed
+// token, inserted by `accept_commit`. Standard mode: `ngram_draft` matches
+// the last 3 (fallback: last 2) committed tokens on the GPU and copies
+// up to 6 continuation tokens into the hybrid tree."
+//
+// These are the host-side reference semantics the `ngram_insert`,
+// `ngram_bulk_insert` and `ngram_draft` kernels implement
+// (kernels.metal), byte-for-byte: same FNV-1a key hash, same packed
+// entry layout, same probe walk, same fallback. The daemon keeps one
+// host table per session (the CPU-fallback index and the device
+// verifier's oracle); the GPU table mirrors it inside the static ICBs.
+
+/// §7.2 table geometry: 2²² slots × 8 B per session (32 MiB).
+pub const NGRAM_SLOTS: u32 = 1 << 22;
+
+/// §7.2 standard mode: "copies up to 6 continuation tokens".
+pub const NGRAM_DRAFT_TOKENS: usize = 6;
+
+/// FNV-1 32-bit over each token's little-endian bytes (multiply, then
+/// XOR per byte) — the key hash both the Metal kernels and this oracle
+/// compute (salt-free, order-sensitive; the same token sequence always
+/// hashes to the same home slot, so host and GPU probe chains stay
+/// identical).
+#[must_use]
+pub fn ngram_hash_cpu(tokens: &[u32]) -> u32 {
+    let mut h: u32 = 2_166_136_261;
+    for t in tokens {
+        for b in t.to_le_bytes() {
+            h = h.wrapping_mul(16_777_619) ^ u32::from(b);
+        }
+    }
+    h
+}
+
+/// Pack one 8-byte §7.2 entry: key hash in the high 32 bits,
+/// `position + 1` in the low half. Entry `0` is the empty sentinel —
+/// offsetting the position keeps history position 0 a legitimate value
+/// (a saturating add: history positions are bounded by the §3 context
+/// cap, far below `u32::MAX`).
+#[must_use]
+pub fn ngram_entry_cpu(key: u32, position: usize) -> u64 {
+    let p = u32::try_from(position).unwrap_or(u32::MAX);
+    (u64::from(key) << 32) | u64::from(p.saturating_add(1))
+}
+
+/// Insert the n-grams ending at `pos` — the 3-gram
+/// `hash(history[pos-2..=pos])` then the 2-gram
+/// `hash(history[pos-1..=pos])`, both → `pos` — into the open-addressed
+/// table. Linear probe from the key's home slot to the first empty
+/// slot; same-key entries accumulate in separate slots so the probe
+/// chain keeps every occurrence the draft can copy, and entries are
+/// never overwritten or removed: slots only fill, so a probe from a
+/// home slot always reaches every entry ever inserted into its chain
+/// (the lock-free bulk kernel's correctness argument, §7.2 (a)).
+///
+/// # Errors
+/// A descriptive message when `table` is not a non-empty power of two
+/// slots, `pos < 2` (a 3-gram needs positions `pos-2..=pos`), `pos` is
+/// outside `history`, or the probe wraps without an empty slot (table
+/// full).
+pub fn ngram_insert_cpu(table: &mut [u64], history: &[u32], pos: usize) -> Result<(), String> {
+    let slots = table.len();
+    if slots == 0 || !slots.is_power_of_two() {
+        return Err(format!(
+            "ngram table holds {slots} slots (want a power of two)"
+        ));
+    }
+    if pos < 2 {
+        return Err(format!("ngram insert at position {pos} has no 3-gram"));
+    }
+    if pos >= history.len() {
+        return Err(format!(
+            "ngram insert at {pos} past {}-token history",
+            history.len()
+        ));
+    }
+    let key3 = ngram_hash_cpu(&history[pos - 2..=pos]);
+    let key2 = ngram_hash_cpu(&history[pos - 1..=pos]);
+    ngram_probe_insert(table, key3, pos)?;
+    ngram_probe_insert(table, key2, pos)?;
+    Ok(())
+}
+
+/// One linear-probe insert of `position` under `key` (the shared walk
+/// of [`ngram_insert_cpu`]; the Metal `ngram_insert` kernel implements
+/// the same loop).
+fn ngram_probe_insert(table: &mut [u64], key: u32, position: usize) -> Result<(), String> {
+    let mask = table.len() - 1;
+    let home = (key as usize) & mask;
+    let mut slot = home;
+    loop {
+        if table[slot] == 0 {
+            table[slot] = ngram_entry_cpu(key, position);
+            return Ok(());
+        }
+        slot = (slot + 1) & mask;
+        if slot == home {
+            return Err("ngram table full".to_string());
+        }
+    }
+}
+
+/// The probe chain of `key`: every same-key entry's history position
+/// from the home slot to the first empty slot (or a full wrap), in slot
+/// order — insertion order, deterministic. Shared by the draft and the
+/// device verifier's per-key table comparison.
+#[must_use]
+pub fn ngram_chain_cpu(table: &[u64], key: u32) -> Vec<usize> {
+    let slots = table.len();
+    if slots == 0 || !slots.is_power_of_two() {
+        return Vec::new();
+    }
+    let mask = slots - 1;
+    let home = (key as usize) & mask;
+    let mut slot = home;
+    let mut found = Vec::new();
+    loop {
+        let entry = table[slot];
+        if entry == 0 {
+            break;
+        }
+        if (entry >> 32) as u32 == key {
+            found.push((((entry & 0xFFFF_FFFF) as u32).saturating_sub(1)) as usize);
+        }
+        slot = (slot + 1) & mask;
+        if slot == home {
+            break;
+        }
+    }
+    found
+}
+
+/// The probe chain of `key` as `(slot, entry)` pairs — the device
+/// verifier's read window (compare the GPU table's slots against the
+/// host oracle's entries bitwise after each staged iteration).
+#[must_use]
+pub fn ngram_chain_entries_cpu(table: &[u64], key: u32) -> Vec<(usize, u64)> {
+    let slots = table.len();
+    if slots == 0 || !slots.is_power_of_two() {
+        return Vec::new();
+    }
+    let mask = slots - 1;
+    let home = (key as usize) & mask;
+    let mut slot = home;
+    let mut found = Vec::new();
+    loop {
+        let entry = table[slot];
+        if entry == 0 {
+            break;
+        }
+        found.push((slot, entry));
+        slot = (slot + 1) & mask;
+        if slot == home {
+            break;
+        }
+    }
+    found
+}
+
+/// Copy the committed continuations of one key's chain into `draft`
+/// (§7.2: "copies up to 6 continuation tokens"): for every matched
+/// position `m` whose following tokens are committed
+/// (`m + 1 < history.len()`), copy `history[m+1..]` up to the
+/// [`NGRAM_DRAFT_TOKENS`] cap. The just-inserted match (`m` at the
+/// history's end) has no continuations yet and contributes nothing.
+fn ngram_copy_continuations(table: &[u64], history: &[u32], key: u32, draft: &mut Vec<u32>) {
+    for m in ngram_chain_cpu(table, key) {
+        if draft.len() == NGRAM_DRAFT_TOKENS {
+            break;
+        }
+        let start = m + 1;
+        if start >= history.len() {
+            continue;
+        }
+        let take = (NGRAM_DRAFT_TOKENS - draft.len()).min(history.len() - start);
+        draft.extend_from_slice(&history[start..start + take]);
+    }
+}
+
+/// §7.2 standard-mode draft at the history's last committed token
+/// (`pos == history.len() - 1`): probe the last three tokens' key and
+/// copy up to [`NGRAM_DRAFT_TOKENS`] committed continuations; when the
+/// last-3 probe yields nothing, fall back to the last two tokens' key.
+/// Empty until at least one occurrence with committed continuations is
+/// indexed (2-token histories draft nothing — see [`ngram_insert_cpu`]).
+#[must_use]
+pub fn ngram_draft_cpu(table: &[u64], history: &[u32], pos: usize) -> Vec<u32> {
+    let mut draft = Vec::with_capacity(NGRAM_DRAFT_TOKENS);
+    if history.is_empty() || pos + 1 != history.len() {
+        return draft;
+    }
+    if pos >= 2 {
+        let key3 = ngram_hash_cpu(&history[pos - 2..=pos]);
+        ngram_copy_continuations(table, history, key3, &mut draft);
+    }
+    if draft.is_empty() && pos >= 1 {
+        let key2 = ngram_hash_cpu(&history[pos - 1..=pos]);
+        ngram_copy_continuations(table, history, key2, &mut draft);
+    }
+    draft
+}
+
+/// Bulk-insert every position in `[start..end)` (§7.2 (a): the prefill
+/// span — Tier 0/1 repo files and tool schemas — "inserted by a bulk
+/// kernel at prefill"). Sequential in position order, which is exactly
+/// the Metal kernel's one-thread loop contract: the dispatch is one
+/// thread walking the span, so host and GPU tables stay bitwise
+/// identical (concurrent same-slot races are a later slice's
+/// optimization; the plan's "zero weight traffic" holds either way).
+///
+/// # Errors
+/// Any per-position insert error (bad geometry, full table).
+pub fn ngram_bulk_insert_cpu(
+    table: &mut [u64],
+    history: &[u32],
+    start: usize,
+    end: usize,
+) -> Result<(), String> {
+    let end = end.min(history.len());
+    for pos in start.max(2)..end {
+        ngram_insert_cpu(table, history, pos)?;
+    }
+    Ok(())
+}
+
 /// CPU reference of the §5.7 `embed` dispatch (§6 `CB_A` prologue):
 /// `hidden[node * d_model + i] = table[tokens[node] * d_model + i]`,
 /// one row per active node in node order. Out-of-range ids (never
