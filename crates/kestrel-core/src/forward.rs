@@ -230,6 +230,20 @@ pub struct LayerWeights {
     pub moe: MoEWeights,
 }
 
+/// The native MTP head (§0.3 "native MTP head", §7.2 source 2): the
+/// draft-time block's parameters — "MTP block → `Q4A32`" in the §4.5
+/// precision order, "MTP incremental active ~0.4B ≈ 0.27 GB/draft
+/// step" (§0.3, the `B_draft` term the §7.4 gain charges per pass).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MtpWeights {
+    /// The block's `RMSNorm` gains, `d_model` ("rmsnorm → `mtp_block`",
+    /// §7.2).
+    pub norm: Vec<f32>,
+    /// The block's `d_model × d_model` transform, fused with the
+    /// residual the §5.6 inventory's `mtp_block` primitive adds.
+    pub proj: Matrix,
+}
+
 /// Whole-model parameters ([`ForwardState`] consumes these).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelWeights {
@@ -241,6 +255,9 @@ pub struct ModelWeights {
     pub final_norm: Vec<f32>,
     /// `vocab × d_model` `lm_head`.
     pub lm_head: Matrix,
+    /// The native MTP head (§7.2 source 2; shared `lm_head` — the
+    /// chain's head reads the same matrix, masked rows only).
+    pub mtp: MtpWeights,
 }
 
 /// One recorded routing decision (§12 Days 4–8 "record per-layer
@@ -1304,11 +1321,23 @@ impl ModelWeights {
         for v in &mut lm_head.data {
             *v = next(0.05);
         }
+        // The MTP head's tensors consume the stream AFTER `lm_head`, so
+        // every existing tensor keeps its value for a given seed (the
+        // synthetic parameterization is a strict element order).
+        let mut mtp_norm = vec![0.0f32; d];
+        for g in &mut mtp_norm {
+            *g = 1.0 + next(0.02);
+        }
+        let mtp_proj = fill_matrix(d, d, 0.05, &mut next);
         Self {
             embed,
             layers,
             final_norm,
             lm_head,
+            mtp: MtpWeights {
+                norm: mtp_norm,
+                proj: mtp_proj,
+            },
         }
     }
 
@@ -1339,6 +1368,8 @@ impl ModelWeights {
         check(self.layers.len(), "layer count", config.n_layers)?;
         check(self.final_norm.len(), "final_norm", d)?;
         check(self.lm_head.data.len(), "lm_head", config.vocab * d)?;
+        check(self.mtp.norm.len(), "mtp.norm", d)?;
+        check(self.mtp.proj.data.len(), "mtp.proj", d * d)?;
         for (l, lw) in self.layers.iter().enumerate() {
             let what = |s: &str| format!("layer {l} {s}");
             check(lw.norm_attn.len(), &what("norm_attn"), d)?;
