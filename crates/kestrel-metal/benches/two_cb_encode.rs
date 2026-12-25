@@ -60,23 +60,16 @@ struct GateLoop {
 /// measures only the CPU-side per-iteration cost.
 #[cfg(target_os = "macos")]
 fn build_gate_loop(rt: &kestrel_metal::MetalRuntime) -> Result<GateLoop, String> {
-    use kestrel_core::GdnGeom;
     use kestrel_metal::graph::{GraphGeom, Layer0Buffers, build_layer0_graph, layer0_sizes};
     use kestrel_metal::two_cb::TwoCbLoop;
 
-    let geom = GraphGeom {
-        d_model: 64,
-        vocab: 2,
-        n_experts: 256,
-        top_k: 8,
-        expert_inter: 64,
-        nodes: 1,
-        gdn: GdnGeom {
-            v_heads: 8,
-            qk_heads: 4,
-            head_dim: 16,
-        },
-    };
+    let mut config = kestrel_core::ModelConfig::for_test();
+    config.n_layers = 2;
+    config.n_gdn_layers = 2;
+    config.n_qsa_layers = 0;
+    config.qsa_layer_mask = 0;
+    config.validate().expect("bench config");
+    let geom = GraphGeom::from_config(&config);
     let s = layer0_sizes(&geom);
     let z = |n: usize| -> Result<_, String> { rt.buffer_zeroed(n).map_err(|e| e.to_string()) };
     let bufs = Layer0Buffers {
