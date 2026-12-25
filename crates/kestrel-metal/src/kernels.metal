@@ -648,6 +648,148 @@ kernel void sample_mask(device float* logits [[buffer(0)]],
     }
 }
 
+// ---- §7.2 n-gram & exact-copy index (Days 17–20 slice 1) ----
+//
+// The source-1 draft index: an open-addressed table in a GPU buffer
+// (2^22 slots x 8 B: 32-bit key hash -> history position) fed by (a) a
+// bulk kernel at prefill and (b) every committed token at the accept
+// seam. The `ngram_draft` standard mode matches the last 3 (fallback:
+// last 2) committed tokens and copies up to 6 continuation tokens.
+// These kernels implement the cpu_ref n-gram section's exact semantics:
+// same FNV-1 key hash (multiply-then-XOR per little-endian byte), same
+// packed entry (key << 32) | (position + 1) with entry 0 the empty
+// sentinel, same linear probe to the first empty slot, entries never
+// overwritten or removed (slots only fill, so a probe from a home slot
+// always reaches every entry in its chain — the lock-free bulk insert's
+// correctness argument). All three run one thread per dispatch (the
+// bulk walks the span sequentially), so host and GPU tables stay
+// bitwise identical.
+
+struct NgramWindow { uint pos; uint hist_len; };
+struct NgramStatic  { uint slots; uint mask; };
+
+// FNV-1 32-bit over `n` tokens' little-endian bytes (cpu_ref
+// `ngram_hash_cpu`'s byte-for-byte mirror).
+inline uint ngram_hash(device const uint* toks, uint n) {
+    uint h = 2166136261u;
+    for (uint k = 0u; k < n; ++k) {
+        uint t = toks[k];
+        for (uint b = 0u; b < 4u; ++b) {
+            h = (h * 16777619u) ^ ((t >> (b * 8u)) & 0xFFu);
+        }
+    }
+    return h;
+}
+
+// One linear-probe insert: first empty slot from the key's home slot;
+// on a full wrap the insert drops (the host oracle reports the full
+// table as an error — unreachable at the §7.2 sizing, occupancy < 25%).
+inline void ngram_probe_insert(device ulong* table, uint key, uint pos, uint mask) {
+    uint home = key & mask;
+    uint slot = home;
+    while (true) {
+        if (table[slot] == 0ul) {
+            table[slot] = (ulong(key) << 32) | ulong(pos + 1u);
+            return;
+        }
+        slot = (slot + 1u) & mask;
+        if (slot == home) return;
+    }
+}
+
+// §7.2 (b): the committed token's 3-gram and 2-gram land at the accept
+// seam — `w.pos` is the committed token's history index and `w.hist_len`
+// the committed history length (the Frame's n-gram window).
+kernel void ngram_insert(device ulong* table [[buffer(0)]],
+                         device const uint* history [[buffer(1)]],
+                         constant NgramWindow& w [[buffer(2)]],
+                         constant NgramStatic& s [[buffer(3)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i != 0u || w.pos < 2u || w.pos >= w.hist_len) return;
+    uint key3 = ngram_hash(history + (w.pos - 2u), 3u);
+    uint key2 = ngram_hash(history + (w.pos - 1u), 2u);
+    ngram_probe_insert(table, key3, w.pos, s.mask);
+    ngram_probe_insert(table, key2, w.pos, s.mask);
+}
+
+// §7.2 (a): the prefill span's 3-grams/2-grams, inserted by one thread
+// walking `[w.pos, w.hist_len)` in position order (the bulk kernel's
+// sequential contract — bitwise the host bulk oracle).
+kernel void ngram_bulk_insert(device const uint* history [[buffer(0)]],
+                              device ulong* table [[buffer(1)]],
+                              constant NgramWindow& w [[buffer(2)]],
+                              constant NgramStatic& s [[buffer(3)]],
+                              uint i [[thread_position_in_grid]]) {
+    if (i != 0u) return;
+    uint start = max(w.pos, 2u);
+    for (uint pos = start; pos < w.hist_len; ++pos) {
+        uint key3 = ngram_hash(history + (pos - 2u), 3u);
+        uint key2 = ngram_hash(history + (pos - 1u), 2u);
+        ngram_probe_insert(table, key3, pos, s.mask);
+        ngram_probe_insert(table, key2, pos, s.mask);
+    }
+}
+
+// Copy the committed continuations of one key's probe chain into `out`
+// (≤ 6 tokens; the just-inserted match at the history's end has none).
+inline uint ngram_copy_chain(device const ulong* table,
+                             device const uint* history,
+                             device uint* out,
+                             uint key,
+                             uint hist_len,
+                             uint mask) {
+    uint count = 0u;
+    uint home = key & mask;
+    uint slot = home;
+    while (true) {
+        ulong entry = table[slot];
+        if (entry == 0ul) break;
+        if ((uint)(entry >> 32) == key) {
+            uint m = (uint)(entry & 0xFFFFFFFFul);
+            m = (m == 0u) ? 0u : m - 1u;
+            uint start = m + 1u;
+            if (start < hist_len) {
+                uint take = min(6u - count, hist_len - start);
+                for (uint k = 0u; k < take; ++k) {
+                    out[count + k] = history[start + k];
+                }
+                count += take;
+                if (count == 6u) break;
+            }
+        }
+        slot = (slot + 1u) & mask;
+        if (slot == home) break;
+    }
+    return count;
+}
+
+// §7.2 standard mode: match the last 3 committed tokens (fallback: the
+// last 2) and copy up to 6 continuation tokens into `out[0..count]`;
+// `out[6]` carries the count. One thread; `w.pos` is the last committed
+// token's index (`w.hist_len == w.pos + 1`).
+kernel void ngram_draft(device const ulong* table [[buffer(0)]],
+                        device const uint* history [[buffer(1)]],
+                        device uint* out [[buffer(2)]],
+                        constant NgramWindow& w [[buffer(3)]],
+                        constant NgramStatic& s [[buffer(4)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i != 0u) return;
+    for (uint k = 0u; k < 7u; ++k) out[k] = 0u;
+    if (w.hist_len == 0u || w.pos + 1u != w.hist_len) return;
+    uint count = 0u;
+    if (w.pos >= 2u) {
+        count = ngram_copy_chain(table, history, out,
+                                 ngram_hash(history + (w.pos - 2u), 3u),
+                                 w.hist_len, s.mask);
+    }
+    if (count == 0u && w.pos >= 1u) {
+        count = ngram_copy_chain(table, history, out,
+                                 ngram_hash(history + (w.pos - 1u), 2u),
+                                 w.hist_len, s.mask);
+    }
+    out[6] = count;
+}
+
 // ---- §5.3 route_select_sort (Days 9–12 slice 2) ----
 
 struct SortParams { uint w; uint topk; uint n_experts; uint shared; };
