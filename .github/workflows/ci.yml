@@ -50,6 +50,10 @@ jobs:
         run: cargo test -p kestreld --test window_pick_e2e --locked
       - name: Row 17-20 window pick gap-share gate bench
         run: cargo test -p kestreld --bench window_pick --locked
+      - name: Row 17-20 mtp chain daemon e2e
+        run: cargo test -p kestreld --test mtp_chain_e2e --locked
+      - name: Row 17-20 mtp chain gap-share gate bench
+        run: cargo test -p kestreld --bench mtp_draft --locked
       - name: Row 3 layer-0 + decode-stack graph (structure + oracle pins)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
       - name: Deny
@@ -123,5 +127,9 @@ jobs:
         run: cargo test -p kestreld --test window_pick_e2e --locked
       - name: Row 17-20 window pick gap-share gate bench
         run: cargo test -p kestreld --bench window_pick --locked
+      - name: Row 17-20 mtp chain daemon e2e
+        run: cargo test -p kestreld --test mtp_chain_e2e --locked
+      - name: Row 17-20 mtp chain gap-share gate bench
+        run: cargo test -p kestreld --bench mtp_draft --locked
       - name: Row 3 layer-0 + decode-stack graph (device tests run when a device exists)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
