@@ -163,7 +163,7 @@ fn row3_hybrid_stack_graph_pins_the_qsa_block() {
     let mut want_b = vec!["engram_fuse"];
     want_b.extend(gdn_block_kernels(false, geom.graph.top_k));
     want_b.extend(gdn_block_kernels(false, geom.graph.top_k));
-    want_b.extend(["rmsnorm", "dense_gemv"]);
+    want_b.extend(head_tail_kernels());
     assert_eq!(kernels_b, want_b, "`CB_B` (two GDN blocks + head)");
 
     // The three QSA kernels that consume per-iteration state bind the
@@ -211,7 +211,7 @@ fn row3_hybrid_stack_graph_carries_qsa_in_cb_b() {
     let mut want_b = vec!["engram_fuse"];
     want_b.extend(qsa_block_kernels(false, geom.graph.top_k));
     want_b.extend(gdn_block_kernels(false, geom.graph.top_k));
-    want_b.extend(["rmsnorm", "dense_gemv"]);
+    want_b.extend(head_tail_kernels());
     assert_eq!(kernels_b, want_b, "`CB_B` (QSA + GDN blocks + head)");
     assert!(
         layers.first().is_some_and(|c| c.barrier_before),
@@ -310,6 +310,23 @@ fn row3_hybrid_oracle_rejects_bad_inputs() {
 
 fn fresh_kv(config: &ModelConfig, ordinal: usize) -> kestrel_core::QsaLayerKv {
     ForwardState::new(config).qsa_kv(ordinal)
+}
+
+/// The §5.6 head tail (Days 21–23): final `RMSNorm`, the head pair
+/// (`lm_head_full` + `lm_head_masked`, mutually exclusive by the Frame's
+/// head window) and the fused sampler (`sample_mask` + the §9
+/// masked-row argmax pair) — the command list `build_decode_stack_graph`
+/// closes every `CB_B` with.
+#[cfg(not(target_os = "macos"))]
+fn head_tail_kernels() -> Vec<&'static str> {
+    vec![
+        "rmsnorm",
+        "lm_head_full",
+        "lm_head_masked",
+        "sample_mask",
+        "sample_argmax_part",
+        "sample_argmax_final",
+    ]
 }
 
 /// The pinned GDN layer-block command sequence (the shape the
@@ -431,7 +448,7 @@ mod gpu {
 
     #[test]
     fn row3_hybrid_stack_graph_matches_the_real_forward_on_device() {
-        let Some(rt) = MetalRuntime::new() else {
+        let Some(rt) = MetalRuntime::new().ok() else {
             eprintln!("skipping GPU test (no device)");
             return;
         };
@@ -487,6 +504,7 @@ mod gpu {
                 &selections,
                 &kv,
                 None,
+                None,
             )
             .expect("decode-window staging");
             let params = SortParams {
@@ -529,6 +547,7 @@ mod gpu {
                 &selections,
                 &kv,
                 None,
+                None,
             )
             .expect("every hybrid decode-stack stage matches the CPU oracle");
             value += 1;
@@ -541,7 +560,7 @@ mod gpu {
     /// fused mirror matches the fused oracle. Skips without a device.
     #[test]
     fn row3_hybrid_stack_engram_prologue_matches_the_fused_oracle() {
-        let Some(rt) = MetalRuntime::new() else {
+        let Some(rt) = MetalRuntime::new().ok() else {
             eprintln!("skipping GPU test (no device)");
             return;
         };
@@ -605,6 +624,7 @@ mod gpu {
             &selections,
             &kv,
             Some(&engram),
+            None,
         )
         .expect("engram staging");
         let value = 1u64;
@@ -648,6 +668,7 @@ mod gpu {
             &selections,
             &kv,
             Some(&engram),
+            None,
         )
         .expect("the engram-fused GPU stack must match the fused CPU oracle");
     }
