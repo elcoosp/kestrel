@@ -4,6 +4,7 @@
 //! engine correct on hosts without a Metal device.
 
 use kestrel_convert::{Dtype, gemv_tiled};
+use kestrel_core::tree::EXACT_COPY_W;
 
 /// Q4A64 GEMV over tiled quantized weights.
 #[must_use]
@@ -252,14 +253,19 @@ pub fn ngram_entry_cpu(key: u32, position: usize) -> u64 {
 }
 
 /// Insert the n-grams ending at `pos` — the 3-gram
-/// `hash(history[pos-2..=pos])` then the 2-gram
-/// `hash(history[pos-1..=pos])`, both → `pos` — into the open-addressed
-/// table. Linear probe from the key's home slot to the first empty
-/// slot; same-key entries accumulate in separate slots so the probe
-/// chain keeps every occurrence the draft can copy, and entries are
-/// never overwritten or removed: slots only fill, so a probe from a
-/// home slot always reaches every entry ever inserted into its chain
-/// (the lock-free bulk kernel's correctness argument, §7.2 (a)).
+/// `hash(history[pos-2..=pos])`, the 2-gram
+/// `hash(history[pos-1..=pos])`, and the 4-gram
+/// `hash(history[pos-3..=pos])` (§7.2 "32-bit key hash of the last 3 or
+/// 4 committed tokens"; the 4-gram entries feed the §7.2.1 exact-copy
+/// matcher), all → `pos` — into the open-addressed table. Linear probe
+/// from the key's home slot to the first empty slot; same-key entries
+/// accumulate in separate slots so the probe chain keeps every
+/// occurrence the draft can copy, and entries are never overwritten or
+/// removed: slots only fill, so a probe from a home slot always reaches
+/// every entry ever inserted into its chain (the lock-free bulk
+/// kernel's correctness argument, §7.2 (a)). The insert order (3-gram,
+/// 2-gram, 4-gram) is the Metal kernels' order — the whole-table device
+/// mirror is verified bitwise against this oracle.
 ///
 /// # Errors
 /// A descriptive message when `table` is not a non-empty power of two
@@ -286,6 +292,10 @@ pub fn ngram_insert_cpu(table: &mut [u64], history: &[u32], pos: usize) -> Resul
     let key2 = ngram_hash_cpu(&history[pos - 1..=pos]);
     ngram_probe_insert(table, key3, pos)?;
     ngram_probe_insert(table, key2, pos)?;
+    if pos >= 3 {
+        let key4 = ngram_hash_cpu(&history[pos - 3..=pos]);
+        ngram_probe_insert(table, key4, pos)?;
+    }
     Ok(())
 }
 
@@ -368,13 +378,33 @@ pub fn ngram_chain_entries_cpu(table: &[u64], key: u32) -> Vec<(usize, u64)> {
 /// Copy the committed continuations of one key's chain into `draft`
 /// (§7.2: "copies up to 6 continuation tokens"): for every matched
 /// position `m` whose following tokens are committed
-/// (`m + 1 < history.len()`), copy `history[m+1..]` up to the
-/// [`NGRAM_DRAFT_TOKENS`] cap. The just-inserted match (`m` at the
-/// history's end) has no continuations yet and contributes nothing.
-fn ngram_copy_continuations(table: &[u64], history: &[u32], key: u32, draft: &mut Vec<u32>) {
+/// (`m + 1 < history.len()`) *and* whose indexed n-gram tokens actually
+/// equal `query` (`history[m+1-query.len()..=m] == query`), copy
+/// `history[m+1..]` up to the [`NGRAM_DRAFT_TOKENS`] cap. The token
+/// check is what keeps the standard draft exact under the §7.2
+/// mixed-width table: the same table holds 2-, 3- and 4-gram keys, so a
+/// hash collision can park a different-width entry inside this key's
+/// probe chain — the hash alone never decides a match, the tokens do.
+/// The just-inserted match (`m` at the history's end) has no
+/// continuations yet and contributes nothing.
+fn ngram_copy_continuations(
+    table: &[u64],
+    history: &[u32],
+    key: u32,
+    query: &[u32],
+    draft: &mut Vec<u32>,
+) {
     for m in ngram_chain_cpu(table, key) {
         if draft.len() == NGRAM_DRAFT_TOKENS {
             break;
+        }
+        let width = query.len();
+        // `m` indexes the table's history; when the caller passes a
+        // shorter slice (the daemon drafts deep nodes over the node's
+        // own path), positions past its end were always skipped at the
+        // copy step — the same bound guards the token check.
+        if m + 1 < width || m >= history.len() || history[m + 1 - width..=m] != *query {
+            continue;
         }
         let start = m + 1;
         if start >= history.len() {
@@ -399,11 +429,11 @@ pub fn ngram_draft_cpu(table: &[u64], history: &[u32], pos: usize) -> Vec<u32> {
     }
     if pos >= 2 {
         let key3 = ngram_hash_cpu(&history[pos - 2..=pos]);
-        ngram_copy_continuations(table, history, key3, &mut draft);
+        ngram_copy_continuations(table, history, key3, &history[pos - 2..=pos], &mut draft);
     }
     if draft.is_empty() && pos >= 1 {
         let key2 = ngram_hash_cpu(&history[pos - 1..=pos]);
-        ngram_copy_continuations(table, history, key2, &mut draft);
+        ngram_copy_continuations(table, history, key2, &history[pos - 1..=pos], &mut draft);
     }
     draft
 }
@@ -429,6 +459,72 @@ pub fn ngram_bulk_insert_cpu(
         ngram_insert_cpu(table, history, pos)?;
     }
     Ok(())
+}
+
+// ---------- §7.2.1 long-span ExactCopy mode (Days 17–20 slice 3) ----------
+//
+// "Long-span `ExactCopy` mode (`W_copy = 16`): When a unique 4-gram
+// match occurs inside an active Tier 1 file during an edit/diff span
+// (and `α_ngram > 0.85`), `tree_build` emits a **linear 16-token
+// chain** (no tree branching, `d_mtp = 0`)". This oracle implements the
+// index side of that trigger — the unique verified 4-gram match and its
+// verbatim continuations; the daemon's gap-thread decision (the
+// α_ngram gate, the Tier 0/1 span membership, the `core::tree::
+// exact_copy_chain` build and the §7.5 walk) consumes it. The matched
+// position and every copied token are *verified against the history
+// tokens*, not just the key hash — the one-table mixed-width key space
+// makes hash equality alone insufficient.
+
+/// One §7.2.1 exact-copy match: the unique prior position whose 4-gram
+/// equals the last 4 committed tokens, and its verbatim continuations —
+/// up to [`EXACT_COPY_W`] − 1 of them (the §7.3 `W = 16` window drafts
+/// the chain under the root).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExactCopyMatch {
+    /// History position of the unique prior 4-gram occurrence.
+    pub source_pos: usize,
+    /// The verbatim continuation tokens (`history[source_pos+1..]`,
+    /// ≤ [`EXACT_COPY_W`] − 1, all committed).
+    pub continuations: Vec<u32>,
+}
+
+/// The §7.2.1 exact-copy match at the history's last committed token
+/// (`pos == history.len() - 1`, `pos ≥ 3`): the 4-gram ending at `pos`
+/// must have **exactly one** strictly-earlier occurrence in the index
+/// (the just-inserted entry at `pos` itself never counts — its only
+/// continuations are the tokens being drafted). Occurrences are
+/// verified token-for-token (`history[m-3..=m] == history[pos-3..=pos]`)
+/// before they count, so a same-hash different-width entry in the probe
+/// chain cannot fake a match; the verbatim continuations are capped at
+/// the [`EXACT_COPY_W`] − 1 tokens the §7.3 window drafts under the
+/// root. `None` when the match is absent or ambiguous (the §7.2
+/// standard-mode draft still serves those).
+#[must_use]
+pub fn exact_copy_cpu(table: &[u64], history: &[u32], pos: usize) -> Option<ExactCopyMatch> {
+    if history.is_empty() || pos + 1 != history.len() || pos < 3 {
+        return None;
+    }
+    let query = &history[pos - 3..=pos];
+    let key4 = ngram_hash_cpu(query);
+    let mut matched: Option<usize> = None;
+    for m in ngram_chain_cpu(table, key4) {
+        if m == pos || m < 3 || history[m - 3..=m] != *query {
+            continue;
+        }
+        if matched.is_some() {
+            // A second prior occurrence: the plan's uniqueness
+            // precondition fails, the matcher reports no match.
+            return None;
+        }
+        matched = Some(m);
+    }
+    let source_pos = matched?;
+    let start = source_pos + 1;
+    let take = (EXACT_COPY_W - 1).min(pos + 1 - start);
+    Some(ExactCopyMatch {
+        source_pos,
+        continuations: history[start..start + take].to_vec(),
+    })
 }
 
 /// CPU reference of the §5.7 `embed` dispatch (§6 `CB_A` prologue):
