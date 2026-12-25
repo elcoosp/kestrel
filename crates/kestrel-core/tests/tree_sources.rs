@@ -111,3 +111,27 @@ fn attach_chain_respects_the_window_cap() {
     assert_eq!(tree.len(), before + added);
     assert!(tree.len() <= kestrel_core::TREE_W_MAX);
 }
+
+/// §7.2 source 3 (`docs/ARCHITECTURE.md` §7.2 "Grammar-forced tokens.
+/// When the DFA has exactly one legal continuation …, tokens are
+/// _forced_ — `W` grows for free and acceptance is 1.0"): forced
+/// continuations are their own draft source — the builder tags them
+/// [`NodeSource::Forced`], the §7.3 shared-prefix dedupe still merges
+/// them into any existing branch, and the tag names the source in the
+/// stats surfaces like the other two.
+#[test]
+fn forced_nodes_carry_the_forced_source_tag() {
+    let mut tree = DraftTree::root(7, 0);
+    let forced = tree
+        .add_child(0, 10, 3, NodeSource::Forced)
+        .expect("forced child");
+    assert_eq!(
+        tree.node(forced).expect("node").source,
+        Some(NodeSource::Forced)
+    );
+    assert_eq!(NodeSource::Forced.as_str(), "forced");
+    assert!(
+        tree.add_child(0, 10, 3, NodeSource::Forced).is_none(),
+        "the §7.3 shared-prefix dedupe merges forced nodes like drafts"
+    );
+}
