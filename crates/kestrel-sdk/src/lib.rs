@@ -836,11 +836,13 @@ pub mod client {
             let header: &RingHeader = unsafe { &*header_ptr.cast::<RingHeader>() };
             let mut ring = SpscRing::new(header, slots, count);
             // A Generate round ends at the `finish` slot, not at
-            // `max_out`: bursts of 8 mean a round ending on a full burst
-            // is followed by an empty `finish` terminator, and stopping
-            // early would leave it for the next round (which would then
-            // return 0 tokens). The daemon commits exactly `max_out` per
-            // round, so popping to `finish` never overshoots.
+            // `max_out`: burst rounds carry their tokens per iteration
+            // (§2.2, `accepted_depth` bursts included) and end at an
+            // empty `finish` terminator, and stopping early would leave
+            // it for the next round (which would then return 0 tokens).
+            // The daemon ends every round at `finish` — exactly
+            // `max_out` committed tokens, fewer only when the grammar
+            // dead-ends — so popping to `finish` never overshoots.
             let mut out: Vec<u32> = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
