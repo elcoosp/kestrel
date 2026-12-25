@@ -59,7 +59,7 @@ use kestrel_metal::EventSignal;
 #[cfg(target_os = "macos")]
 use kestrel_metal::two_cb::{EmbedParams, IterationFrame, SortParams, TwoCbLoop};
 #[cfg(target_os = "macos")]
-use kestrel_metal::{GpuBuffer, MetalRuntime, graph};
+use kestrel_metal::{GpuBuffer, MetalError, MetalRuntime, graph};
 use kestrel_shm::protocol::{
     Append, Checkpoint, DropSnapshot, Error as ErrorFrame, Fork, Generate, Hello, HelloAck,
     KIND_APPEND, KIND_CANCEL, KIND_CHECKPOINT, KIND_DROP_SNAPSHOT, KIND_ERROR, KIND_FORK,
@@ -275,6 +275,11 @@ struct Session {
     /// dropped ("drop leaf nodes whose expected expert-union
     /// contribution exceeds their expected accept value").
     pruned_nodes: u64,
+    /// Days 21–23 forced tokens (§7.2 source 3, §9): decisions taken
+    /// without sampling because the DFA state left exactly one legal
+    /// continuation — the §9 fast-path seed picks (`next_token`) plus
+    /// the §7.3 forced tree nodes the builder merged.
+    forced_picks: u64,
 }
 
 impl Session {
@@ -305,6 +310,7 @@ impl Session {
             mtp_drafts: 0,
             accept_history: NodeAcceptance::new(),
             pruned_nodes: 0,
+            forced_picks: 0,
         }
     }
 
@@ -619,7 +625,7 @@ fn build_gpu_loop(config: &ModelConfig, weights: &ModelWeights) -> Option<(GpuLo
         return None;
     }
     let bufs = graph::alloc_stack_buffers(&rt, &geom, weights).ok()?;
-    let (mut prologue, mut layers) = graph::build_decode_stack_graph(&geom, &bufs);
+    let (prologue, mut layers) = graph::build_decode_stack_graph(&geom, &bufs);
     // §7.2 n-gram tail (Days 17–20 slice 1): the committed token's
     // insert and the standard-mode draft, inside `CB_B` after the head
     // (§5.7's per-iteration inventory; §6's CB_B "… head · accept ·
@@ -1143,6 +1149,16 @@ impl Daemon {
         self.sessions.get(&sid).map(|s| s.pruned_nodes)
     }
 
+    /// Days 21–23 forced tokens `sid`'s decision layer took without
+    /// sampling (§7.2 source 3, §9's "Forced-token fast path … skips
+    /// sampling entirely"): the `next_token` picks returned straight
+    /// from the DFA's single legal continuation plus the §7.3 forced
+    /// tree nodes the builder merged; `None` for an unknown session.
+    #[must_use]
+    pub fn session_forced_picks(&self, sid: u64) -> Option<u64> {
+        self.sessions.get(&sid).map(|s| s.forced_picks)
+    }
+
     /// §7.4 window picks `sid`'s verify iterations ran (one `(mode,
     /// W_cap, d_mtp)` decision per iteration); `None` for an unknown
     /// session.
@@ -1420,6 +1436,26 @@ impl Daemon {
         grammar: Option<&Arc<TokenDfa>>,
         sampler: u32,
     ) -> Result<Option<u32>, String> {
+        // §9 forced-token fast path (§7.2 source 3): a DFA state with
+        // exactly one legal continuation forces the token — returned
+        // straight from the automaton, skipping the logits computation
+        // and any sampling ("skips sampling entirely"); acceptance is
+        // 1.0, per §7.2.3.
+        let dfa_state = self
+            .sessions
+            .get(&sid)
+            .map_or(0, |s| s.dfa_state)
+            .try_into()
+            .unwrap_or(usize::MAX);
+        if let Some(dfa) = grammar
+            && let Some(token) = dfa.forced_token(dfa_state)
+            && usize::try_from(token).is_ok_and(|t| t < self.config.vocab)
+        {
+            if let Some(session) = self.sessions.get_mut(&sid) {
+                session.forced_picks = session.forced_picks.saturating_add(1);
+            }
+            return Ok(Some(token));
+        }
         let (logits, dfa_state) = {
             let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
             let logits = session
@@ -1549,6 +1585,11 @@ impl Daemon {
     /// iteration).
     fn publish_forwarded(&mut self, sid: u64, pre_step: &PreStepInputs, mtp_depth: usize) {
         let engram_stage = self.gather_engram(sid);
+        // §9 masked head (Days 21–23): the active DFA state's mask row —
+        // the state the staged iteration's head logits are picked under
+        // (the post-token state). `None` stages a zeroed row and leaves
+        // the Frame's head window unarmed (the full head runs).
+        let mask = self.session_mask_row(sid);
         #[cfg(target_os = "macos")]
         self.run_gpu_iteration(
             sid,
@@ -1556,13 +1597,29 @@ impl Daemon {
             &pre_step.1,
             engram_stage.as_ref(),
             mtp_depth,
+            mask.as_deref(),
         );
         #[cfg(not(target_os = "macos"))]
         {
             let _ = engram_stage;
+            let _ = mask;
         }
         let _ = pre_step;
         let _ = mtp_depth;
+    }
+
+    /// The §9 mask row the next pick decides under (`sid`'s active DFA
+    /// state, the LRU-cached T1 row): `None` when the session runs
+    /// unconstrained (`grammar_id` 0 or an unknown grammar) — the
+    /// masked head stays disarmed and the full head's distribution
+    /// serves the pick.
+    fn session_mask_row(&self, sid: u64) -> Option<Vec<u64>> {
+        let session = self.sessions.get(&sid)?;
+        if session.grammar_id == 0 {
+            return None;
+        }
+        let dfa = self.grammars.get(&session.grammar_id)?;
+        Some(self.grammar_mask(dfa, session.dfa_state))
     }
 
     /// The §7.2 source-2 `CB_B` tail depth the seed iteration stages:
@@ -1662,6 +1719,14 @@ impl Daemon {
         let (deep, dropped) = self.expand_ngram_frontier(sid, grammar, &frontier, &mut tree);
         deep_queries += deep;
         pruned += dropped;
+        // §7.3 "Merges n-gram branch + MTP branch + forced tokens" (§7.2
+        // source 3): the forced pass runs after both draft sources — a
+        // node whose DFA state leaves exactly one legal continuation
+        // grows that child even when nothing drafted (acceptance is 1.0
+        // by construction, §7.2.3, so the §7.4 leaf admission's expected
+        // accept is the plan's own maximum and the pass skips it), until
+        // the window cap.
+        let forced = self.expand_forced_frontier(grammar, &frontier, &mut tree);
         let masks: Vec<Option<Vec<u64>>> = match grammar {
             Some(dfa) => (0..tree.len())
                 .map(|i| {
@@ -1674,8 +1739,65 @@ impl Daemon {
         if let Some(session) = self.sessions.get_mut(&sid) {
             session.tree_queries += deep_queries;
             session.pruned_nodes = session.pruned_nodes.saturating_add(pruned);
+            session.forced_picks = session.forced_picks.saturating_add(forced);
         }
         Ok((tree, masks, deep_queries))
+    }
+
+    /// The §7.3 forced-token branch (§7.2 source 3): every unexpanded
+    /// node whose DFA state leaves exactly one legal continuation grows
+    /// that child — in insertion order (all forced nodes tie at
+    /// acceptance 1.0, so the §7.4 preference degenerates to the plain
+    /// walk) — until the window cap. No draft probe runs (the
+    /// continuation comes from the automaton, not an index), so this
+    /// adds no `tree_queries`; the shared-prefix dedupe ([`DraftTree::
+    /// add_child`]) merges a forced child into an existing branch and
+    /// the loop descends into the merged node instead. Returns the
+    /// nodes the pass added.
+    fn expand_forced_frontier(
+        &self,
+        grammar: Option<&Arc<TokenDfa>>,
+        ctx: &FrontierContext<'_>,
+        tree: &mut DraftTree,
+    ) -> u64 {
+        let Some(dfa) = grammar else {
+            return 0;
+        };
+        let mut expanded: Vec<bool> = Vec::new();
+        let mut added = 0u64;
+        loop {
+            if tree.len() >= ctx.cap {
+                break;
+            }
+            expanded.resize(tree.len(), false);
+            let Some(i) = (0..tree.len()).find(|&i| !expanded[i]) else {
+                break;
+            };
+            expanded[i] = true;
+            let dfa_state = tree.node(i).map_or(ctx.root_dfa, |n| n.dfa_state);
+            let Some(token) = dfa.forced_token(usize::try_from(dfa_state).unwrap_or(usize::MAX))
+            else {
+                continue;
+            };
+            let Ok(token_idx) = usize::try_from(token) else {
+                continue;
+            };
+            if token_idx >= self.config.vocab {
+                continue;
+            }
+            let child_dfa = dfa
+                .step(usize::try_from(dfa_state).unwrap_or(usize::MAX), token)
+                .map_or(dfa_state, |s| u32::try_from(s).unwrap_or(u32::MAX));
+            // A merged child (the dedupe) already proposes the token —
+            // the loop visits it as its own candidate.
+            if tree
+                .add_child(i, token, child_dfa, NodeSource::Forced)
+                .is_some()
+            {
+                added = added.saturating_add(1);
+            }
+        }
+        added
     }
 
     /// §7.2 source-2 MTP chain attach (§7.3 "Merges n-gram branch + MTP
@@ -2183,7 +2305,11 @@ impl Daemon {
                     mtp_acc += accepted;
                     mtp_off += 1;
                 }
-                None => {}
+                // The root and the §7.2 source-3 forced nodes feed
+                // neither α EMA (the root is the committed seed; a
+                // forced node's acceptance is 1.0 by construction,
+                // §7.2.3).
+                Some(NodeSource::Forced) | None => {}
             }
         }
         ngram_off = ngram_off.min(max_accepted);
@@ -2365,6 +2491,7 @@ impl Daemon {
         kv: &kestrel_metal::cpu_ref::DecodeKv,
         engram: Option<&StackEngram>,
         mtp_depth: usize,
+        mask: Option<&[u64]>,
     ) -> Result<(), String> {
         // Per-layer selections: every MoE layer records one routing
         // event per committed token (§7.4 trace ρ measurement input).
@@ -2406,6 +2533,7 @@ impl Daemon {
             &selections,
             kv,
             engram,
+            mask,
         )?;
         // §7.2 n-gram staging (Days 17–20 slice 1): mirror the active
         // session's host table on device — a full-history bulk re-seed
@@ -2460,6 +2588,12 @@ impl Daemon {
         // predicate on (the decision's `d_mtp` mirror — 0 disarms the
         // tail; §5.1 predication, the ICB never re-encodes).
         frame.set_mtp_window(u64::try_from(mtp_depth).unwrap_or(u32::MAX as u64));
+        // §9 head window (Days 21–23): the grammar mask row gates the
+        // decode head's row set this iteration — the §5.6 masked head
+        // armed, the full head predicated off. The staged row and the
+        // window arm move together (the staging stages `mask`; a `None`
+        // leaves both unarmed).
+        frame.set_head_window(mask.is_some());
         gpu.mtp_depth_staged = mtp_depth;
         gpu.two_cb.write_frame(&frame).map_err(|e| e.to_string())?;
         // §6.2: the T1 gap thread signals E after the staging is done.
@@ -2486,6 +2620,7 @@ impl Daemon {
             &selections,
             kv,
             engram,
+            mask,
         )?;
         // §7.2 n-gram verification: the tail's draft output and the
         // committed token's probe chains bitwise the host oracle
@@ -2683,11 +2818,12 @@ impl Daemon {
         kv: &kestrel_metal::cpu_ref::DecodeKv,
         engram: Option<&StackEngram>,
         mtp_depth: usize,
+        mask: Option<&[u64]>,
     ) {
         let mut gpu = self.gpu.take();
         if let Some(loop_) = gpu.as_mut()
             && self
-                .drive_gpu_iteration(sid, loop_, pre_states, kv, engram, mtp_depth)
+                .drive_gpu_iteration(sid, loop_, pre_states, kv, engram, mtp_depth, mask)
                 .is_err()
         {
             gpu = None;
@@ -3188,6 +3324,7 @@ impl Daemon {
             mtp_drafts: src.mtp_drafts,
             accept_history: src.accept_history.clone(),
             pruned_nodes: src.pruned_nodes,
+            forced_picks: src.forced_picks,
         });
         if let Some(mut session) = cloned {
             // A fresh session id: the device mirror re-seeds for it on
