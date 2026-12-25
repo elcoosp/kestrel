@@ -25,6 +25,20 @@ use kestrel_metal::cpu_ref::{NGRAM_SLOTS, ngram_bulk_insert_cpu, ngram_draft_cpu
 use kestrel_sdk::Client;
 use kestreld::Daemon;
 
+/// Unique SHM name per call: cargo runs one binary's tests in
+/// parallel threads, and two daemons with the same per-pid name
+/// truncate each other's segment at init (the §2.1 `shm_open` semantics
+/// make names live until the daemon unlinks).
+fn unique_shm(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 type JoinHandle = std::thread::JoinHandle<std::io::Result<bool>>;
 
 /// Real daemon serving one connection on a socketpair, shared with the
@@ -32,7 +46,7 @@ type JoinHandle = std::thread::JoinHandle<std::io::Result<bool>>;
 fn spawn_daemon(config: &ModelConfig) -> (Client, Arc<Mutex<Daemon>>, JoinHandle) {
     let dir = std::env::temp_dir().join(format!("kestrel-ngram-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let shm_name = format!("/kestrel-ngram-{}", std::process::id());
+    let shm_name = unique_shm("/kestrel-ngram");
     let daemon = Daemon::new(config.clone(), &shm_name, None, dir).expect("daemon init");
     let daemon = Arc::new(Mutex::new(daemon));
     let (client_stream, server_stream) = UnixStream::pair().expect("socketpair");
