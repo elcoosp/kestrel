@@ -152,18 +152,18 @@ mod shape {
             proj_out: per_pass.clone(),
             head_in: per_pass.clone(),
             logits,
-            arg: placeholder(80),
+            arg: placeholder(96),
         };
         (tail, d, v, k)
     }
 
     #[test]
     fn window_lives_at_the_frame_tail_line() {
-        // The Frame grows one 16-byte line for the MTP window (§6.5's
-        // line-isolated layout): offset 64..68 holds `depth`, 68..80
-        // stay reserved.
+        // The Frame grows one 16-byte line per window (§6.5's
+        // line-isolated layout): offset 64..68 holds `depth`, the head
+        // window at 80..84 (Days 21–23) follows on its own line.
         assert_eq!(MtpWindow::FRAME_OFFSET, 64);
-        let mut frame = [0u8; 80];
+        let mut frame = [0u8; 96];
         frame[64..68].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(MtpWindow::from_frame(&frame).depth, 2);
     }
@@ -413,7 +413,6 @@ mod device {
         let config = tail_config_device();
         let d = config.d_model;
         let weights = ModelWeights::for_config(&config, 0x7E5);
-        let hidden: Vec<f32> = (0..d).map(|i| ((i % 7) as f32 - 3.0) / 4.0).collect();
         let win = rt.buffer_from_bytes(&window_bytes(1)).expect("window");
         let mtp_norm_w = stage_f32(&rt, &weights.mtp.norm);
         let normed1 = rt.buffer_zeroed(d * 4).expect("normed");
