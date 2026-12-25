@@ -836,6 +836,98 @@ struct RouteMember{ uint node; float weight; };
 // is reduced in-kernel after a threadgroup barrier. The grid is
 // max-size and early-exits by the argument-buffer-driven params (w
 // varies per iteration; the ICB is never re-encoded, §5.1).
+// ---- §7.2 source-2 MTP chain CB_B tail (Days 17–20, the row's
+//      device half) ----
+//
+// The sequential fallback's draft passes — "`rmsnorm → mtp_block →
+// shared lm_head rows (masked) → sample`, run at the end of CB_B from
+// the hidden state at the accepted position" — dispatched inside the
+// static CB_B tail, one barriered sequence per pass, predicated by the
+// Frame's MTP window (`depth`: a pass whose baked ordinal ≥ depth
+// early-exits — the §5.1 "maximum-size grids with early-exit
+// predication ... never by re-encoding"; the picked `d_mtp` flows
+// through the argument buffer, §6.6). Every kernel mirrors
+// `cpu_ref::mtp_tail_cpu`'s fixed-order arithmetic (the row-2 rmsnorm's
+// ascending reduction, the dense matvec's ascending dot), so the host
+// chain (kestrel_core::mtp) stays the numeric reference the tail must
+// match — verified per iteration fail-open, like every GPU stage.
+//
+// All four read the same window binding (buffer(3) = the Frame bytes
+// 64..68) and bake their pass ordinal + geometry into a static params
+// buffer (buffer(4), bound by the ICB slot at index `buffers.len()`).
+
+struct MtpFrameWindow { uint depth; };
+struct MtpVecStatic   { uint pass; uint n; };
+struct MtpMatStatic   { uint pass; uint rows; uint cols; };
+
+// The chain's rmsnorm stage: y = rmsnorm(x, gain) — the row-2
+// `rmsnorm` kernel's arithmetic with the pass predicate.
+kernel void mtp_norm(device const float* x [[buffer(0)]],
+                     device const float* gain [[buffer(1)]],
+                     device float* y [[buffer(2)]],
+                     constant MtpFrameWindow& w [[buffer(3)]],
+                     constant MtpVecStatic& s [[buffer(4)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (s.pass >= w.depth) return;
+    if (i >= s.n) return;
+    float ss = 0.0f;
+    for (uint k = 0u; k < s.n; k++) {
+        ss += x[k] * x[k];
+    }
+    float inv = 1.0f / sqrt(ss / float(s.n) + 1e-6f);
+    y[i] = x[i] * inv * gain[i];
+}
+
+// The block transform: y = proj @ x, one thread per row (the dense
+// matvec's ascending fixed order).
+kernel void mtp_gemv(device const float* W [[buffer(0)]],
+                     device const float* x [[buffer(1)]],
+                     device float* y [[buffer(2)]],
+                     constant MtpFrameWindow& w [[buffer(3)]],
+                     constant MtpMatStatic& s [[buffer(4)]],
+                     uint r [[thread_position_in_grid]]) {
+    if (s.pass >= w.depth) return;
+    if (r >= s.rows) return;
+    float acc = 0.0f;
+    for (uint k = 0u; k < s.cols; k++) {
+        acc += W[r * s.cols + k] * x[k];
+    }
+    y[r] = acc;
+}
+
+// The residual fuse: out = a + b — the §5.6 inventory's `mtp_block`
+// primitive, out-of-place so the chain's evolving hidden stays readable
+// for verification (pass 0's `a` binds the decode-stack stream, pass
+// p > 0 binds pass p−1's fused output).
+kernel void mtp_fuse_add(device const float* a [[buffer(0)]],
+                         device const float* b [[buffer(1)]],
+                         device float* out [[buffer(2)]],
+                         constant MtpFrameWindow& w [[buffer(3)]],
+                         constant MtpVecStatic& s [[buffer(4)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (s.pass >= w.depth) return;
+    if (i >= s.n) return;
+    out[i] = a[i] + b[i];
+}
+
+// The shared head's rows: logits = lm_head @ head_in, one thread per
+// vocab row (the §5.6 `lm_head_rows` dispatch — full rows; the
+// decision layer's masked argmax consumes the returned rows).
+kernel void mtp_head_rows(device const float* W [[buffer(0)]],
+                          device const float* x [[buffer(1)]],
+                          device float* y [[buffer(2)]],
+                          constant MtpFrameWindow& w [[buffer(3)]],
+                          constant MtpMatStatic& s [[buffer(4)]],
+                          uint r [[thread_position_in_grid]]) {
+    if (s.pass >= w.depth) return;
+    if (r >= s.rows) return;
+    float acc = 0.0f;
+    for (uint k = 0u; k < s.cols; k++) {
+        acc += W[r * s.cols + k] * x[k];
+    }
+    y[r] = acc;
+}
+
 kernel void route_select_sort(device const RouteSel* sels [[buffer(0)]],
                               device RouteMember* rows [[buffer(1)]],
                               device uint* counts [[buffer(2)]],
