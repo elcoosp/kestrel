@@ -50,7 +50,7 @@ fn hybrid_config(qsa_layer: usize) -> ModelConfig {
 /// daemon stages into the GPU buffers.
 #[test]
 fn row3_hybrid_oracle_is_bitwise_the_real_forward() {
-    let config = hybrid_config(1); // CB_A: GDN, QSA · CB_B: GDN, GDN + head
+    let config = hybrid_config(1); // `CB_A`: GDN, QSA · `CB_B`: GDN, GDN + head
     let weights = ModelWeights::for_config(&config, 0x6b_65_73_74_72_65_6c);
     weights.validate(&config).expect("weights match config");
 
@@ -97,6 +97,7 @@ fn row3_hybrid_oracle_is_bitwise_the_real_forward() {
         &pre_states,
         &selections,
         &kv,
+        None,
     )
     .expect("hybrid stack mirror");
     assert_eq!(
@@ -143,26 +144,27 @@ fn decode_kv_before_step(config: &ModelConfig, weights: &ModelWeights, prefix: &
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn row3_hybrid_stack_graph_pins_the_qsa_block() {
-    let config = hybrid_config(1); // QSA layer 1 lands inside CB_A (layers 0..2)
+    let config = hybrid_config(1); // QSA layer 1 lands inside `CB_A` (layers 0..2)
     let geom = StackGeom::from_config(&config).expect("hybrid stack geometry");
     assert_eq!(geom.n_layers, 4);
     let bufs = StackBuffers::placeholder(&geom);
     let (prologue, layers) = kestrel_metal::graph::build_decode_stack_graph(&geom, &bufs);
 
-    // ---- CB_A: embed + layer-0 GDN block + layer-1 QSA block.
+    // ---- `CB_A`: embed + layer-0 GDN block + layer-1 QSA block.
     let kernels: Vec<&str> = prologue.iter().map(|c| c.kernel.as_str()).collect();
     let mut want = vec!["embed"];
     want.extend(gdn_block_kernels(true, geom.graph.top_k));
     want.extend(qsa_block_kernels(true, geom.graph.top_k));
-    assert_eq!(kernels, want, "CB_A (embed + GDN + QSA layer blocks)");
+    assert_eq!(kernels, want, "`CB_A` (embed + GDN + QSA layer blocks)");
 
-    // ---- CB_B: layers 2..N (GDN, GDN) + head.
+    // ---- `CB_B`: the §6.3 engram_fuse prologue + layers 2..N (GDN, GDN)
+    // + head.
     let kernels_b: Vec<&str> = layers.iter().map(|c| c.kernel.as_str()).collect();
-    let mut want_b = Vec::new();
+    let mut want_b = vec!["engram_fuse"];
     want_b.extend(gdn_block_kernels(false, geom.graph.top_k));
     want_b.extend(gdn_block_kernels(false, geom.graph.top_k));
     want_b.extend(["rmsnorm", "dense_gemv"]);
-    assert_eq!(kernels_b, want_b, "CB_B (two GDN blocks + head)");
+    assert_eq!(kernels_b, want_b, "`CB_B` (two GDN blocks + head)");
 
     // The three QSA kernels that consume per-iteration state bind the
     // argument buffer at the Frame's QSA window (offset 48).
@@ -194,7 +196,7 @@ fn row3_hybrid_stack_graph_pins_the_qsa_block() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn row3_hybrid_stack_graph_carries_qsa_in_cb_b() {
-    let config = hybrid_config(2); // QSA layer 2 is the first CB_B layer
+    let config = hybrid_config(2); // QSA layer 2 is the first `CB_B` layer
     let geom = StackGeom::from_config(&config).expect("hybrid stack geometry");
     let bufs = StackBuffers::placeholder(&geom);
     let (prologue, layers) = kestrel_metal::graph::build_decode_stack_graph(&geom, &bufs);
@@ -203,16 +205,17 @@ fn row3_hybrid_stack_graph_carries_qsa_in_cb_b() {
     let mut want_a = vec!["embed"];
     want_a.extend(gdn_block_kernels(true, geom.graph.top_k));
     want_a.extend(gdn_block_kernels(false, geom.graph.top_k));
-    assert_eq!(kernels_a, want_a, "CB_A (embed + two GDN blocks)");
+    assert_eq!(kernels_a, want_a, "`CB_A` (embed + two GDN blocks)");
 
     let kernels_b: Vec<&str> = layers.iter().map(|c| c.kernel.as_str()).collect();
-    let mut want_b = qsa_block_kernels(false, geom.graph.top_k);
+    let mut want_b = vec!["engram_fuse"];
+    want_b.extend(qsa_block_kernels(false, geom.graph.top_k));
     want_b.extend(gdn_block_kernels(false, geom.graph.top_k));
     want_b.extend(["rmsnorm", "dense_gemv"]);
-    assert_eq!(kernels_b, want_b, "CB_B (QSA + GDN blocks + head)");
+    assert_eq!(kernels_b, want_b, "`CB_B` (QSA + GDN blocks + head)");
     assert!(
         layers.first().is_some_and(|c| c.barrier_before),
-        "CB_B opens behind the E wait (§6.3)"
+        "`CB_B` opens behind the E wait (§6.3)"
     );
 }
 
@@ -274,8 +277,16 @@ fn row3_hybrid_oracle_rejects_bad_inputs() {
     };
     kv.layers[0].kv_len = 5; // real view for an empty store is 0
     assert!(
-        kestrel_metal::cpu_ref::decode_stack_cpu(&config, &weights, 1, &zero_states, &sels, &kv,)
-            .is_err(),
+        kestrel_metal::cpu_ref::decode_stack_cpu(
+            &config,
+            &weights,
+            1,
+            &zero_states,
+            &sels,
+            &kv,
+            None,
+        )
+        .is_err(),
         "kv_len 5 with no committed tokens must be refused"
     );
     // Selection count must equal the model layer count.
@@ -290,6 +301,7 @@ fn row3_hybrid_oracle_rejects_bad_inputs() {
             &zero_states,
             &[Vec::new()],
             &kv0,
+            None,
         )
         .is_err(),
         "one selection set for a four-layer stack must be refused"
@@ -411,8 +423,8 @@ mod gpu {
     };
     use kestrel_metal::two_cb::{EmbedParams, IterationFrame, SortParams, TwoCbLoop};
 
-    /// Hybrid fixture (for_test dims, QSA at layer 1): CB_A carries the
-    /// GDN + QSA layer blocks, CB_B the two GDN blocks + head.
+    /// Hybrid fixture (for_test dims, QSA at layer 1): `CB_A` carries the
+    /// GDN + QSA layer blocks, `CB_B` the two GDN blocks + head.
     fn hybrid_stack_config() -> ModelConfig {
         hybrid_config(1)
     }
@@ -474,6 +486,7 @@ mod gpu {
                 &pre_states,
                 &selections,
                 &kv,
+                None,
             )
             .expect("decode-window staging");
             let params = SortParams {
@@ -515,9 +528,127 @@ mod gpu {
                 &pre_states,
                 &selections,
                 &kv,
+                None,
             )
             .expect("every hybrid decode-stack stage matches the CPU oracle");
             value += 1;
         }
+    }
+
+    /// §6.3 engram prologue on device: staging `R` gathered rows makes
+    /// the `CB_B` `engram_fuse` dispatch add them into the stream, and the
+    /// per-stage verify (bitwise oracle with the same rows) passes — the
+    /// fused mirror matches the fused oracle. Skips without a device.
+    #[test]
+    fn row3_hybrid_stack_engram_prologue_matches_the_fused_oracle() {
+        let Some(rt) = MetalRuntime::new() else {
+            eprintln!("skipping GPU test (no device)");
+            return;
+        };
+        let config = hybrid_stack_config();
+        let weights = ModelWeights::for_config(&config, 0x6b_65_73_74_72_65_6c);
+        weights.validate(&config).expect("weights match config");
+        let geom = StackGeom::from_config(&config).expect("hybrid stack geometry");
+        let bufs = alloc_stack_buffers(&rt, &geom, &weights).expect("stack buffers");
+        let (prologue, layers) = build_decode_stack_graph(&geom, &bufs);
+        assert_eq!(
+            layers.first().map(|c| c.kernel.as_str()),
+            Some("engram_fuse")
+        );
+        let (two_cb, signal) =
+            TwoCbLoop::new(&rt, &prologue, &layers, &bufs.arg).expect("two-cb loop");
+
+        let d = config.d_model;
+        let r = config.engram_r;
+        let table: Vec<f32> = (0..r * d).map(|i| ((i % 13) as f32 - 6.0) / 3.0).collect();
+        let engram = kestrel_metal::cpu_ref::StackEngram {
+            table,
+            hashes: (0..r as u32).collect(),
+            scales: vec![0.25; r],
+        };
+
+        let mut fs = ForwardState::new(&config);
+        let prefix: Vec<u32> = (0..70u32)
+            .map(|t| (t * 7 + 3) % u32::try_from(config.vocab).unwrap_or(1))
+            .collect();
+        fs.prefill(&weights, &prefix, None).expect("prefill");
+
+        let token = 87u32;
+        let mut trace = RoutingTraceRecorder::new();
+        let pre_states: Vec<Vec<f32>> = (0..config.n_gdn_layers)
+            .map(|l| fs.gdn_state(l).expect("state").to_vec())
+            .collect();
+        let kv = kestrel_metal::cpu_ref::DecodeKv {
+            layers: (0..config.n_qsa_layers).map(|o| fs.qsa_kv(o)).collect(),
+        };
+        let _ = fs
+            .decode_step(&weights, token, Some(&mut trace))
+            .expect("decode step");
+        let selections: Vec<Vec<(u32, f32)>> = (0..config.n_layers)
+            .map(|l| {
+                trace
+                    .events()
+                    .iter()
+                    .find(|ev| ev.layer == l)
+                    .expect("layer routing trace")
+                    .selections
+                    .clone()
+            })
+            .collect();
+        stage_stack_iteration(
+            &rt,
+            &bufs,
+            &geom,
+            &weights,
+            token,
+            &pre_states,
+            &selections,
+            &kv,
+            Some(&engram),
+        )
+        .expect("engram staging");
+        let value = 1u64;
+        let params = SortParams {
+            w: 1,
+            topk: geom.graph.top_k as u32,
+            n_experts: geom.graph.n_experts as u32,
+            shared: u32::MAX,
+        };
+        let embed = EmbedParams {
+            n_nodes: 1,
+            vocab: geom.graph.vocab as u32,
+            d_model: geom.graph.d_model as u32,
+        };
+        let mut frame = IterationFrame::from_params(
+            (value - 1) as u32,
+            0,
+            &params,
+            geom.graph.top_k,
+            value,
+            &embed,
+        );
+        frame.set_qsa_window(
+            u64::from(kv.layers[0].kv_len),
+            u64::from(kv.layers[0].kv_len),
+        );
+        two_cb.write_frame(&frame).expect("frame");
+        signal.signal(value);
+        two_cb.submit_iteration(value).expect("submit");
+        assert!(
+            two_cb.wait_iteration(value, 15_000),
+            "engram iteration must complete"
+        );
+        verify_stack_outputs(
+            &rt,
+            &bufs,
+            &config,
+            &weights,
+            token,
+            &pre_states,
+            &selections,
+            &kv,
+            Some(&engram),
+        )
+        .expect("the engram-fused GPU stack must match the fused CPU oracle");
     }
 }
