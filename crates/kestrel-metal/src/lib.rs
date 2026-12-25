@@ -25,7 +25,8 @@ pub use device::{GpuBuffer, IndirectCommand, MetalError, MetalRuntime};
 #[cfg(target_os = "macos")]
 pub use device::{Q4m4GpuWeights, SectionMapping};
 pub use two_cb::{
-    EventSignal, IterationFrame, QsaParams, RouteMember, RouteSel, SortParams, TwoCbLoop,
+    EventSignal, IterationFrame, NgramWindow, QsaParams, RouteMember, RouteSel, SortParams,
+    TwoCbLoop,
 };
 
 // # GPU Kernel Management
