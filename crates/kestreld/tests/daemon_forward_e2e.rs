@@ -23,12 +23,26 @@ use kestrel_core::forward::{ForwardState, ModelWeights};
 use kestrel_sdk::Client;
 use kestreld::{DEFAULT_WEIGHTS_SEED, Daemon};
 
+/// Unique SHM name per call: cargo runs one binary's tests in
+/// parallel threads, and two daemons with the same per-pid name
+/// truncate each other's segment at init (the §2.1 `shm_open` semantics
+/// make names live until the daemon unlinks).
+fn unique_shm(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Real daemon serving one connection on a socketpair, shared with the
 /// test through a mutex so post-shutdown state stays inspectable.
 fn spawn_daemon(config: &ModelConfig) -> (Client, Arc<Mutex<Daemon>>, JoinHandle) {
     let dir = std::env::temp_dir().join(format!("kestrel-fwd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let shm_name = format!("/kestrel-fwd-{}", std::process::id());
+    let shm_name = unique_shm("/kestrel-fwd");
     let daemon = Daemon::new(config.clone(), &shm_name, None, dir).expect("daemon init");
     let daemon = Arc::new(Mutex::new(daemon));
     let (client_stream, server_stream) = UnixStream::pair().expect("socketpair");
@@ -167,7 +181,7 @@ fn restore_replays_the_token_chain() {
     let weights = ModelWeights::for_config(&config, DEFAULT_WEIGHTS_SEED);
     let dir = std::env::temp_dir().join(format!("kestrel-fwd-restore-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let shm_name = format!("/kestrel-fwd-restore-{}", std::process::id());
+    let shm_name = unique_shm("/kestrel-fwd-restore");
     let daemon = Daemon::new(config.clone(), &shm_name, None, dir.clone()).expect("daemon");
     let daemon = Arc::new(Mutex::new(daemon));
     let (client_stream, server_stream) = UnixStream::pair().expect("socketpair");
