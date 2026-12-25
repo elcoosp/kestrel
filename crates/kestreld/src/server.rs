@@ -569,6 +569,18 @@ struct GpuLoop {
     /// session switched, its table was rebuilt, or an append grew the
     /// history beyond the staged span).
     ngram_mirror: Option<(u64, u64, usize)>,
+    /// §7.2 source-2 `CB_B` tail bindings (the row's device half): the
+    /// MTP head's weight matrices staged once, the per-pass scratch the
+    /// static dispatches sequence through, and the argument buffer the
+    /// depth predicate reads. Declared after `two_cb`/`bufs` so the
+    /// buffers outlive the encoded ICBs at drop (the same drop-order
+    /// contract `bufs` carries).
+    mtp: graph::MtpTailBuffers,
+    /// The tail depth staged into the Frame's MTP window for the
+    /// iteration in flight — the `plan_mtp_depth` mirror of the
+    /// decision's `d_mtp` (0 disarms the tail; walk-draft iterations
+    /// never draft).
+    mtp_depth_staged: usize,
     /// Monotonic `E`/`E'` value for the next iteration (starts at 1).
     next_value: u64,
     /// The owning runtime — kept alive last (device/queue/library).
@@ -624,6 +636,51 @@ fn build_gpu_loop(config: &ModelConfig, weights: &ModelWeights) -> Option<(GpuLo
         &bufs.arg,
         NGRAM_SLOTS as usize,
     ));
+    // §7.2 source-2 tail (the row's device half): the MTP head's weight
+    // matrices staged once (the model's native head — synthetic-
+    // parameterized like every tensor), the per-pass scratch the static
+    // dispatches sequence through, and the tail commands appended after
+    // the n-gram tail (the §5.7 inventory's "MTP draft ×d" dispatches —
+    // §6's CB_B "… head · accept · draft · tree").
+    let g2 = &geom.graph;
+    let stage_f32 = |v: &[f32]| -> Result<GpuBuffer, MetalError> {
+        let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        rt.buffer_from_bytes(&bytes)
+    };
+    let zbuf = |n: usize| rt.buffer_zeroed(n);
+    let kmax = config.mtp_kmax;
+    let row_elems = g2.nodes * g2.d_model;
+    let mtp = graph::MtpTailBuffers {
+        mtp_norm_w: stage_f32(&weights.mtp.norm).ok()?,
+        mtp_proj: stage_f32(&weights.mtp.proj.data).ok()?,
+        final_norm: bufs.final_norm.clone(),
+        lm_head: bufs.lm_head.clone(),
+        stream: bufs.x.clone(),
+        hidden: (0..kmax)
+            .map(|_| zbuf(row_elems * 4))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?,
+        normed: (0..kmax)
+            .map(|_| zbuf(row_elems * 4))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?,
+        proj_out: (0..kmax)
+            .map(|_| zbuf(row_elems * 4))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?,
+        head_in: (0..kmax)
+            .map(|_| zbuf(row_elems * 4))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?,
+        logits: (0..kmax)
+            .map(|_| zbuf(g2.nodes * g2.vocab * 4))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?,
+        arg: bufs.arg.clone(),
+    };
+    layers.extend(graph::mtp_tail_commands(
+        &mtp, g2.d_model, g2.vocab, kmax, g2.nodes,
+    ));
     let (two_cb, event_signal) = TwoCbLoop::new(&rt, &prologue, &layers, &bufs.arg).ok()?;
     Some((
         GpuLoop {
@@ -634,6 +691,8 @@ fn build_gpu_loop(config: &ModelConfig, weights: &ModelWeights) -> Option<(GpuLo
             ngram_history,
             ngram_draft,
             ngram_mirror: None,
+            mtp,
+            mtp_depth_staged: 0,
             next_value: 1,
             rt,
         },
@@ -1483,16 +1542,61 @@ impl Daemon {
     /// the `engram_stage` region and (macOS) the two-CB iteration that
     /// stages the just-committed window and verifies it against the
     /// oracle. The §7.3 walk forwards accepted draft nodes through this
-    /// same path as the seed.
-    fn publish_forwarded(&mut self, sid: u64, pre_step: &PreStepInputs) {
+    /// same path as the seed. `mtp_depth` arms the seed iteration's
+    /// §7.2 source-2 `CB_B` tail (the device mirror of the decision's
+    /// `d_mtp` — see [`Self::plan_mtp_depth`]); walk-draft publications
+    /// pass 0 (a draft's own hidden never seeds a chain this
+    /// iteration).
+    fn publish_forwarded(&mut self, sid: u64, pre_step: &PreStepInputs, mtp_depth: usize) {
         let engram_stage = self.gather_engram(sid);
         #[cfg(target_os = "macos")]
-        self.run_gpu_iteration(sid, &pre_step.0, &pre_step.1, engram_stage.as_ref());
+        self.run_gpu_iteration(
+            sid,
+            &pre_step.0,
+            &pre_step.1,
+            engram_stage.as_ref(),
+            mtp_depth,
+        );
         #[cfg(not(target_os = "macos"))]
         {
             let _ = engram_stage;
         }
         let _ = pre_step;
+        let _ = mtp_depth;
+    }
+
+    /// The §7.2 source-2 `CB_B` tail depth the seed iteration stages:
+    /// the same pure computation the decision applies when it builds
+    /// the tree (the §7.4 pick's `d_mtp`, the bootstrap measurement at
+    /// the governor's cap, 0 on an `ExactCopy` pick — §7.2.1's linear
+    /// chain carries no MTP passes), computed here so the static tail
+    /// dispatches exactly the passes the decision will attach. The
+    /// inputs (the per-source α EMAs, the governor caps, the §7.2.1
+    /// arm probe over the just-committed history) read identically at
+    /// both points; a governor cap flip between this staging read and
+    /// the decision's own (the T4 thread polls every 5 s) can stage a
+    /// different depth than the tree attaches — the tail then verifies
+    /// at its own staged depth and the decision layer stays
+    /// authoritative (the host chain supplies the drafts either way).
+    fn plan_mtp_depth(&self, sid: u64) -> usize {
+        let (w_cap, d_mtp_cap) = self
+            .governor
+            .lock()
+            .map_or((TREE_W_MAX, 3), |gov| (gov.w_cap(), gov.d_mtp_cap()));
+        let thermal = self.governor_thermal_cap();
+        let armed = self.probe_exact_copy_arm(sid).is_some();
+        let Ok(pick) = self.window_pick(sid, w_cap, d_mtp_cap, thermal, armed) else {
+            return 0;
+        };
+        if pick.mode == WindowMode::ExactCopy {
+            return 0;
+        }
+        let observations = self.sessions.get(&sid).map_or(0u64, |s| s.mtp_observations);
+        if observations == 0 {
+            d_mtp_cap.min(self.config.mtp_kmax)
+        } else {
+            pick.d_mtp
+        }
     }
 
     /// §7.3 `tree_build` (host side): the draft tree for one verify
@@ -1729,9 +1833,10 @@ impl Daemon {
                 Decision::Descend { node, token } => {
                     // §5.2 decode + commit of the accepted draft node —
                     // the same real forward path the seed commits
-                    // through.
+                    // through. The tail stays disarmed (a draft's own
+                    // hidden never seeds a chain this iteration).
                     let (dfa, pre) = self.commit_decode_step(sid, token, grammar)?;
-                    self.publish_forwarded(sid, &pre);
+                    self.publish_forwarded(sid, &pre, 0);
                     dfa_state = dfa;
                     verifier.descend(node);
                 }
@@ -2259,6 +2364,7 @@ impl Daemon {
         pre_states: &[Vec<f32>],
         kv: &kestrel_metal::cpu_ref::DecodeKv,
         engram: Option<&StackEngram>,
+        mtp_depth: usize,
     ) -> Result<(), String> {
         // Per-layer selections: every MoE layer records one routing
         // event per committed token (§7.4 trace ρ measurement input).
@@ -2350,6 +2456,11 @@ impl Daemon {
             )
         };
         frame.set_ngram_window(ngram_pos, ngram_len);
+        // §7.2 source-2 window: the tail depth the per-pass kernels
+        // predicate on (the decision's `d_mtp` mirror — 0 disarms the
+        // tail; §5.1 predication, the ICB never re-encodes).
+        frame.set_mtp_window(u64::try_from(mtp_depth).unwrap_or(u32::MAX as u64));
+        gpu.mtp_depth_staged = mtp_depth;
         gpu.two_cb.write_frame(&frame).map_err(|e| e.to_string())?;
         // §6.2: the T1 gap thread signals E after the staging is done.
         self.threads.gap_signal(value)?;
@@ -2380,6 +2491,29 @@ impl Daemon {
         // committed token's probe chains bitwise the host oracle
         // (fail-open — any mismatch latches the loop off).
         self.verify_ngram_gpu(sid, gpu)?;
+        // §7.2 source-2 tail verification (the row's device half,
+        // fail-open): every armed pass's fused hidden and head logits
+        // within the row-3 tolerance of the host chain's unmasked
+        // stages ([`kestrel_metal::cpu_ref::mtp_tail_cpu`] — bitwise
+        // the core chain's `rmsnorm`/`matvec` primitives). Any mismatch
+        // latches the loop off; the host chain supplies the drafts
+        // either way.
+        if mtp_depth > 0 {
+            let hidden0 = self
+                .sessions
+                .get(&sid)
+                .ok_or("generate: session gone")?
+                .last_hidden
+                .clone();
+            graph::verify_mtp_tail(
+                &gpu.rt,
+                &gpu.mtp,
+                &self.weights,
+                &hidden0,
+                mtp_depth,
+                gpu.geom.graph.nodes,
+            )?;
+        }
         let unique = uniques.first().copied().unwrap_or(0);
         let session = self
             .sessions
@@ -2548,11 +2682,12 @@ impl Daemon {
         pre_states: &[Vec<f32>],
         kv: &kestrel_metal::cpu_ref::DecodeKv,
         engram: Option<&StackEngram>,
+        mtp_depth: usize,
     ) {
         let mut gpu = self.gpu.take();
         if let Some(loop_) = gpu.as_mut()
             && self
-                .drive_gpu_iteration(sid, loop_, pre_states, kv, engram)
+                .drive_gpu_iteration(sid, loop_, pre_states, kv, engram, mtp_depth)
                 .is_err()
         {
             gpu = None;
@@ -2848,8 +2983,11 @@ impl Daemon {
                     break;
                 }
             };
-            // §6.2 engram gather + (macOS) two-CB iteration for the seed.
-            self.publish_forwarded(sid, &pre_step);
+            // §6.2 engram gather + (macOS) two-CB iteration for the
+            // seed — the tail armed at the decision's `d_mtp` mirror
+            // (§7.2 source-2 `CB_B` tail).
+            let mtp_depth = self.plan_mtp_depth(sid);
+            self.publish_forwarded(sid, &pre_step, mtp_depth);
             let failure_slot = if use_tree {
                 let remaining = usize::try_from(generate.max_out - generated).unwrap_or(usize::MAX);
                 match self.tree_iteration(sid, grammar.as_ref(), seed, first, remaining) {
@@ -2889,7 +3027,11 @@ impl Daemon {
             && let Some(corr) = pending_seed
         {
             match self.commit_decode_step(sid, corr, grammar.as_ref()) {
-                Ok((_dfa, pre_step)) => self.publish_forwarded(sid, &pre_step),
+                // The round is over: this commit only restores the
+                // §7.3 "root = last committed token" state invariant —
+                // the next round's tree drafts from its own seed's
+                // hidden, so the tail stays disarmed here.
+                Ok((_dfa, pre_step)) => self.publish_forwarded(sid, &pre_step, 0),
                 Err(msg) => failure = Some(msg),
             }
         }
