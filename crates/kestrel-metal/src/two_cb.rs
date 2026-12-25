@@ -244,11 +244,11 @@ impl MtpWindow {
     /// Byte offset of `MtpWindow` inside [`IterationFrame::as_bytes`].
     pub const FRAME_OFFSET: usize = 64;
 
-    /// Decode the geometry from an 80-byte frame buffer.
+    /// Decode the geometry from a 96-byte frame buffer.
     ///
     /// # Panics
     /// Panics if `frame` is shorter than 68 bytes (the caller stages
-    /// whole 80-byte frames, like slice indexing).
+    /// whole 96-byte frames, like slice indexing).
     #[must_use]
     pub fn from_frame(frame: &[u8]) -> Self {
         let read = |off: usize| -> u32 {
@@ -260,14 +260,48 @@ impl MtpWindow {
     }
 }
 
+/// The §9 head window (Days 21–23, the row's masked head + fused
+/// sampler): whether the decode head's row set is grammar-masked this
+/// iteration. 1 arms the §5.6 `lm_head_masked` dispatch (the bitmask
+/// row the daemon stages into the head's mask buffer gates every weight
+/// row read — kilobytes instead of the full head's ≈190 MB) and
+/// predicates the full head off; 0 runs the full `lm_head_full`
+/// distribution (free-text spans) and disarms the masked dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadWindow {
+    /// 1 = the grammar mask row gates the head; 0 = full head.
+    pub mask_armed: u32,
+}
+
+impl HeadWindow {
+    /// Byte offset of `HeadWindow` inside [`IterationFrame::as_bytes`].
+    pub const FRAME_OFFSET: usize = 80;
+
+    /// Decode the window from a 96-byte frame buffer.
+    ///
+    /// # Panics
+    /// Panics if `frame` is shorter than 84 bytes (the caller stages
+    /// whole 96-byte frames, like slice indexing).
+    #[must_use]
+    pub fn from_frame(frame: &[u8]) -> Self {
+        let read = |off: usize| -> u32 {
+            u32::from_le_bytes(frame[off..off + 4].try_into().expect("frame slice"))
+        };
+        Self {
+            mask_armed: read(Self::FRAME_OFFSET),
+        }
+    }
+}
+
 /// The §6.5 per-iteration `Frame{args, logits slot, event value}` —
-/// the entire dynamic state of one iteration. 80 B (five 16 B lines).
+/// the entire dynamic state of one iteration. 96 B (six 16 B lines).
 ///
 /// The fields up to `sel_count` are also the kernel-visible
 /// `SortParams` window (offset 4..20); the tail 36..48 is the embed
 /// window ([`EmbedParams`]), 48..56 the QSA window ([`QsaParams`]),
-/// 56..64 the n-gram window ([`NgramWindow`], §7.2) and 64..80 the MTP
-/// window ([`MtpWindow`], §7.2 source-2 tail).
+/// 56..64 the n-gram window ([`NgramWindow`], §7.2), 64..80 the MTP
+/// window ([`MtpWindow`], §7.2 source-2 tail) and 80..96 the head
+/// window ([`HeadWindow`], §9 masked head).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct IterationFrame {
@@ -314,6 +348,10 @@ pub struct IterationFrame {
     /// disarms the tail — no §7.4 pick depth this iteration, or the
     /// dispatch stage ran before the seed's tree was planned).
     pub mtp_depth: u32,
+    /// Head window (offset 80..84): whether the §9 grammar mask row
+    /// gates the decode head this iteration ([`HeadWindow`]; 0 runs the
+    /// full `lm_head_full` distribution and disarms the masked head).
+    pub mask_armed: u32,
 }
 
 impl IterationFrame {
@@ -348,6 +386,7 @@ impl IterationFrame {
             ngram_pos: 0,
             ngram_hist_len: 0,
             mtp_depth: 0,
+            mask_armed: 0,
         }
     }
 
@@ -374,11 +413,18 @@ impl IterationFrame {
         self.mtp_depth = u32::try_from(depth).unwrap_or(u32::MAX);
     }
 
-    /// Little-endian 80-byte image (the exact bytes staged into the
+    /// Set the head window (§9 masked head): whether the grammar mask
+    /// row gates the decode head's row set this iteration (1 arms the
+    /// `lm_head_masked` dispatch; 0 runs the full head).
+    pub fn set_head_window(&mut self, mask_armed: bool) {
+        self.mask_armed = u32::from(mask_armed);
+    }
+
+    /// Little-endian 96-byte image (the exact bytes staged into the
     /// argument buffer).
     #[must_use]
-    pub fn as_bytes(&self) -> [u8; 80] {
-        let mut b = [0u8; 80];
+    pub fn as_bytes(&self) -> [u8; 96] {
+        let mut b = [0u8; 96];
         for (off, v) in [
             (0, self.frame_index),
             (4, self.window_w),
@@ -394,6 +440,7 @@ impl IterationFrame {
             (56, self.ngram_pos),
             (60, self.ngram_hist_len),
             (64, self.mtp_depth),
+            (80, self.mask_armed),
         ] {
             b[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -573,13 +620,13 @@ impl TwoCbLoop {
     /// This is the ONLY per-iteration CPU-visible state change — the
     /// ICBs are static.
     ///
-    /// The 80-byte frame image lands at argument 0's data (buffer
+    /// The 96-byte frame image lands at argument 0's data (buffer
     /// offset 0) and covers the sort window (4..20), the embed window
-    /// (36..48), the QSA window (48..56), the n-gram window (56..64)
-    /// and the MTP window (64..68). The bound is the argument buffer's
-    /// real allocation — the encoder's `encodedLength` only covers
-    /// declared arguments, not the reserved tail the kernels read
-    /// through their own bindings.
+    /// (36..48), the QSA window (48..56), the n-gram window (56..64),
+    /// the MTP window (64..68) and the head window (80..84). The bound
+    /// is the argument buffer's real allocation — the encoder's
+    /// `encodedLength` only covers declared arguments, not the reserved
+    /// tail the kernels read through their own bindings.
     ///
     /// # Errors
     /// [`MetalError::Dispatch`] when the frame exceeds the argument
@@ -587,9 +634,9 @@ impl TwoCbLoop {
     pub fn write_frame(&self, frame: &IterationFrame) -> Result<(), MetalError> {
         use objc2_metal::MTLArgumentEncoder;
         let buf_len = self.arg_buffer.length();
-        if buf_len < 80 {
+        if buf_len < 96 {
             return Err(MetalError::Dispatch(format!(
-                "argument buffer holds {buf_len} B, frame needs 80 B"
+                "argument buffer holds {buf_len} B, frame needs 96 B"
             )));
         }
         // SAFETY: setArgumentBuffer aims the encoder at our shared
@@ -601,12 +648,12 @@ impl TwoCbLoop {
         }
         let bytes = frame.as_bytes();
         // SAFETY: constantDataAtIndex(0) is the first constant's region
-        // inside the argument buffer; the frame (80 B) fits (checked).
+        // inside the argument buffer; the frame (96 B) fits (checked).
         let dst = unsafe { self.arg_encoder.constantDataAtIndex(0) };
-        // SAFETY: dst is writable for 80 B and does not overlap the
+        // SAFETY: dst is writable for 96 B and does not overlap the
         // stack-local `bytes`.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>().as_ptr(), 80);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>().as_ptr(), 96);
         }
         Ok(())
     }
@@ -752,10 +799,11 @@ mod tests {
         };
         let f = IterationFrame::from_params(11, 2, &p, 24, 0x12_34_56_78_9a_bc_de_f0, &embed);
         let bytes = f.as_bytes();
-        // 80 B: the four §6.5 Frame lines plus the MTP window's line
+        // 96 B: the four §6.5 Frame lines plus the MTP window's line
         // (§7.2 source-2 tail — the depth predicate reads it per
-        // iteration, the ICB never re-encodes).
-        assert_eq!(bytes.len(), 80);
+        // iteration) and the head window's line (§9 masked head — the
+        // arm predicate reads it per iteration).
+        assert_eq!(bytes.len(), 96);
         let back = SortParams::from_frame(&bytes);
         assert_eq!(back, p);
         let embed_back = EmbedParams::from_frame(&bytes);
@@ -798,6 +846,7 @@ mod tests {
             }
         );
         assert_eq!(MtpWindow::from_frame(&hb).depth, 2);
+        assert_eq!(HeadWindow::from_frame(&hb).mask_armed, 0);
         assert_eq!(SortParams::from_frame(&hb), p);
         assert_eq!(EmbedParams::from_frame(&hb), embed);
         // Line isolation: the Frame's u64 sits on its own 8-byte field
