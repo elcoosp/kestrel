@@ -87,6 +87,9 @@ pub struct GraphGeom {
     pub qsa_mask: u64,
     /// `RoPE` base frequency θ (§0.3; the `qkv_rope_append` rotation).
     pub rope_theta: f32,
+    /// Engram rows gathered per iteration (§4.3 `R` rows/token; the
+    /// `engram_fuse` `CB_B` prologue's round count).
+    pub engram_r: usize,
 }
 
 impl GraphGeom {
@@ -108,6 +111,7 @@ impl GraphGeom {
             page_tokens: config.page_tokens,
             max_slots: config.max_context,
             qsa_mask: config.qsa_layer_mask,
+            engram_r: config.engram_r,
             rope_theta: config.rope_theta,
         }
     }
@@ -399,7 +403,7 @@ impl StackGeom {
     /// **full** layer blocks; `CB_B` carries layers 2..N + head, §6.3).
     #[must_use]
     pub fn cb_a_layers(&self) -> usize {
-        self.n_layers.min(2)
+        stack_cb_a_boundary(self.n_layers)
     }
 
     /// Whether model layer `layer` is a QSA layer (the hybrid mask).
@@ -407,6 +411,15 @@ impl StackGeom {
     pub fn is_qsa_layer(&self, layer: usize) -> bool {
         layer < 64 && (self.graph.qsa_mask >> layer) & 1 == 1
     }
+}
+
+/// The `CB_A`/`CB_B` layer boundary (§6 diagram: `CB_A` = embed + layers
+/// 0..1, `CB_B` = the rest + head). Shared by the graph builder and the
+/// CPU oracle so the §6.3 `engram_fuse` prologue sits at the same seam
+/// on both sides.
+#[must_use]
+pub fn stack_cb_a_boundary(n_layers: usize) -> usize {
+    n_layers.min(2)
 }
 
 /// Byte sizes of one stack GDN layer's buffers (the layer-0 set minus
@@ -514,6 +527,13 @@ pub struct StackSizes {
     pub logits: usize,
     /// The head norm's output scratch (`nodes × d_model`).
     pub normed_head: usize,
+    /// §6.3 engram staging: gathered rows (`R × d_model` f32) the `CB_B`
+    /// prologue reads.
+    pub engram_table: usize,
+    /// §6.3 engram staging: one slot index per round (`R` u32).
+    pub engram_hashes: usize,
+    /// §6.3 engram staging: one gain scale per round (`R` f32).
+    pub engram_scales: usize,
     /// Per-GDN-layer buffer sizes (one bag per GDN layer, ordinal order).
     pub gdn_layer: StackLayerSizes,
     /// Per-QSA-layer buffer sizes (one bag per QSA layer, ordinal order).
@@ -539,6 +559,9 @@ pub fn stack_sizes(geom: &StackGeom) -> StackSizes {
         lm_head: f(g.vocab * g.d_model),
         logits: f(g.vocab),
         normed_head: f(g.nodes * g.d_model),
+        engram_table: f(g.engram_r * g.d_model),
+        engram_hashes: f(g.engram_r),
+        engram_scales: f(g.engram_r),
         gdn_layer: layer0_sizes(g),
         qsa_layer: QsaLayerSizes {
             wq: f(g.qsa_q_total() * g.d_model),
@@ -675,6 +698,12 @@ pub struct StackBuffers {
     pub lm_head: crate::GpuBuffer,
     pub logits: crate::GpuBuffer,
     pub normed_head: crate::GpuBuffer,
+    /// §6.3 engram staging: the gap-thread gather's rows (`engram_fuse`
+    /// table), slot indices and gains — zero-staged when the iteration
+    /// gathers nothing (the fuse is then a no-op: rounds read 0 rows).
+    pub engram_table: crate::GpuBuffer,
+    pub engram_hashes: crate::GpuBuffer,
+    pub engram_scales: crate::GpuBuffer,
     /// One GDN-layer bag per GDN layer, ordinal order.
     pub gdn_layers: Vec<StackLayerBuffers>,
     /// One QSA-layer bag per QSA layer, ordinal order.
@@ -800,6 +829,9 @@ impl StackBuffers {
             lm_head: vec![0u8; s.lm_head],
             logits: vec![0u8; s.logits],
             normed_head: vec![0u8; s.normed_head],
+            engram_table: vec![0u8; s.engram_table],
+            engram_hashes: vec![0u8; s.engram_hashes],
+            engram_scales: vec![0u8; s.engram_scales],
             gdn_layers: (0..n_gdn)
                 .map(|_| StackLayerBuffers::placeholder(&geom.graph))
                 .collect(),
@@ -811,7 +843,9 @@ impl StackBuffers {
 }
 
 /// Number of QSA layers in the stack geometry (hybrid-mask popcount
-/// over the model's layer span).
+/// over the model's layer span). Off-macOS only: the on-device
+/// allocator walks the hybrid mask directly.
+#[cfg(not(target_os = "macos"))]
 fn count_qsa(geom: &StackGeom) -> usize {
     let span = if geom.n_layers >= 128 {
         u128::MAX
@@ -1653,6 +1687,39 @@ fn expert_block(geom: &GraphGeom, b: &ExpertBufs<'_>, sort_barrier: bool) -> Vec
     block
 }
 
+/// `EngramParams{d, rounds, rows}` — the §6.3 `engram_fuse` `CB_B`
+/// prologue geometry (static: `R` staged rows of `d_model` per
+/// iteration; dynamic state rides the staged buffers, §5.1).
+fn engram_params_bytes(d: usize, rounds: usize, rows: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(12);
+    for v in [d, rounds, rows] {
+        b.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    b
+}
+
+/// The §6.3 `CB_B` prologue: `engram_fuse` gates the gap-thread-gathered
+/// rows into the stream before layer 2's block. Static params; the
+/// dynamic rows/indices/scales ride the staged buffers. `barrier_before`
+/// orders it after `CB_A`'s layer segments (§5.1, R5).
+#[allow(dead_code)]
+fn engram_fuse_command(g: &GraphGeom, b: &StackBuffers) -> IndirectCommand {
+    let mut cmd = IndirectCommand::new(
+        "engram_fuse",
+        vec![
+            b.engram_table.clone(),
+            b.engram_hashes.clone(),
+            b.engram_scales.clone(),
+            b.x.clone(),
+        ],
+        engram_params_bytes(g.d_model, g.engram_r, g.engram_r),
+        g.d_model,
+        32,
+    );
+    cmd.barrier_before = true;
+    cmd
+}
+
 /// The §5.7 embed dispatch of the staged decode window (params window =
 /// the Frame's embed geometry; data buffers at 0).
 fn embed_command(
@@ -1678,7 +1745,7 @@ fn embed_command(
     )
 }
 
-/// Encode the layer-0 decode graph: `(CB_A prologue, CB_B layers)` as
+/// Encode the layer-0 decode graph: (`CB_A` prologue, `CB_B` layers) as
 /// static [`IndirectCommand`] lists. Every argument-buffer command
 /// binds its data buffers at offset 0 and the argument buffer (last
 /// binding) at the kernel's Frame window — [`EmbedParams::FRAME_OFFSET`]
@@ -1705,7 +1772,7 @@ pub fn build_layer0_graph(
 
 /// Encode the §6 decode-stack graph (Days 9–12 remaining slice, the
 /// rest of the layer stack + head inside the ICBs):
-/// `(CB_A, CB_B)` as static [`IndirectCommand`] lists over the §6
+/// (`CB_A`, `CB_B`) as static [`IndirectCommand`] lists over the §6
 /// diagram's split —
 ///
 /// - **`CB_A`** (§6.1, no CPU wait): the §5.7 `embed` of the staged
@@ -1758,7 +1825,10 @@ pub fn build_decode_stack_graph(
             cb_a.extend(expert_block(g, &lb.expert(), true));
         }
     }
-    let mut cb_b = Vec::new();
+    // §6.3: `CB_B` begins with the `engram_fuse` prologue (after the
+    // encodeWaitForEvent(E) the submit encodes) — the gather's rows gate
+    // into the stream before layer 2's block.
+    let mut cb_b = vec![engram_fuse_command(g, b)];
     for l in split..geom.n_layers {
         if geom.is_qsa_layer(l) {
             let qb = b.qsa_layer_bufs(geom, l);
@@ -2204,6 +2274,9 @@ pub fn alloc_stack_buffers(
         lm_head,
         logits: zbuf(s.logits)?,
         normed_head: zbuf(s.normed_head)?,
+        engram_table: zbuf(s.engram_table)?,
+        engram_hashes: zbuf(s.engram_hashes)?,
+        engram_scales: zbuf(s.engram_scales)?,
         gdn_layers,
         qsa_layers,
     })
@@ -2236,6 +2309,7 @@ pub fn stage_stack_iteration(
     pre_states: &[Vec<f32>],
     selections: &[Vec<(u32, f32)>],
     kv: &crate::cpu_ref::DecodeKv,
+    engram: Option<&crate::cpu_ref::StackEngram>,
 ) -> Result<(), String> {
     let g = &geom.graph;
     if usize::try_from(token).is_ok_and(|t| t >= g.vocab) {
@@ -2266,6 +2340,37 @@ pub fn stage_stack_iteration(
         ));
     }
     rt.write_buffer_bytes(&bufs.token, &token.to_le_bytes());
+    // §6.3 engram staging: the gather's rows/indices/scales for the `CB_B`
+    // prologue. `None` stages zeroed rounds — the kernel's `r < p.rounds`
+    // loop exits immediately, a no-op fuse, bitwise the unfused oracle.
+    match engram {
+        Some(e) => {
+            let d = g.d_model;
+            let rows = e.table.len() / d.max(1);
+            if e.hashes.len() != g.engram_r || e.scales.len() != g.engram_r || rows != g.engram_r {
+                return Err(format!(
+                    "stack staging: engram {} rows/{} hashes/{} scales for R={}",
+                    rows,
+                    e.hashes.len(),
+                    e.scales.len(),
+                    g.engram_r
+                ));
+            }
+            let table: Vec<u8> = e.table.iter().flat_map(|f| f.to_le_bytes()).collect();
+            rt.write_buffer_bytes(&bufs.engram_table, &table);
+            let hashes: Vec<u8> = e.hashes.iter().flat_map(|h| h.to_le_bytes()).collect();
+            rt.write_buffer_bytes(&bufs.engram_hashes, &hashes);
+            let scales: Vec<u8> = e.scales.iter().flat_map(|f| f.to_le_bytes()).collect();
+            rt.write_buffer_bytes(&bufs.engram_scales, &scales);
+        }
+        None => {
+            // Buffer lengths come from the geometry (a `GpuBuffer` is a
+            // device handle, not a slice, on macOS).
+            let sizes = stack_sizes(geom);
+            rt.write_buffer_bytes(&bufs.engram_hashes, &vec![0u8; sizes.engram_hashes]);
+            rt.write_buffer_bytes(&bufs.engram_scales, &vec![0u8; sizes.engram_scales]);
+        }
+    }
     let mut gdn_ordinal = 0usize;
     let mut qsa_ordinal = 0usize;
     for l in 0..geom.n_layers {
@@ -2367,7 +2472,12 @@ fn config_qsa_layers(geom: &StackGeom) -> usize {
 /// The gathered gate staging buffer of expert slot `k` on model layer
 /// `l` (GDN and QSA bags carry the same expert-stage fields).
 #[cfg(target_os = "macos")]
-fn expert_gate_buf(bufs: &StackBuffers, geom: &StackGeom, l: usize, k: usize) -> &crate::GpuBuffer {
+fn expert_gate_buf<'a>(
+    bufs: &'a StackBuffers,
+    geom: &StackGeom,
+    l: usize,
+    k: usize,
+) -> &'a crate::GpuBuffer {
     if geom.is_qsa_layer(l) {
         let ordinal = (0..l).filter(|&i| geom.is_qsa_layer(i)).count();
         &bufs.qsa_layers[ordinal].gate_stage[k]
@@ -2379,7 +2489,12 @@ fn expert_gate_buf(bufs: &StackBuffers, geom: &StackGeom, l: usize, k: usize) ->
 
 /// The gathered up staging buffer of expert slot `k` on model layer `l`.
 #[cfg(target_os = "macos")]
-fn expert_up_buf(bufs: &StackBuffers, geom: &StackGeom, l: usize, k: usize) -> &crate::GpuBuffer {
+fn expert_up_buf<'a>(
+    bufs: &'a StackBuffers,
+    geom: &StackGeom,
+    l: usize,
+    k: usize,
+) -> &'a crate::GpuBuffer {
     if geom.is_qsa_layer(l) {
         let ordinal = (0..l).filter(|&i| geom.is_qsa_layer(i)).count();
         &bufs.qsa_layers[ordinal].up_stage[k]
@@ -2406,7 +2521,6 @@ fn stage_qsa_kv(
     view: &kestrel_core::QsaLayerKv,
 ) -> Result<(), String> {
     let kv_half = g.qsa_kv_half();
-    let groups = g.qsa_kv_groups();
     let npages_max = g.qsa_npages_max();
     let kv_len = view.kv_len as usize;
     if view.k_data.len() != kv_len * kv_half || view.v_data.len() != kv_len * kv_half {
@@ -2481,12 +2595,14 @@ pub fn verify_stack_outputs(
     pre_states: &[Vec<f32>],
     selections: &[Vec<(u32, f32)>],
     kv: &crate::cpu_ref::DecodeKv,
+    engram: Option<&crate::cpu_ref::StackEngram>,
 ) -> Result<Vec<u32>, String> {
     let geom = StackGeom::from_config(config)?;
     let g = &geom.graph;
     let d = g.d_model;
-    let oracle =
-        crate::cpu_ref::decode_stack_cpu(config, weights, token, pre_states, selections, kv)?;
+    let oracle = crate::cpu_ref::decode_stack_cpu(
+        config, weights, token, pre_states, selections, kv, engram,
+    )?;
     // 1: the embed dispatch is a pure table-row copy — bitwise. Node 0
     // carries the committed token; further staged nodes read as zero
     // rows (their token slots are u32::MAX, §6 bounds predicate).
