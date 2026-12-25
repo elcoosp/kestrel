@@ -183,13 +183,53 @@ impl QsaParams {
     }
 }
 
+/// Per-iteration n-gram window (§7.2, Days 17–20 slice 1) — the history
+/// geometry the `ngram_insert`/`ngram_draft` kernels read. Embedded
+/// inside [`IterationFrame`] at byte offset [`NgramWindow::FRAME_OFFSET`]
+/// (the previously-reserved tail 56..64), so one static ICB command
+/// binds the argument buffer at that offset — the frame changes, the
+/// ICB never re-encodes (§5.1). `pos` is the last committed token's
+/// history index and `hist_len` the committed history length
+/// (`pos + 1`); the bulk prefill kernel reuses the fields as the span
+/// bounds `[pos, hist_len)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct NgramWindow {
+    /// The last committed token's history index (bulk insert: the span
+    /// start).
+    pub pos: u32,
+    /// Committed history length (bulk insert: the span end).
+    pub hist_len: u32,
+}
+
+impl NgramWindow {
+    /// Byte offset of `NgramWindow` inside [`IterationFrame::as_bytes`].
+    pub const FRAME_OFFSET: usize = 56;
+
+    /// Decode the geometry from a 64-byte frame buffer.
+    ///
+    /// # Panics
+    /// Panics if `frame` is shorter than 64 bytes (the caller stages
+    /// whole 64-byte frames, like slice indexing).
+    #[must_use]
+    pub fn from_frame(frame: &[u8]) -> Self {
+        let read = |off: usize| -> u32 {
+            u32::from_le_bytes(frame[off..off + 4].try_into().expect("frame slice"))
+        };
+        Self {
+            pos: read(Self::FRAME_OFFSET),
+            hist_len: read(Self::FRAME_OFFSET + 4),
+        }
+    }
+}
+
 /// The §6.5 per-iteration `Frame{args, logits slot, event value}` —
 /// the entire dynamic state of one iteration. 64 B (four 16 B lines).
 ///
 /// The fields up to `sel_count` are also the kernel-visible
 /// `SortParams` window (offset 4..20); the tail 36..48 is the embed
-/// window ([`EmbedParams`]), 48..56 the QSA window ([`QsaParams`]);
-/// 56..64 stays reserved.
+/// window ([`EmbedParams`]), 48..56 the QSA window ([`QsaParams`]),
+/// 56..64 the n-gram window ([`NgramWindow`], §7.2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct IterationFrame {
@@ -224,8 +264,13 @@ pub struct IterationFrame {
     pub qsa_pos: u32,
     /// QSA window: committed KV slots (the self slot index).
     pub qsa_kv_len: u32,
-    /// Reserved for future per-iteration state (zeroed).
-    pub reserved: [u8; 8],
+    /// N-gram window (offset 56..64): the last committed token's
+    /// history index and the committed history length
+    /// ([`NgramWindow`]; zero while the session has no n-gram window to
+    /// stage — before the first commit).
+    pub ngram_pos: u32,
+    /// N-gram window: committed history length (`ngram_pos + 1`).
+    pub ngram_hist_len: u32,
 }
 
 impl IterationFrame {
@@ -257,7 +302,8 @@ impl IterationFrame {
             embed_d_model: embed.d_model,
             qsa_pos: 0,
             qsa_kv_len: 0,
-            reserved: [0; 8],
+            ngram_pos: 0,
+            ngram_hist_len: 0,
         }
     }
 
@@ -267,6 +313,14 @@ impl IterationFrame {
     pub fn set_qsa_window(&mut self, pos: u64, kv_len: u64) {
         self.qsa_pos = u32::try_from(pos).unwrap_or(u32::MAX);
         self.qsa_kv_len = u32::try_from(kv_len).unwrap_or(u32::MAX);
+    }
+
+    /// Set the n-gram window (§7.2): the last committed token's history
+    /// index and the committed history length. Values beyond `u32::MAX`
+    /// clamp (history positions fit u32 by the §3 context cap).
+    pub fn set_ngram_window(&mut self, pos: u64, hist_len: u64) {
+        self.ngram_pos = u32::try_from(pos).unwrap_or(u32::MAX);
+        self.ngram_hist_len = u32::try_from(hist_len).unwrap_or(u32::MAX);
     }
 
     /// Little-endian 64-byte image (the exact bytes staged into the
@@ -286,12 +340,13 @@ impl IterationFrame {
             (44, self.embed_d_model),
             (48, self.qsa_pos),
             (52, self.qsa_kv_len),
+            (56, self.ngram_pos),
+            (60, self.ngram_hist_len),
         ] {
             b[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
         b[24..32].copy_from_slice(&self.event_value.to_le_bytes());
         b[32..36].copy_from_slice(&self.logits_slot.to_le_bytes());
-        b[56..64].copy_from_slice(&self.reserved);
         b
     }
 
@@ -656,14 +711,30 @@ mod tests {
             QsaParams::from_frame(&bytes),
             QsaParams { pos: 0, kv_len: 0 }
         );
+        // N-gram window: the same contract at the Frame's tail (§7.2).
+        assert_eq!(
+            NgramWindow::from_frame(&bytes),
+            NgramWindow {
+                pos: 0,
+                hist_len: 0
+            }
+        );
         let mut hybrid = f;
         hybrid.set_qsa_window(70, 70);
+        hybrid.set_ngram_window(41, 42);
         let hb = hybrid.as_bytes();
         assert_eq!(
             QsaParams::from_frame(&hb),
             QsaParams {
                 pos: 70,
                 kv_len: 70
+            }
+        );
+        assert_eq!(
+            NgramWindow::from_frame(&hb),
+            NgramWindow {
+                pos: 41,
+                hist_len: 42
             }
         );
         assert_eq!(SortParams::from_frame(&hb), p);
