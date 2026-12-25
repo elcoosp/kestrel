@@ -18,8 +18,9 @@ pub mod tree;
 
 pub use config::{ConfigError, ModelConfig};
 pub use controller::{
-    D12Decision, ExpertMajorGroups, RhoReport, d12_decision, estimate_rho, expected_unique_experts,
-    measure_trace, route_select_sort, w_cap_decision,
+    D12Decision, ExpertMajorGroups, RhoReport, TrafficModel, WindowInputs, WindowMode, WindowPick,
+    d12_decision, e_committed, estimate_rho, expected_unique_experts, measure_trace, pick_window,
+    route_select_sort, union_multiplier, w_cap_decision,
 };
 pub use forward::{
     AttnWeights, ForwardCapture, ForwardError, ForwardState, GdnLayerWeights, LayerWeights, Matrix,
