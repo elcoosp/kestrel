@@ -26,6 +26,8 @@
 //! `W_max` decision, and the gain argmax the daemon's verify loop runs
 //! per iteration.
 
+use std::collections::{HashMap, VecDeque};
+
 use crate::config::ModelConfig;
 use crate::forward::RoutingTraceRecorder;
 use crate::tree::TREE_W_MAX;
@@ -482,8 +484,8 @@ pub struct WindowPick {
 /// geometry) or a documented plan constant ([`TrafficModel`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowInputs {
-    /// The n-gram source's §7.4 α EMA (`NgramAlpha::value`), both the
-    /// tree numerator's α and the §7.2.1 arm gate's quantity.
+    /// The n-gram source's §7.4 α EMA ([`SourceAlpha`]'s instance),
+    /// both the tree numerator's α and the §7.2.1 arm gate's quantity.
     pub alpha_ngram: f32,
     /// Whether the §7.2 source-2 MTP chain supplies draft nodes.
     /// `false` until the chain lands; the pick then carries `d_mtp`.
@@ -517,6 +519,135 @@ pub struct WindowInputs {
     pub top_k: usize,
     /// The §0.3/§11 byte + roofline constants.
     pub traffic: TrafficModel,
+}
+
+/// The §7.4 cost-aware node pruning's inputs: the byte/roofline
+/// constants the marginal-union cost prices, the routing geometry the
+/// §7.1 union multiplier needs, and the window's measured overlap ρ
+/// (the same conservative column the pick prices the tree at).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PruneInputs {
+    /// The §0.3/§11 byte + roofline constants.
+    pub traffic: TrafficModel,
+    /// Measured routing overlap ρ for the window (§7.1).
+    pub rho: f32,
+    /// Routed-expert count (`ModelConfig::n_experts`).
+    pub n_experts: usize,
+    /// Router Top-k (`ModelConfig::top_k`).
+    pub top_k: usize,
+}
+
+/// The §7.4 cost-aware pruning's per-path acceptance history — the
+/// "**prefer nodes whose parents were accepted often**" signal (§7.4).
+/// One entry per draft node's own token path (root inclusive): an EMA
+/// of that path's verify-walk acceptance outcome (1.0 accepted, 0.0
+/// rejected), weight 0.3 (the repo's EMA weight — the same α update
+/// the per-source EMAs and `m_est` use) over the neutral 0.5 prior.
+///
+/// A leaf's expected accept value is its parent path's rate ("parents
+/// accepted often"), and the builder's frontier preference orders by
+/// the same quantity — one signal, both §7.4 rules. "Nothing anonymous
+/// grows" (Axiom 2): the map is bounded — inserting past
+/// [`NodeAcceptance::CAPACITY`] evicts the oldest paths, so a long
+/// session cannot grow it without limit.
+#[derive(Debug, Clone, Default)]
+pub struct NodeAcceptance {
+    entries: HashMap<Vec<u32>, f32>,
+    order: VecDeque<Vec<u32>>,
+}
+
+impl NodeAcceptance {
+    /// Bounded entry count (paths up to [`TREE_W_MAX`] tokens; 1024
+    /// paths is far above any window's per-session frontier).
+    pub const CAPACITY: usize = 1024;
+
+    /// Empty history (every path reads the neutral prior).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Live entry count (bounded by [`NodeAcceptance::CAPACITY`]).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether nothing has been observed yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The bound ([`NodeAcceptance::CAPACITY`]).
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        Self::CAPACITY
+    }
+
+    /// Fold one draft node's walk outcome into its path's EMA.
+    pub fn observe(&mut self, path: &[u32], accepted: bool) {
+        if self.entries.len() >= Self::CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        let rate = f32::from(u8::from(accepted));
+        let value = self
+            .entries
+            .get(path)
+            .map_or(0.5, |&v| v)
+            .mul_add(0.7, 0.3 * rate);
+        if self.entries.insert(path.to_vec(), value).is_none() {
+            self.order.push_back(path.to_vec());
+        }
+    }
+
+    /// The path's acceptance rate (§7.4 preference key and the leaf
+    /// admission's expected accept value). Unobserved paths read the
+    /// neutral 0.5 prior.
+    #[must_use]
+    pub fn acceptance_of(&self, path: &[u32]) -> f32 {
+        self.entries.get(path).copied().unwrap_or(0.5)
+    }
+}
+
+/// §7.4 cost-aware leaf admission (the pruning's second rule): "**drop
+/// leaf nodes whose expected expert-union contribution exceeds their
+/// expected accept value**". `parent_path` is the candidate leaf's
+/// parent token path (the rate [`NodeAcceptance`] stores for it is the
+/// leaf's expected accept probability); `window` is the width the
+/// window already carries (the leaf would widen it to `window + 1`).
+///
+/// The two sides are the plan's own quantities:
+///
+/// - *cost* — the marginal routed bytes the leaf's expert set adds,
+///   `R·(m(window+1) − m(window))` under the §7.1 union model, guarded
+///   by the §11 roofline (`time = max(bytes·1.08/BW, FLOPs/2.5
+///   TFLOPS)` on the marginal too);
+/// - *value* — the expected acceptance `α_parent` times the §11.1 raw
+///   iteration `(D + S + R)·1.08/BW` the accepted leaf saves (the
+///   counterfactual is plain decode of that token).
+///
+/// At the plan constants and ρ = 0 the boundary sits at α ≈ 0.27 for
+/// the first leaf: the neutral prior admits, a repeatedly rejected
+/// parent path loses its leaves.
+#[must_use]
+pub fn leaf_admitted(
+    parent_path: &[u32],
+    window: usize,
+    inputs: &PruneInputs,
+    history: &NodeAcceptance,
+) -> bool {
+    let w = window.max(1);
+    let t = &inputs.traffic;
+    let m_next = union_multiplier(w + 1, inputs.rho, inputs.n_experts, inputs.top_k);
+    let m_cur = union_multiplier(w, inputs.rho, inputs.n_experts, inputs.top_k);
+    let cost = (t.routed_bytes * (m_next - m_cur) * t.overhead / t.bandwidth_bps)
+        .max(t.flops_per_token / t.flops_ceiling);
+    let alpha_parent = history.acceptance_of(parent_path);
+    let value = alpha_parent * (t.dense_bytes + t.routed_bytes) * t.overhead / t.bandwidth_bps;
+    value >= cost
 }
 
 #[cfg(test)]
