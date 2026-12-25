@@ -28,13 +28,19 @@
 //! QSA blocks (§5.5 kernels) inside the same stack; the committed
 //! tokens stay CPU-forward-exact either way.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use kestrel_convert::loader::Q4m4Mapping;
+use kestrel_metal::cpu_ref::StackEngram;
+
+use crate::engram::{self, EngramSource};
+use crate::governor::{Governor, GovernorLimits, PressureLevel, SharedGovernor};
 
 use kestrel_core::{
     ForwardState, LoadedSnapshot, ModelConfig, ModelWeights, PageId, RoutingTraceRecorder,
@@ -169,10 +175,11 @@ impl Session {
 }
 
 // Worker threads (§1): T1 gap (mask rows via LRU cache + §6.2 event
-// signals), T4 heartbeat, T5 persistence. Each owns its channel
-// receiver and exits when the sender is dropped or shutdown is set.
-// (T2 engram gather joins the worker set with the §4.3 Engram tier —
-// see the module docs.)
+// signals), T4 heartbeat (§3.1 governor polls every 5 s), T5
+// persistence. Each owns its channel receiver and exits when the sender
+// is dropped or shutdown is set. (The §6.2 engram gather runs inline in
+// the generation loop over `crate::engram::EngramSource` — see the
+// module docs.)
 enum GapRequest {
     /// Grammar mask row for a DFA state (§9 mask cache).
     Mask(Arc<TokenDfa>, u32, mpsc::Sender<Vec<u64>>),
@@ -194,7 +201,7 @@ struct DaemonThreads {
 }
 
 impl DaemonThreads {
-    fn spawn(event_signal: Option<EventSignal>) -> Self {
+    fn spawn(event_signal: Option<EventSignal>, governor: Arc<SharedGovernor>) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let heartbeat = Arc::new(AtomicU64::new(0));
         let (gap_tx, gap_rx) = mpsc::channel::<GapRequest>();
@@ -217,7 +224,7 @@ impl DaemonThreads {
                                 #[cfg(target_os = "macos")]
                                 Ok(GapRequest::Signal(value)) => {
                                     // §6.2: after staging, the gap thread
-                                    // signals E; CB_B's encodeWaitForEvent
+                                    // signals E; `CB_B`'s encodeWaitForEvent
                                     // unblocks.
                                     if let Some(sig) = &event_signal {
                                         sig.signal(value);
@@ -258,8 +265,18 @@ impl DaemonThreads {
                 std::thread::Builder::new()
                     .name("t4-heartbeat".into())
                     .spawn(move || {
+                        // §3.1: poll the thermal/pressure state every 5 s
+                        // (50 × 100 ms ticks). The serve loop applies the
+                        // resulting actions at frame boundaries.
+                        let mut ticks = 0u32;
                         while !stop.load(Ordering::Relaxed) {
                             hb.fetch_add(1, Ordering::Relaxed);
+                            ticks += 1;
+                            if ticks % 50 == 0
+                                && let Ok(mut gov) = governor.lock()
+                            {
+                                gov.poll();
+                            }
                             std::thread::sleep(Duration::from_millis(100));
                         }
                     })
@@ -438,6 +455,32 @@ pub struct Daemon {
     /// GPU iterations that failed and latched the loop off (fail-open:
     /// the CPU forward path continued).
     gpu_errors: u64,
+    /// §3.1 governor, shared with the T4 heartbeat thread (which polls
+    /// the real pressure/thermal sources every 5 s); the serve loop
+    /// applies the actions at frame boundaries.
+    governor: Arc<SharedGovernor>,
+    /// Level the eviction/checkpoint actions were last applied at.
+    last_governor_level: PressureLevel,
+    /// The loaded `.q4m4` container (when `model` is configured): the
+    /// §4.3 Engram-tier source the governor evicts and the gather reads.
+    engram_mapping: Option<Arc<Q4m4Mapping>>,
+    /// Checkpoint files retained across sessions (§8.4 ring; §3.1 trims
+    /// it to 2 under pressure). Oldest first.
+    checkpoint_paths: VecDeque<(u64, String)>,
+    /// Bytes the governor evicted from the Engram hot set so far.
+    governor_evict_bytes: u64,
+    /// Governor action failures (evict/delete I/O) — counted, never
+    /// fatal (the governor protects, it does not gate correctness).
+    governor_errors: u32,
+    /// §4.3 Engram source over the loaded container (None without a
+    /// usable section): the §6.2 gather's table.
+    engram_source: Option<EngramSource>,
+    /// §6.2 gathers completed (one per committed token with a usable
+    /// Engram section).
+    engram_gathers: u64,
+    /// Gather/region-write failures (fail-open: the iteration runs
+    /// without engram rows).
+    engram_errors: u64,
 }
 
 fn ring_slot_count(region_bytes: usize, slot_bytes: usize) -> usize {
@@ -487,6 +530,7 @@ impl std::fmt::Debug for Daemon {
             .field("snapshots", &self.snapshots.len())
             .field("gpu", &self.gpu.is_some())
             .field("gpu_errors", &self.gpu_errors)
+            .field("engram_gathers", &self.engram_gathers)
             .finish_non_exhaustive()
     }
 }
@@ -533,7 +577,8 @@ impl Daemon {
         };
         #[cfg(not(target_os = "macos"))]
         let (gpu, event_signal): (Option<GpuLoop>, Option<EventSignal>) = (None, None);
-        let threads = DaemonThreads::spawn(event_signal);
+        let governor = Arc::new(Mutex::new(Governor::new(GovernorLimits::default())));
+        let threads = DaemonThreads::spawn(event_signal, governor.clone());
         Ok(Self {
             config_hash: config.config_hash(),
             config,
@@ -551,7 +596,144 @@ impl Daemon {
             e2a_seq: 0,
             gpu,
             gpu_errors: 0,
+            governor,
+            last_governor_level: PressureLevel::Nominal,
+            engram_mapping: None,
+            checkpoint_paths: VecDeque::new(),
+            governor_evict_bytes: 0,
+            governor_errors: 0,
+            engram_source: None,
+            engram_gathers: 0,
+            engram_errors: 0,
         })
+    }
+
+    /// Replace the §3.1 governor limits (launch-time configuration;
+    /// tests inject tighter caps deterministically).
+    pub fn set_governor_limits(&mut self, limits: GovernorLimits) {
+        if let Ok(mut gov) = self.governor.lock() {
+            *gov = Governor::new(limits);
+        }
+    }
+
+    /// Attach the loaded §4.1 container (when `model` is configured):
+    /// the Engram tier's real mapping the governor evicts and the
+    /// §6.2 gather reads. The daemon does not wrap it as GPU-resident
+    /// (Class F is never GPU-mapped, §3).
+    pub fn attach_engram_mapping(&mut self, mapping: Arc<Q4m4Mapping>) {
+        // Days 13–16: a container with a usable §4.3 section (rows
+        // d_model-wide, R heads) backs the §6.2 gather; anything else
+        // leaves the gather empty (fail-open) while the governor still
+        // owns the mapping for hot-set evictions.
+        self.engram_mapping = Some(mapping.clone());
+        match EngramSource::open(mapping, self.config.d_model, self.config.engram_r) {
+            Ok(source) => self.engram_source = source,
+            Err(_) => self.engram_errors += 1,
+        }
+    }
+
+    /// §6.2 gathers completed so far (observability/tests).
+    #[must_use]
+    pub const fn engram_gathers(&self) -> u64 {
+        self.engram_gathers
+    }
+
+    /// Gather/region-write failures so far (fail-open count).
+    #[must_use]
+    pub const fn engram_errors(&self) -> u64 {
+        self.engram_errors
+    }
+
+    /// The §6.2 engram gather for one committed token: keys → rows →
+    /// dequant → the §2.3 `engram_stage` region (all platforms) and the
+    /// returned staging for the macOS `engram_fuse` prologue (§6.3).
+    /// `None` without a usable Engram source.
+    fn gather_engram(&mut self, sid: u64) -> Option<StackEngram> {
+        let tokens = self.sessions.get(&sid)?.tokens.clone();
+        let source = self.engram_source.as_ref()?;
+        match source.gather(&tokens) {
+            Ok((staged, _stats))
+                if engram::write_stage_region(&self.shm, &staged.table).is_ok() =>
+            {
+                self.engram_gathers += 1;
+                Some(staged)
+            }
+            Ok(_) | Err(_) => {
+                self.engram_errors += 1;
+                None
+            }
+        }
+    }
+
+    /// Governor pressure level snapshot (observability/tests).
+    #[must_use]
+    pub fn governor_level(&self) -> PressureLevel {
+        self.governor
+            .lock()
+            .map_or(PressureLevel::Nominal, |g| g.level())
+    }
+
+    /// Is the governor's thermal cap active? (§3.1: `W_max` 8→4.)
+    #[must_use]
+    pub fn governor_thermal_cap(&self) -> bool {
+        self.governor.lock().is_ok_and(|g| g.thermal_cap_active())
+    }
+
+    /// Bytes the governor evicted from the Engram hot set so far.
+    #[must_use]
+    pub const fn governor_evict_bytes(&self) -> u64 {
+        self.governor_evict_bytes
+    }
+
+    /// Governor action failures so far.
+    #[must_use]
+    pub const fn governor_errors(&self) -> u32 {
+        self.governor_errors
+    }
+
+    /// Apply the governor's actions at a frame boundary (§3.1): on a
+    /// level transition toward pressure, evict the §4.3 Engram hot set
+    /// down to the level's target and trim the §8.4 checkpoint ring.
+    /// Context admission (append) and the thermal caps are read live by
+    /// their consumers.
+    fn apply_governor(&mut self) {
+        let (level, hotset_target, ring_cap) = {
+            let Ok(gov) = self.governor.lock() else {
+                return;
+            };
+            (
+                gov.level(),
+                gov.hotset_target_bytes(),
+                gov.checkpoint_ring(),
+            )
+        };
+        if level != self.last_governor_level {
+            self.last_governor_level = level;
+            if level.worse_than(PressureLevel::Nominal)
+                && let Some(mapping) = &self.engram_mapping
+            {
+                match mapping.evict_engram_hotset(hotset_target) {
+                    Ok(bytes) => self.governor_evict_bytes += bytes,
+                    Err(_) => self.governor_errors += 1,
+                }
+            }
+        }
+        self.trim_checkpoints(ring_cap);
+    }
+
+    /// Trim the retained checkpoint files to `cap` (§3.1 "drop turn
+    /// checkpoints to 2"), oldest first, deleting the dropped files.
+    fn trim_checkpoints(&mut self, cap: usize) {
+        while self.checkpoint_paths.len() > cap {
+            let Some((_, path)) = self.checkpoint_paths.pop_front() else {
+                break;
+            };
+            if std::fs::remove_file(&path).is_err() {
+                // The file may already be gone; the ring entry still
+                // freed its slot. A real I/O failure counts.
+                self.governor_errors += 1;
+            }
+        }
     }
 
     /// Model config this daemon serves.
@@ -950,6 +1132,7 @@ impl Daemon {
         gpu: &mut GpuLoop,
         pre_states: &[Vec<f32>],
         kv: &kestrel_metal::cpu_ref::DecodeKv,
+        engram: Option<&StackEngram>,
     ) -> Result<(), String> {
         // Per-layer selections: every MoE layer records one routing
         // event per committed token (§7.4 trace ρ measurement input).
@@ -990,10 +1173,17 @@ impl Daemon {
             pre_states,
             &selections,
             kv,
+            engram,
         )?;
         let g = &gpu.geom.graph;
+        // §3.1 thermal cap: the staged window width binds at the
+        // governor's `W_max` (8 as modeled, 4 under the cap; the current
+        // geometry stages one committed node, the cap binds the tree
+        // windows of the Days 17–20 slice).
+        let w_cap = self.governor.lock().map_or(usize::MAX, |gov| gov.w_cap());
         let params = SortParams {
-            w: u32::try_from(g.nodes).unwrap_or(u32::MAX),
+            w: (u32::try_from(g.nodes).unwrap_or(u32::MAX))
+                .min(u32::try_from(w_cap).unwrap_or(u32::MAX)),
             topk: u32::try_from(g.top_k).unwrap_or(u32::MAX),
             n_experts: u32::try_from(g.n_experts).unwrap_or(u32::MAX),
             shared: u32::MAX,
@@ -1041,6 +1231,7 @@ impl Daemon {
             pre_states,
             &selections,
             kv,
+            engram,
         )?;
         let unique = uniques.first().copied().unwrap_or(0);
         let session = self
@@ -1067,11 +1258,12 @@ impl Daemon {
         sid: u64,
         pre_states: &[Vec<f32>],
         kv: &kestrel_metal::cpu_ref::DecodeKv,
+        engram: Option<&StackEngram>,
     ) {
         let mut gpu = self.gpu.take();
         if let Some(loop_) = gpu.as_mut()
             && self
-                .drive_gpu_iteration(sid, loop_, pre_states, kv)
+                .drive_gpu_iteration(sid, loop_, pre_states, kv, engram)
                 .is_err()
         {
             gpu = None;
@@ -1123,6 +1315,7 @@ impl Daemon {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
                 Err(e) => return Err(e),
             }
+            self.apply_governor();
             match self.dispatch_frame(&mut stream, &buf, current)? {
                 Flow::Continue(c) => current = c,
                 Flow::Shutdown => return Ok(true),
@@ -1221,6 +1414,20 @@ impl Daemon {
             Self::write_error(stream, 5, "append: unknown session")?;
             return Ok(Flow::Continue(current));
         }
+        // §3.1 governor admission: WARN/CRITICAL refuse contexts beyond
+        // the level's ceiling (64k under pressure).
+        let cap = self
+            .governor
+            .lock()
+            .map_or(u32::MAX, |g| g.max_context_tokens());
+        let current_len = self
+            .sessions
+            .get(&sid)
+            .map_or(0u32, |s| u32::try_from(s.tokens.len()).unwrap_or(u32::MAX));
+        if current_len.saturating_add(append.n) > cap {
+            Self::write_error(stream, 5, "append: context exceeds governor cap")?;
+            return Ok(Flow::Continue(current));
+        }
         let n = append.n as usize; // u32 → usize widening
         let off = usize::try_from(append.blob_off).unwrap_or(usize::MAX);
         let blob_len = BLOB_BYTES;
@@ -1288,6 +1495,7 @@ impl Daemon {
             if self.cancel_epoch.load(Ordering::Relaxed) != epoch {
                 break;
             }
+            let iter_start = Instant::now();
             let token = match self.next_token(sid, grammar.as_ref(), generate.sampler) {
                 Ok(Some(t)) => t,
                 Ok(None) => {
@@ -1309,12 +1517,25 @@ impl Daemon {
                     break;
                 }
             };
+            // §6.2 engram gather: the committed token's rows land in
+            // the `engram_stage` region and (macOS) stage into the `CB_B`
+            // `engram_fuse` prologue. Fail-open without a container.
+            let engram_stage = self.gather_engram(sid);
             // §6 two-CB iteration (macOS + device): stage the decode
             // window, submit the static ICBs, verify every stage output
             // against the CPU oracle, and fold `U` into `m_est`.
             #[cfg(target_os = "macos")]
             {
-                self.run_gpu_iteration(sid, &_pre_step.0, &_pre_step.1);
+                self.run_gpu_iteration(sid, &_pre_step.0, &_pre_step.1, engram_stage.as_ref());
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = engram_stage;
+            }
+            // §3.1 thermal governor input: the 60 s EMA of
+            // ms/iteration vs. the calibrated baseline.
+            if let Ok(mut gov) = self.governor.lock() {
+                gov.observe_iteration_ms(iter_start.elapsed().as_secs_f32() * 1_000.0);
             }
             batch.push(token);
             generated += 1;
@@ -1401,12 +1622,19 @@ impl Daemon {
         let path = self
             .checkpoint_dir
             .join(format!("snap-{:016x}.kpfx", ckpt.sid));
-        if let Err(e) = self
-            .threads
-            .persist(path.to_string_lossy().into_owned(), snap, tokens)
-        {
+        let path_string = path.to_string_lossy().into_owned();
+        if let Err(e) = self.threads.persist(path_string.clone(), snap, tokens) {
             Self::write_error(stream, 7, &format!("checkpoint failed: {e}"))?;
         }
+        // §8.4/§3.1: the daemon's retained checkpoint set is a ring the
+        // governor trims under pressure (oldest file deleted first).
+        self.checkpoint_paths.retain(|(s, _)| *s != ckpt.sid);
+        self.checkpoint_paths.push_back((ckpt.sid, path_string));
+        let ring_cap = self
+            .governor
+            .lock()
+            .map_or(usize::MAX, |g| g.checkpoint_ring());
+        self.trim_checkpoints(ring_cap);
         Ok(Flow::Continue(None))
     }
 
