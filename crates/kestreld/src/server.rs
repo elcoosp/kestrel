@@ -37,7 +37,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use kestrel_convert::loader::Q4m4Mapping;
-use kestrel_metal::cpu_ref::StackEngram;
+#[cfg(target_os = "macos")]
+use kestrel_metal::cpu_ref::{NGRAM_DRAFT_TOKENS, ngram_chain_entries_cpu, ngram_hash_cpu};
+use kestrel_metal::cpu_ref::{
+    NGRAM_SLOTS, StackEngram, ngram_bulk_insert_cpu, ngram_draft_cpu, ngram_insert_cpu,
+};
 
 use crate::engram::{self, EngramSource};
 use crate::governor::{Governor, GovernorLimits, PressureLevel, SharedGovernor};
@@ -51,7 +55,7 @@ use kestrel_metal::EventSignal;
 #[cfg(target_os = "macos")]
 use kestrel_metal::two_cb::{EmbedParams, IterationFrame, SortParams, TwoCbLoop};
 #[cfg(target_os = "macos")]
-use kestrel_metal::{MetalRuntime, graph};
+use kestrel_metal::{GpuBuffer, MetalRuntime, graph};
 use kestrel_shm::protocol::{
     Append, Checkpoint, DropSnapshot, Error as ErrorFrame, Fork, Generate, Hello, HelloAck,
     KIND_APPEND, KIND_CANCEL, KIND_CHECKPOINT, KIND_DROP_SNAPSHOT, KIND_ERROR, KIND_FORK,
@@ -129,8 +133,8 @@ pub const DEFAULT_WEIGHTS_SEED: u64 = 0x6b_65_73_74_72_65_6c;
 
 /// One client session: token history, the real hybrid forward state
 /// (GDN layers + paged Q8 KV + routing traces), grammar cursor, RNG,
-/// and the §7.4 `m_est` EMA the two-CB loop's unique-expert counts
-/// feed.
+/// the §7.2 n-gram draft index over the history, and the §7.4 `m_est`
+/// EMA the two-CB loop's unique-expert counts feed.
 #[derive(Debug)]
 struct Session {
     tokens: Vec<u32>,
@@ -143,6 +147,24 @@ struct Session {
     /// Post-stack hidden of the last committed token (the `lm_head`
     /// input for the next step).
     last_hidden: Vec<f32>,
+    /// §7.2 n-gram index over `tokens` — one host table per session
+    /// ([`NGRAM_SLOTS`] × 8 B; zero-init pages stay untouched until
+    /// insertions reach them): the CPU-fallback draft index and the
+    /// device table's oracle. Every position ≥ 2 is indexed (3-gram and
+    /// 2-gram keys → the position, `cpu_ref::ngram_insert_cpu`).
+    ngram_table: Vec<u64>,
+    /// The latest standard-mode draft (§7.2: last-3, fallback last-2,
+    /// ≤ [`NGRAM_DRAFT_TOKENS`] continuation tokens), taken after every
+    /// commit; on a device host the two-CB iteration verifies the GPU
+    /// draft against this host oracle (fail-open).
+    last_draft: Vec<u32>,
+    /// Commits whose draft was taken (one per generate iteration).
+    draft_queries: u64,
+    /// The n-gram mirror epoch this session was (re)built with: the
+    /// device mirror re-seeds whenever the epoch, session id or staged
+    /// history length drifts (rewind/restore/re-open replace the table
+    /// contents behind a stable session id).
+    ngram_epoch: u64,
     /// §7.4 `m_est`: EMA of the observed unique-expert counts `U` the
     /// GPU `route_select_sort` reports per two-CB iteration.
     m_est: f32,
@@ -159,6 +181,10 @@ impl Session {
             dfa_state: 0,
             grammar_id: 0,
             last_hidden: vec![0.0; config.d_model],
+            ngram_table: vec![0u64; NGRAM_SLOTS as usize],
+            last_draft: Vec::new(),
+            draft_queries: 0,
+            ngram_epoch: 0,
             m_est: 0.0,
             gpu_iterations: 0,
         }
@@ -171,6 +197,34 @@ impl Session {
             if n > 1 { self.tokens[n - 2] } else { 0 },
             if n > 0 { self.tokens[n - 1] } else { 0 },
         ]
+    }
+
+    /// §7.2 (a): bulk-insert the span `[start..end)` of the token
+    /// history (the prefill path — appended Tier 0/1 repo files and
+    /// tool schemas — and the restore/rewind re-prefill).
+    ///
+    /// # Errors
+    /// The oracle's insert error (bad geometry or a full table — the
+    /// kernels drop the same insert, so host/GPU equivalence holds;
+    /// the caller counts it in the daemon's `ngram_errors`).
+    fn ngram_bulk_insert(&mut self, start: usize, end: usize) -> Result<(), String> {
+        let end = end.min(self.tokens.len());
+        ngram_bulk_insert_cpu(&mut self.ngram_table, &self.tokens, start, end)
+    }
+
+    /// §7.2 (b): insert the n-grams ending at the just-committed token
+    /// (`pos = tokens.len() - 1`) and take the standard-mode draft
+    /// (last-3, fallback last-2, ≤ 6 continuations).
+    ///
+    /// # Errors
+    /// The oracle's insert error (counted by the caller — see
+    /// [`Session::ngram_bulk_insert`]).
+    fn ngram_commit(&mut self) -> Result<(), String> {
+        let pos = self.tokens.len().saturating_sub(1);
+        ngram_insert_cpu(&mut self.ngram_table, &self.tokens, pos)?;
+        self.last_draft = ngram_draft_cpu(&self.ngram_table, &self.tokens, pos);
+        self.draft_queries = self.draft_queries.saturating_add(1);
+        Ok(())
     }
 }
 
@@ -376,6 +430,21 @@ struct GpuLoop {
     /// iteration — the geometry parameterizes a later slice's wider
     /// window).
     geom: graph::StackGeom,
+    /// §7.2 n-gram index buffers, bound by the static `CB_B` tail
+    /// (`ngram_insert` + `ngram_draft`): the open-addressed table
+    /// ([`NGRAM_SLOTS`] × 8 B), the committed-token history
+    /// (`max_context` × 4 B) and the draft output
+    /// ([`NGRAM_DRAFT_TOKENS`] + 1 u32). The contents mirror the active
+    /// session's host table — re-seeded whenever the session changes.
+    ngram_table: GpuBuffer,
+    ngram_history: GpuBuffer,
+    ngram_draft: GpuBuffer,
+    /// The mirror state the GPU buffers currently hold: the session id
+    /// + mirror epoch they were seeded for and the history length
+    /// staged so far (a mismatch at any of the three re-seeds — the
+    /// session switched, its table was rebuilt, or an append grew the
+    /// history beyond the staged span).
+    ngram_mirror: Option<(u64, u64, usize)>,
     /// Monotonic `E`/`E'` value for the next iteration (starts at 1).
     next_value: u64,
     /// The owning runtime — kept alive last (device/queue/library).
@@ -414,13 +483,33 @@ fn build_gpu_loop(config: &ModelConfig, weights: &ModelWeights) -> Option<(GpuLo
         return None;
     }
     let bufs = graph::alloc_stack_buffers(&rt, &geom, weights).ok()?;
-    let (prologue, layers) = graph::build_decode_stack_graph(&geom, &bufs);
+    let (mut prologue, mut layers) = graph::build_decode_stack_graph(&geom, &bufs);
+    // §7.2 n-gram tail (Days 17–20 slice 1): the committed token's
+    // insert and the standard-mode draft, inside `CB_B` after the head
+    // (§5.7's per-iteration inventory; §6's CB_B "… head · accept ·
+    // draft · tree"). Static ICB slots bind the table/history/draft
+    // buffers + the argument buffer's n-gram window; the contents are
+    // per-session state the gap stages below.
+    let ngram_table = rt.buffer_zeroed(NGRAM_SLOTS as usize * 8).ok()?;
+    let ngram_history = rt.buffer_zeroed(config.max_context * 4).ok()?;
+    let ngram_draft = rt.buffer_zeroed((NGRAM_DRAFT_TOKENS + 1) * 4).ok()?;
+    layers.extend(graph::ngram_tail_commands(
+        &ngram_history,
+        &ngram_table,
+        &ngram_draft,
+        &bufs.arg,
+        NGRAM_SLOTS as usize,
+    ));
     let (two_cb, event_signal) = TwoCbLoop::new(&rt, &prologue, &layers, &bufs.arg).ok()?;
     Some((
         GpuLoop {
             two_cb,
             bufs,
             geom,
+            ngram_table,
+            ngram_history,
+            ngram_draft,
+            ngram_mirror: None,
             next_value: 1,
             rt,
         },
@@ -455,6 +544,13 @@ pub struct Daemon {
     /// GPU iterations that failed and latched the loop off (fail-open:
     /// the CPU forward path continued).
     gpu_errors: u64,
+    /// §7.2 n-gram inserts the host oracle rejected (bad geometry or a
+    /// full table — the kernels drop the same insert, so host/GPU
+    /// equivalence holds; counted, never surfaced as a generate error).
+    ngram_errors: u64,
+    /// Monotonic epoch stamped on every (re)built session (see
+    /// [`Session::ngram_epoch`]).
+    session_epoch: u64,
     /// §3.1 governor, shared with the T4 heartbeat thread (which polls
     /// the real pressure/thermal sources every 5 s); the serve loop
     /// applies the actions at frame boundaries.
@@ -596,6 +692,8 @@ impl Daemon {
             e2a_seq: 0,
             gpu,
             gpu_errors: 0,
+            ngram_errors: 0,
+            session_epoch: 0,
             governor,
             last_governor_level: PressureLevel::Nominal,
             engram_mapping: None,
@@ -781,6 +879,30 @@ impl Daemon {
         self.sessions.get(&sid).map(|s| s.m_est)
     }
 
+    /// The latest §7.2 standard-mode draft for `sid` — the last-3
+    /// (fallback last-2) continuations taken after the most recent
+    /// commit (`None` for an unknown session; empty until a known
+    /// n-gram match exists).
+    #[must_use]
+    pub fn session_draft(&self, sid: u64) -> Option<&[u32]> {
+        self.sessions.get(&sid).map(|s| s.last_draft.as_slice())
+    }
+
+    /// Committed tokens whose draft was taken for `sid` (one per
+    /// generate iteration; `None` for an unknown session).
+    #[must_use]
+    pub fn session_draft_queries(&self, sid: u64) -> Option<u64> {
+        self.sessions.get(&sid).map(|s| s.draft_queries)
+    }
+
+    /// §7.2 n-gram inserts the host oracle rejected (bad geometry or a
+    /// full table — the kernels drop the same insert, so host/GPU
+    /// equivalence holds).
+    #[must_use]
+    pub fn ngram_errors(&self) -> u64 {
+        self.ngram_errors
+    }
+
     /// GPU iterations that failed and latched the two-CB loop off
     /// (fail-open: the CPU forward path continued serving).
     #[must_use]
@@ -801,6 +923,7 @@ impl Daemon {
         if tokens.is_empty() {
             return Ok(());
         }
+        let start = self.sessions.get(&sid).map_or(0, |s| s.tokens.len());
         let Some(session) = self.sessions.get_mut(&sid) else {
             return Err(format!("append: unknown session {sid}"));
         };
@@ -812,6 +935,14 @@ impl Daemon {
             .last_hidden
             .clone_from(hiddens.last().expect("non-empty prefill returns hiddens"));
         session.tokens.extend_from_slice(tokens);
+        // §7.2 (a): the appended span's 3-grams/2-grams enter the n-gram
+        // index (the prefill bulk-insert path). A full table drops the
+        // insert on the host exactly like the kernel drops it on device
+        // (counted, never fatal).
+        let end = session.tokens.len();
+        if session.ngram_bulk_insert(start, end).is_err() {
+            self.ngram_errors += 1;
+        }
         Ok(())
     }
 
@@ -849,7 +980,7 @@ impl Daemon {
     /// # Errors
     /// A replay token outside the config vocab (corrupt or foreign
     /// `.kpfx`), or a forward shape error.
-    fn session_from_loaded(&self, loaded: &LoadedSnapshot) -> Result<Session, String> {
+    fn session_from_loaded(&mut self, loaded: &LoadedSnapshot) -> Result<Session, String> {
         let snap = &loaded.snapshot;
         let replay: Vec<u32> = if loaded.tokens.is_empty() {
             snap.last3.iter().copied().filter(|&t| t != 0).collect()
@@ -868,6 +999,13 @@ impl Daemon {
         }
         session.tokens = replay;
         session.dfa_state = snap.dfa;
+        // §7.2 (a): the replayed chain re-enters the n-gram index (same
+        // drop-on-full contract as the prefill bulk insert).
+        let len = session.tokens.len();
+        if session.ngram_bulk_insert(0, len).is_err() {
+            self.ngram_errors += 1;
+        }
+        self.stamp_ngram_epoch(&mut session);
         Ok(session)
     }
 }
@@ -1098,6 +1236,13 @@ impl Daemon {
                 .step(session.dfa_state as usize, token)
                 .map_or(0, |s| u32::try_from(s).unwrap_or(u32::MAX));
         }
+        // §7.2 (b): the committed token's 3-gram/2-gram enter the index
+        // and the standard-mode draft is taken (the host oracle the
+        // device iteration verifies against; §7.2 (b) "every committed
+        // token, inserted by accept_commit").
+        if session.ngram_commit().is_err() {
+            self.ngram_errors += 1;
+        }
         Ok((session.dfa_state, pre_step))
     }
 
@@ -1175,6 +1320,12 @@ impl Daemon {
             kv,
             engram,
         )?;
+        // §7.2 n-gram staging (Days 17–20 slice 1): mirror the active
+        // session's host table on device — a full-history bulk re-seed
+        // whenever the session changes (§7.2 (a) semantics, verified
+        // bitwise once), then this iteration's committed-token history
+        // byte and the Frame window the static tail dispatches read.
+        self.stage_ngram_gpu(sid, gpu)?;
         let g = &gpu.geom.graph;
         // §3.1 thermal cap: the staged window width binds at the
         // governor's `W_max` (8 as modeled, 4 under the cap; the current
@@ -1207,6 +1358,17 @@ impl Daemon {
         if let Some(view) = kv.layers.first() {
             frame.set_qsa_window(u64::from(view.kv_len), u64::from(view.kv_len));
         }
+        // §7.2 n-gram window: the just-committed token's history index
+        // and the committed history length — the static `ngram_insert`/
+        // `ngram_draft` tail's per-iteration state.
+        let (ngram_pos, ngram_len) = {
+            let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
+            (
+                u64::try_from(session.tokens.len().saturating_sub(1)).unwrap_or(u32::MAX as u64),
+                u64::try_from(session.tokens.len()).unwrap_or(u32::MAX as u64),
+            )
+        };
+        frame.set_ngram_window(ngram_pos, ngram_len);
         gpu.two_cb.write_frame(&frame).map_err(|e| e.to_string())?;
         // §6.2: the T1 gap thread signals E after the staging is done.
         self.threads.gap_signal(value)?;
@@ -1233,6 +1395,10 @@ impl Daemon {
             kv,
             engram,
         )?;
+        // §7.2 n-gram verification: the tail's draft output and the
+        // committed token's probe chains bitwise the host oracle
+        // (fail-open — any mismatch latches the loop off).
+        self.verify_ngram_gpu(sid, gpu)?;
         let unique = uniques.first().copied().unwrap_or(0);
         let session = self
             .sessions
@@ -1246,6 +1412,141 @@ impl Daemon {
             0.7 * session.m_est + 0.3 * unique as f32
         };
         session.gpu_iterations += 1;
+        Ok(())
+    }
+
+    /// Stamp a (re)built session with the next n-gram mirror epoch (see
+    /// [`Session::ngram_epoch`]): rewind, restore and re-open replace
+    /// the table contents behind a stable session id, so the device
+    /// mirror keys its re-seed on the epoch as well.
+    fn stamp_ngram_epoch(&mut self, session: &mut Session) {
+        self.session_epoch = self.session_epoch.saturating_add(1);
+        session.ngram_epoch = self.session_epoch;
+    }
+
+    /// §7.2 device staging (Days 17–20 slice 1): mirror the active
+    /// session's n-gram state into the static tail's buffers. The GPU
+    /// history holds bytes for positions `[0..staged)` — on any drift
+    /// (session switch, rebuilt table, an append that grew the history
+    /// beyond the staged span) the table is zeroed, the full history
+    /// staged and the prefill bulk kernel dispatched (§7.2 (a)
+    /// "inserted by a bulk kernel at prefill"), verified bitwise
+    /// against the host oracle; the steady path stages only the
+    /// committed token's history byte — its table entry is written by
+    /// the static `ngram_insert` dispatch inside `CB_B` (§7.2 (b)).
+    ///
+    /// # Errors
+    /// The session is gone, the history exceeds the history buffer, or
+    /// a dispatch failed (fail-open: the caller latches the loop off).
+    #[cfg(target_os = "macos")]
+    fn stage_ngram_gpu(&mut self, sid: u64, gpu: &mut GpuLoop) -> Result<(), String> {
+        let (len, pos, token, epoch) = {
+            let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
+            (
+                session.tokens.len(),
+                session.tokens.len().saturating_sub(1),
+                session.tokens.last().copied().unwrap_or(0),
+                session.ngram_epoch,
+            )
+        };
+        if gpu.ngram_mirror == Some((sid, epoch, len.saturating_sub(1))) {
+            gpu.rt
+                .write_buffer_bytes_at(&gpu.ngram_history, pos * 4, &token.to_le_bytes());
+            gpu.ngram_mirror = Some((sid, epoch, len));
+            return Ok(());
+        }
+        let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
+        if len > self.config.max_context {
+            return Err(format!(
+                "ngram staging: {len} tokens exceed the {}-token history buffer",
+                self.config.max_context
+            ));
+        }
+        gpu.rt
+            .write_buffer_bytes(&gpu.ngram_table, &vec![0u8; NGRAM_SLOTS as usize * 8]);
+        let hist_bytes: Vec<u8> = session
+            .tokens
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect();
+        gpu.rt.write_buffer_bytes(&gpu.ngram_history, &hist_bytes);
+        let hist_len = u32::try_from(len).unwrap_or(u32::MAX);
+        let mut win = Vec::with_capacity(8);
+        win.extend_from_slice(&0u32.to_le_bytes());
+        win.extend_from_slice(&hist_len.to_le_bytes());
+        let win_buf = gpu.rt.buffer_from_bytes(&win).map_err(|e| e.to_string())?;
+        let mut params = Vec::with_capacity(8);
+        params.extend_from_slice(&NGRAM_SLOTS.to_le_bytes());
+        params.extend_from_slice(&NGRAM_SLOTS.wrapping_sub(1).to_le_bytes());
+        gpu.rt
+            .run_kernel(
+                "ngram_bulk_insert",
+                &[&gpu.ngram_history, &gpu.ngram_table, &win_buf],
+                &params,
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        // Bitwise whole-table pin: the bulk kernel's one-thread walk
+        // must reproduce the host table exactly (same insert order,
+        // same probe walk — the row-4 device test pins the same
+        // contract at kernel level).
+        let words = gpu.rt.read_u32s(&gpu.ngram_table, NGRAM_SLOTS as usize * 2);
+        for (i, pair) in words.chunks(2).enumerate() {
+            let entry = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+            if entry != session.ngram_table[i] {
+                gpu.ngram_mirror = None;
+                return Err(format!(
+                    "ngram bulk seed: slot {i} holds {entry:#x}, host holds {:#x}",
+                    session.ngram_table[i]
+                ));
+            }
+        }
+        gpu.ngram_mirror = Some((sid, epoch, len));
+        Ok(())
+    }
+
+    /// §7.2 device verification (fail-open): the static tail's
+    /// `ngram_draft` output and the committed token's probe chains must
+    /// bitwise match the host oracle (the `ngram_insert` dispatch ran
+    /// inside `CB_B` against the same table the bulk seed pinned —
+    /// matching `cpu_ref::ngram_draft_cpu` / `ngram_chain_entries_cpu`).
+    ///
+    /// # Errors
+    /// The session is gone or any GPU/host mismatch (the caller latches
+    /// the loop off; the CPU draft already published stays correct).
+    #[cfg(target_os = "macos")]
+    fn verify_ngram_gpu(&mut self, sid: u64, gpu: &mut GpuLoop) -> Result<(), String> {
+        let session = self.sessions.get(&sid).ok_or("generate: session gone")?;
+        let pos = session.tokens.len().saturating_sub(1);
+        let out = gpu.rt.read_u32s(&gpu.ngram_draft, NGRAM_DRAFT_TOKENS + 1);
+        let count = out[NGRAM_DRAFT_TOKENS] as usize;
+        if count > NGRAM_DRAFT_TOKENS {
+            return Err(format!("ngram draft: count {count} exceeds the cap"));
+        }
+        let gpu_draft: Vec<u32> = out[..count].to_vec();
+        if gpu_draft != session.last_draft {
+            return Err(format!(
+                "ngram draft: GPU {gpu_draft:?} vs host {:?}",
+                session.last_draft
+            ));
+        }
+        if pos < 2 {
+            return Ok(());
+        }
+        for key in [
+            ngram_hash_cpu(&session.tokens[pos - 2..=pos]),
+            ngram_hash_cpu(&session.tokens[pos - 1..=pos]),
+        ] {
+            for (slot, entry) in ngram_chain_entries_cpu(&session.ngram_table, key) {
+                let words = gpu.rt.read_u32s_at(&gpu.ngram_table, slot * 8, 2);
+                let gpu_entry = u64::from(words[0]) | (u64::from(words[1]) << 32);
+                if gpu_entry != entry {
+                    return Err(format!(
+                        "ngram insert: slot {slot} holds {gpu_entry:#x}, host holds {entry:#x}"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1390,7 +1691,9 @@ impl Daemon {
             }
         }
         if !self.sessions.contains_key(&open.sid) {
-            self.sessions.insert(open.sid, Session::new(&self.config));
+            let mut session = Session::new(&self.config);
+            self.stamp_ngram_epoch(&mut session);
+            self.sessions.insert(open.sid, session);
         }
         Ok(Flow::Continue(Some(open.sid)))
     }
@@ -1684,10 +1987,18 @@ impl Daemon {
             dfa_state: src.dfa_state,
             grammar_id: src.grammar_id,
             last_hidden: src.last_hidden.clone(),
+            ngram_table: src.ngram_table.clone(),
+            last_draft: src.last_draft.clone(),
+            draft_queries: src.draft_queries,
+            ngram_epoch: src.ngram_epoch,
             m_est: src.m_est,
             gpu_iterations: src.gpu_iterations,
         });
-        if let Some(session) = cloned {
+        if let Some(mut session) = cloned {
+            // A fresh session id: the device mirror re-seeds for it on
+            // the first iteration (the epoch inherits the source's —
+            // the table content is a faithful clone of it).
+            self.stamp_ngram_epoch(&mut session);
             self.sessions.insert(fork.dst, session);
             return Ok(Flow::Continue(Some(fork.dst)));
         }
@@ -1734,6 +2045,12 @@ impl Daemon {
                     fresh.last_hidden.clone_from(h);
                 }
                 fresh.tokens = retained;
+                // §7.2 (a): the retained chain re-enters the n-gram
+                // index (same drop-on-full contract as prefill).
+                let len = fresh.tokens.len();
+                if fresh.ngram_bulk_insert(0, len).is_err() {
+                    self.ngram_errors += 1;
+                }
                 let mut state = 0u32;
                 if let Some(dfa) = &grammar {
                     for &token in &fresh.tokens {
@@ -1744,6 +2061,7 @@ impl Daemon {
                 }
                 fresh.dfa_state = state;
                 fresh.grammar_id = grammar_id;
+                self.stamp_ngram_epoch(&mut fresh);
                 if let Some(session) = self.sessions.get_mut(&rewind.sid) {
                     *session = fresh;
                 }
