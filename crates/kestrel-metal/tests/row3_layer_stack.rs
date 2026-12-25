@@ -308,6 +308,23 @@ fn gdn_only_config(n_layers: usize) -> ModelConfig {
     config
 }
 
+/// The §5.6 head tail (Days 21–23): final `RMSNorm`, the head pair
+/// (`lm_head_full` + `lm_head_masked`, mutually exclusive by the Frame's
+/// head window) and the fused sampler (`sample_mask` + the §9
+/// masked-row argmax pair) — the command list `build_decode_stack_graph`
+/// closes every `CB_B` with.
+#[cfg(not(target_os = "macos"))]
+fn head_tail_kernels() -> Vec<&'static str> {
+    vec![
+        "rmsnorm",
+        "lm_head_full",
+        "lm_head_masked",
+        "sample_mask",
+        "sample_argmax_part",
+        "sample_argmax_final",
+    ]
+}
+
 /// The layer-0 command sequence the §5.4 attention chain encodes (the
 /// shared shape of every GDN layer block in the stack).
 #[cfg(not(target_os = "macos"))]
@@ -378,7 +395,15 @@ fn row3_stack_graph_pins_the_day9_split() {
     let head_kernels: Vec<&str> = layers.iter().map(|c| c.kernel.as_str()).collect();
     assert_eq!(
         head_kernels,
-        vec!["engram_fuse", "rmsnorm", "dense_gemv"],
+        vec![
+            "engram_fuse",
+            "rmsnorm",
+            "lm_head_full",
+            "lm_head_masked",
+            "sample_mask",
+            "sample_argmax_part",
+            "sample_argmax_final"
+        ],
         "`CB_B` chain (engram prologue + head)"
     );
 
@@ -402,10 +427,13 @@ fn row3_stack_graph_pins_the_day9_split() {
         want_barrier.extend(expert_barrier.clone());
     }
     assert_eq!(barrier, want_barrier, "`CB_A` §5.1 barrier segments");
+    // Segments: engram prologue, the head norm, the mutually exclusive
+    // head pair (one segment — exactly one arm writes the logits), then
+    // the fused sampler and the argmax pair, each behind its barrier.
     assert_eq!(
         layers.iter().map(|c| c.barrier_before).collect::<Vec<_>>(),
-        vec![true, true, true],
-        "`CB_B` barriers (engram prologue + head, all behind segments)"
+        vec![true, true, false, false, true, true, true],
+        "`CB_B` barriers (engram prologue + head tail)"
     );
 
     // Argument-buffer windows: the embed binds the Frame's embed window
@@ -428,11 +456,12 @@ fn row3_stack_graph_pins_the_day9_split() {
         "layer-1 sort window"
     );
 
-    // Static per-model params: the head GEMV is vocab rows over d_model
-    // into the logits buffer; the final norm carries VecParams{d_model};
-    // the engram prologue opens `CB_B` with EngramParams{d, rounds, rows}.
+    // Static per-model params: the head pair's GEMV is vocab rows over
+    // d_model into the logits buffer; the final norm carries
+    // VecParams{d_model}; the engram prologue opens `CB_B` with
+    // EngramParams{d, rounds, rows}.
     let d = geom.graph.d_model;
-    let head_gemv = &layers[2];
+    let head_gemv = &layers[2]; // lm_head_full (the unarmed arm)
     assert_eq!(
         le_u32(&head_gemv.params, 0),
         u32v(config.vocab),
@@ -486,7 +515,7 @@ fn row3_stack_graph_splits_layers_two_plus_into_cb_b() {
         want_b.extend(attn_block_kernels(false));
         want_b.extend(expert_block_kernels(top_k));
     }
-    want_b.extend(["rmsnorm", "dense_gemv"]);
+    want_b.extend(head_tail_kernels());
     let kernels_b: Vec<&str> = layers.iter().map(|c| c.kernel.as_str()).collect();
     assert_eq!(
         kernels_b, want_b,
@@ -981,6 +1010,7 @@ mod gpu {
                 &selections,
                 &no_qsa_kv(),
                 None,
+                None,
             )
             .expect("decode-window staging");
             let params = SortParams {
@@ -1012,6 +1042,7 @@ mod gpu {
                 &pre_states,
                 &selections,
                 &no_qsa_kv(),
+                None,
                 None,
             )
             .expect("every decode-stack stage matches the CPU oracle");
