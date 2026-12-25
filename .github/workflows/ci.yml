@@ -44,6 +44,12 @@ jobs:
         run: cargo test -p kestreld --test exact_copy_bursts --locked
       - name: Row 17-20 exact-copy gap-share gate bench
         run: cargo test -p kestreld --bench exact_copy --locked
+      - name: Row 17-20 window controller pick pins
+        run: cargo test -p kestrel-core --test window_controller --locked
+      - name: Row 17-20 window pick daemon e2e
+        run: cargo test -p kestreld --test window_pick_e2e --locked
+      - name: Row 17-20 window pick gap-share gate bench
+        run: cargo test -p kestreld --bench window_pick --locked
       - name: Row 3 layer-0 + decode-stack graph (structure + oracle pins)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
       - name: Deny
@@ -111,5 +117,11 @@ jobs:
         run: cargo test -p kestreld --test exact_copy_bursts --locked
       - name: Row 17-20 exact-copy gap-share gate bench
         run: cargo test -p kestreld --bench exact_copy --locked
+      - name: Row 17-20 window controller pick pins
+        run: cargo test -p kestrel-core --test window_controller --locked
+      - name: Row 17-20 window pick daemon e2e
+        run: cargo test -p kestreld --test window_pick_e2e --locked
+      - name: Row 17-20 window pick gap-share gate bench
+        run: cargo test -p kestreld --bench window_pick --locked
       - name: Row 3 layer-0 + decode-stack graph (device tests run when a device exists)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
