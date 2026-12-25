@@ -711,12 +711,16 @@ mod imp {
                 len
             );
             let mut out = vec![0u32; n];
-            let src = buf
-                .contents()
-                .as_ptr()
-                .cast::<u8>()
-                .add(offset)
-                .cast::<u32>();
+            // SAFETY: offset bytes land inside the buffer (asserted
+            // above against `buf.length()`), so the pointer arithmetic
+            // stays in bounds.
+            let src = unsafe {
+                buf.contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(offset)
+                    .cast::<u32>()
+            };
             // SAFETY: offset + n u32s are inside the buffer (checked).
             unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n) };
             out
