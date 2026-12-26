@@ -112,6 +112,21 @@ impl Default for GovernorLimits {
     }
 }
 
+impl GovernorLimits {
+    /// Launch limits for a §3.1 profile: the turbo output frees
+    /// ≈3 GB of routed-expert bytes, split between a larger Engram hot
+    /// set (the §3 table's ≤4.5 GB governed target) and a deeper
+    /// snapshot arena; balanced/safe keep the defaults.
+    #[must_use]
+    pub fn for_profile(profile: kestrel_convert::Profile) -> Self {
+        let mut limits = Self::default();
+        if profile.is_turbo() {
+            limits.warn_hotset_bytes = 4_500_000_000;
+        }
+        limits
+    }
+}
+
 /// The governor's real OS readings (swap-injectable for tests; the
 /// defaults read the actual kernel state).
 pub struct GovernorSources {
