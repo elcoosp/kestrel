@@ -5,7 +5,7 @@ A Rust inference-engine workspace for Apple Silicon (see
 
 ## Status
 
-**All subsystems implemented and tested (253 tests)** against
+**All subsystems implemented and tested (261 tests)** against
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), with honestly documented
 scope limits instead of silent stubs:
 
@@ -270,13 +270,47 @@ scope limits instead of silent stubs:
   the gap share (probe → fetch → scan p99 ≈0.4 µs, gate <50 µs; the
   full-vocab CPU apply is measured ungated as the fail-open
   reference — on device it is the wired sampler's ≈10 µs §9 job).
+- The §12 Days 24–26 row lands end-to-end: **streaming prefill** — the
+  §10.2 `Append{STREAM}` frames prefill whole ≥256-token micro-chunks
+  while the tool streams (the committed counter shows the overlap; the
+  <256 tail stays buffered — "only the unprocessed tail remains"),
+  `FINAL` closes the append and `Generate` drains the tail first; the
+  streamed session's stream is token-exact against a one-shot append
+  (the micro-chunks align with the 64-token prefill windows, §10.1).
+  **`.kpfx` v3 page-copy restore** — the file now carries the §8.5
+  "header + GDN state + KV pages + n-gram index fragment": per-layer
+  GDN slices, raw Q8A32 page contents, `kv_len`/`pos`, the post-stack
+  hidden and the session's n-gram fragment; `Restore` + `OpenSession`
+  adopts the persisted pages through the new
+  `ForwardState::try_resume` (fallible, validated geometry — a foreign
+  file errors instead of panicking) with **no forward replay** (the
+  `snapshot_restore` bench: adopt p99 ≈31 µs vs the v2 chain-replay
+  path's ≈818 µs; the <2 ms gate's absolute number is the 64 MiB GDN
+  blit on Apple hardware). v1/v2 files keep the chain-replay restore.
+  **T2 turn checkpoints + rewind** — every completed generate round
+  ends a turn and lands a checkpoint in the §8.4 per-session ring of
+  6; `Rewind{to_pos}` restores the nearest checkpoint ≤ `to_pos`
+  (state resume, no replay) and re-prefills only the gap "≤ one turn"
+  (DFA cursor re-stepped over the gap, n-gram index rebuilt over the
+  retained chain); the pre-checkpoint fallback stays the full chain
+  replay. `PinPrefix` chains parents (§8.2 "T1 … chained on T0") and
+  honors `blob_off`/`n` (pins the blob-carried prefix through a real
+  prefill, `PrefixPinned.prefill_ms` measured, re-pins reuse the
+  stored snapshot without re-prefilling). **15-minute checkpoints** —
+  the §8.5 low-QoS periodic writer: the serve loop's scheduler (a
+  100 ms read-timeout tick, so an idle daemon reaches it) enqueues
+  every changed session's v3 checkpoint to the T5 thread at the
+  configured interval (plan default 900 s, `checkpoint_interval_secs`
+  in the daemon config; 0 disables); the e2e pins crash-resume
+  (restore → adopt → token-exact continuation <10 s) from the
+  periodic file alone.
 
 | Crate | Contents | Status |
 |---|---|---|
 | `kestrel-shm` | POSIX SHM (one 28 MiB mapping, 6 regions), SPSC rings, 128-byte UDS frames + handshake, `SCM_RIGHTS` fd passing, n-gram/tier-1 indexes | Implemented |
 | `kestrel-grammar` | Byte-level DFA + token-level DFA/mask rows (single-continuation `forced_token`/`mask_choice`), literal + regex-subset compilers, the §9 128-row mask-row LRU | Implemented |
 | `kestrel-tokenizer` | Lexical tokenizer + BPE (`vocab.json`/`merges.txt` loader, u32 ids) | Implemented |
-| `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v2 persistence, dense+sparse rollback, the §7.3 draft-tree + §7.5 tree-verify walk (token-exact vs sequential decode), the §7.3 linear exact-copy chain builder + §7.4 per-source α EMA (`SourceAlpha`), the §7.4 cost-aware window controller (`pick_window`: the `(mode, W_cap, d_mtp)` gain argmax over the `Tree W≤8`/`ExactCopy W=16` ICB variants, §7.1 union model + §11.2 E + §11 roofline guard, §0.3/§11 constants as `TrafficModel`), the §7.2 source-2 MTP chain (`ModelWeights.mtp` head + `MtpStepper`/`mtp_chain`: the sequential `d ∈ {0..3}` passes through the shared masked `lm_head`), the §7.3 node source tags + `attach_chain` (shared-prefix dedupe), the §7.4 cost-aware node pruning (`NodeAcceptance` per-path acceptance history + `leaf_admitted` marginal-union leaf admission, the frontier preference) | Implemented |
+| `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v3 persistence (page-copy restore block + the §8.5 n-gram index fragment), dense+sparse rollback, the §7.3 draft-tree + §7.5 tree-verify walk (token-exact vs sequential decode), the §7.3 linear exact-copy chain builder + §7.4 per-source α EMA (`SourceAlpha`), the §7.4 cost-aware window controller (`pick_window`: the `(mode, W_cap, d_mtp)` gain argmax over the `Tree W≤8`/`ExactCopy W=16` ICB variants, §7.1 union model + §11.2 E + §11 roofline guard, §0.3/§11 constants as `TrafficModel`), the §7.2 source-2 MTP chain (`ModelWeights.mtp` head + `MtpStepper`/`mtp_chain`: the sequential `d ∈ {0..3}` passes through the shared masked `lm_head`), the §7.3 node source tags + `attach_chain` (shared-prefix dedupe), the §7.4 cost-aware node pruning (`NodeAcceptance` per-path acceptance history + `leaf_admitted` marginal-union leaf admission, the frontier preference) | Implemented |
 | `kestrel-sdk` | Client API (open/append/generate/grammar/pin/fork/rewind/checkpoint) + C ABI | Implemented |
 | `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, §5.4 `gdn_recurrence`, §5.5 `qkv_rope_append`/`qsa_block_select`/`qsa_select_pages`/`flash_decode_sparse`/`fd_reduce_oproj`, §5.3 `route_select_sort` + expert compute, plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle with the decode-stack graph (`graph`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows incl. the QSA window at offset 48 and the §7.2 n-gram window at offset 56, `MTLSharedEvent` wait/signal) covering the full **hybrid** layer stack + §5.6 head + the §7.2 n-gram tail (`ngram_insert`/`ngram_draft`) + the §7.2 source-2 MTP tail (`mtp_norm`/`mtp_gemv`/`mtp_fuse_add`/`mtp_head_rows`, per-pass predicated by the Frame's MTP window at offset 64), the §5.6/§9 head tail (`lm_head_full`/`lm_head_masked` predicated by the Frame's head window at offset 80, `sample_mask`, `sample_argmax_part`/`sample_argmax_final` — the Days 21–23 masked head + fused sampler), CPU references incl. the layer-0, GDN-stack and hybrid-stack forward mirrors, the §9 row-mask/argmax oracles (`apply_mask_row_cpu`, `sample_argmax_cpu`), the n-gram oracle (`ngram_insert_cpu`/`ngram_bulk_insert_cpu`/`ngram_draft_cpu`, §7.2 semantics, 2/3/4-gram keys, token-verified matches), the §7.2.1 `exact_copy_cpu` long-span matcher, the §7.2 source-2 `mtp_tail_cpu` oracle (bitwise the core chain's unmasked stages) + the `mtp_tail_commands` builder + `verify_mtp_tail`, the §6.3 `engram_fuse` CB_B prologue (staged rows bitwise the oracle) | Implemented |
 | `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) with §4.3 Engram-tier mechanics: `F_RDADVISE`/`MADV_WILLNEED` row prefetch, per-row Q6A256 dequant, `mincore` sampling + `MADV_DONTNEED` hot-set eviction | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
@@ -315,6 +349,7 @@ cargo run -p kestreld --example window_pick            # Days 17–20 slice 4: �
 cargo run -p kestreld --example mtp_draft              # Days 17–20 slice 5: §7.2 source-2 MTP chain → the pick's d_mtp + the §7.4 prune
 cargo run -p kestreld --example mtp_tail               # Days 17–20 device half: §7.2 source-2 CB_B tail → per-pass dispatch shape + the oracle↔chain contract
 cargo run -p kestreld --example masked_head        # Days 21–23: §5.6 head tail dispatch shapes → the §9 forced fast path → the schema-valid stream
+cargo run -p kestreld --example persistence        # Days 24–26: §10.2 streaming prefill → §8.4 turn rewind → §8.5 page-copy restore + periodic checkpoint
 ```
 
 ## Layout notes
