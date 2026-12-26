@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use kestrel_convert::Profile;
 use kestrel_convert::loader::Q4m4Mapping;
 use kestrel_metal::cpu_ref::{
     ExactCopyMatch, NGRAM_SLOTS, StackEngram, exact_copy_cpu, ngram_bulk_insert_cpu,
@@ -93,9 +94,20 @@ pub struct DaemonConfigFile {
     /// 15-minute low-QoS checkpoint). Defaults to 900; `0` disables the
     /// periodic writer (explicit `Checkpoint` frames still work).
     pub checkpoint_interval_secs: Option<u64>,
+    /// §3.1 launch profile ("balanced" | "turbo" | "safe") — the
+    /// converter output the daemon serves. Validated against the
+    /// loaded container's §4.1 flags word (turbo requires bit2, the
+    /// others reject it) and applied to the governor's hot-set limits.
+    pub profile: Option<String>,
 }
 
 impl DaemonConfigFile {
+    /// The configured profile name, if any.
+    #[must_use]
+    pub fn profile_name(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
     /// Load from a JSON file.
     ///
     /// # Errors
@@ -119,6 +131,43 @@ impl DaemonConfigFile {
         }
         Some(out)
     }
+}
+
+/// Resolve the §3.1 launch profile (`--profile` CLI override, else the
+/// config file's `profile` field, else the balanced default) and
+/// validate it against the loaded container's §4.1 flags word: the
+/// turbo profile requires a bit2 turbo container, and the balanced/safe
+/// profiles reject one — the profile names the converter output the
+/// daemon serves (§3.1 "converter output, selectable at launch").
+///
+/// # Errors
+/// [`String`] when the configured name is not a §3.1 preset or the
+/// flags word disagrees with the resolved profile.
+pub fn resolve_launch_profile(
+    file: &DaemonConfigFile,
+    cli_override: Option<&str>,
+    container_flags: u32,
+) -> Result<Profile, String> {
+    let name = cli_override.or(file.profile_name());
+    let profile = match name {
+        Some(n) => Profile::for_name(n)
+            .ok_or_else(|| format!("error: unknown launch profile {n:?} (balanced|turbo|safe)"))?,
+        None => Profile::Balanced,
+    };
+    let turbo_container = container_flags & Profile::Turbo.container_flags() != 0;
+    if profile.is_turbo() && !turbo_container {
+        return Err(
+            "error: launch profile turbo requires a turbo `.q4m4` container (§4.1 flags bit2)"
+                .to_string(),
+        );
+    }
+    if !profile.is_turbo() && turbo_container {
+        return Err(
+            "error: turbo container served under a non-turbo launch profile; set profile = \"turbo\""
+                .to_string(),
+        );
+    }
+    Ok(profile)
 }
 
 /// Pre-step GPU staging inputs (§6.2): every GDN layer's committed
@@ -3809,6 +3858,7 @@ impl Daemon {
             .collect();
         RestoreCapture {
             gdn_layers: cap.gdn_states,
+            gdn_state_f16: session.fs.config().gdn_state_f16,
             kv_pages: cap.kv_pages,
             kv_len: cap.kv_len,
             pos: cap.pos,
