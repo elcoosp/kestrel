@@ -47,6 +47,8 @@
 //! [`flash_decode_sparse`]: crate::cpu_ref::flash_decode_sparse_cpu
 //! [`fd_reduce_oproj`]: crate::cpu_ref::fd_reduce_oproj_cpu
 
+use std::collections::BTreeMap;
+
 use crate::device::IndirectCommand;
 use crate::two_cb::{EmbedParams, QsaParams, SortParams};
 use kestrel_core::GdnGeom;
@@ -169,16 +171,14 @@ pub struct Layer0Sizes {
     pub embed_out: usize,
     /// Residual stream (`nodes × d_model`).
     pub x: usize,
-    /// Shared `RMSNorm` scratch (the `norm_attn` and `norm_moe`
-    /// outputs sequence through it, §5.1 segment ordering).
-    pub normed: usize,
-    /// q/k projections (`nodes × qk_total`).
+    /// q/k projections (`nodes × qk_total`) — the fused `gdn_inproj`'s
+    /// segment outputs (§5.4).
     pub q: usize,
     /// k projection (`nodes × qk_total`).
     pub k: usize,
     /// v projection (`nodes × v_total`).
     pub v: usize,
-    /// β/α per v-head.
+    /// β/α per v-head (the fused `gdn_inproj`'s squashed segments).
     pub beta: usize,
     /// α per v-head.
     pub alpha: usize,
@@ -187,8 +187,6 @@ pub struct Layer0Sizes {
     pub state: usize,
     /// Recurrence output (`nodes × v_total`).
     pub gdn_out: usize,
-    /// Out-projection output (`nodes × d_model`).
-    pub proj: usize,
     /// Layer-0 router weights (`n_experts × d_model` f32).
     pub router_w: usize,
     /// Router logits (`n_experts` f32).
@@ -203,14 +201,14 @@ pub struct Layer0Sizes {
     pub summary: usize,
     /// Shared `MoE` intermediate (`nodes × top_k × expert_inter`).
     pub inter: usize,
-    /// One gathered gate/up matrix per slot (`expert_inter × d_model`).
-    pub gate_up_slot: usize,
+    /// Gathered gate/up arenas, slot-major (`top_k × expert_inter ×
+    /// d_model` f32 each; the fused `moe_gate_up_silu` reads its slot's
+    /// tiles out of the arena, §5.1 maximum-grid predication).
+    pub gate_arena: usize,
     /// Gathered down matrices (`top_k × d_model × expert_inter`).
     pub down_stage: usize,
     /// Gathered router weights (`top_k` f32).
     pub moe_weights: usize,
-    /// `MoE` output (`nodes × d_model`).
-    pub moe_out: usize,
     /// Layer-0 GDN weight matrices (`wq`/`wk` `qk_total × d_model`).
     pub wq_wk: usize,
     /// `wv` (`v_total × d_model`).
@@ -221,14 +219,6 @@ pub struct Layer0Sizes {
     pub wo: usize,
     /// Norm gains (`d_model` f32).
     pub norm: usize,
-}
-
-impl Layer0Sizes {
-    /// Per-slot staging buffer size (gate/up matrices, f32 bytes).
-    #[must_use]
-    pub fn slot(&self) -> usize {
-        self.gate_up_slot
-    }
 }
 
 /// Byte size of every layer-0 buffer for `geom` (4 bytes per f32).
@@ -242,7 +232,6 @@ pub fn layer0_sizes(geom: &GraphGeom) -> Layer0Sizes {
         embed_table: f(geom.vocab * geom.d_model),
         embed_out: f(n * geom.d_model),
         x: f(n * geom.d_model),
-        normed: f(n * geom.d_model),
         q: f(n * geom.qk_total()),
         k: f(n * geom.qk_total()),
         v: f(n * geom.v_total()),
@@ -250,7 +239,6 @@ pub fn layer0_sizes(geom: &GraphGeom) -> Layer0Sizes {
         alpha: f(n * geom.gdn.v_heads),
         state: f(geom.gdn.state_elems()),
         gdn_out: f(n * geom.v_total()),
-        proj: f(n * geom.d_model),
         router_w: f(geom.n_experts * geom.d_model),
         router_logits: f(geom.n_experts),
         sel: n * geom.top_k * core::mem::size_of::<crate::RouteSel>(),
@@ -258,10 +246,9 @@ pub fn layer0_sizes(geom: &GraphGeom) -> Layer0Sizes {
         counts: (geom.n_experts + 1) * 4,
         summary: 4,
         inter: f(n * geom.top_k * geom.expert_inter),
-        gate_up_slot: f(geom.expert_inter * geom.d_model),
+        gate_arena: f(geom.top_k * geom.expert_inter * geom.d_model),
         down_stage: f(geom.top_k * geom.d_model * geom.expert_inter),
         moe_weights: f(geom.top_k),
-        moe_out: f(n * geom.d_model),
         wq_wk: f(geom.qk_total() * geom.d_model),
         wv: f(geom.v_total() * geom.d_model),
         w_beta: f(geom.gdn.v_heads * geom.d_model),
@@ -281,7 +268,6 @@ pub struct Layer0Buffers {
     pub embed_table: crate::GpuBuffer,
     pub embed_out: crate::GpuBuffer,
     pub x: crate::GpuBuffer,
-    pub normed: crate::GpuBuffer,
     pub wq: crate::GpuBuffer,
     pub wk: crate::GpuBuffer,
     pub wv: crate::GpuBuffer,
@@ -297,7 +283,6 @@ pub struct Layer0Buffers {
     pub alpha: crate::GpuBuffer,
     pub state: crate::GpuBuffer,
     pub gdn_out: crate::GpuBuffer,
-    pub proj: crate::GpuBuffer,
     pub router_w: crate::GpuBuffer,
     pub router_logits: crate::GpuBuffer,
     pub sel: crate::GpuBuffer,
@@ -305,13 +290,13 @@ pub struct Layer0Buffers {
     pub counts: crate::GpuBuffer,
     pub summary: crate::GpuBuffer,
     pub inter: crate::GpuBuffer,
-    /// One gathered gate matrix per routed slot.
-    pub gate_stage: Vec<crate::GpuBuffer>,
-    /// One gathered up matrix per routed slot.
-    pub up_stage: Vec<crate::GpuBuffer>,
+    /// Gathered gate matrices, slot-major (the fused `moe_gate_up_silu`
+    /// reads its slot's tiles out of the arena).
+    pub gate_arena: crate::GpuBuffer,
+    /// Gathered up matrices, slot-major.
+    pub up_arena: crate::GpuBuffer,
     pub down_stage: crate::GpuBuffer,
     pub moe_weights: crate::GpuBuffer,
-    pub moe_out: crate::GpuBuffer,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -328,7 +313,6 @@ impl Layer0Buffers {
             embed_table: z(s.embed_table),
             embed_out: z(s.embed_out),
             x: z(s.x),
-            normed: z(s.normed),
             wq: z(s.wq_wk),
             wk: z(s.wq_wk),
             wv: z(s.wv),
@@ -344,7 +328,6 @@ impl Layer0Buffers {
             alpha: z(s.alpha),
             state: z(s.state),
             gdn_out: z(s.gdn_out),
-            proj: z(s.proj),
             router_w: z(s.router_w),
             router_logits: z(s.router_logits),
             sel: z(s.sel),
@@ -352,11 +335,10 @@ impl Layer0Buffers {
             counts: z(s.counts),
             summary: z(s.summary),
             inter: z(s.inter),
-            gate_stage: (0..geom.top_k).map(|_| z(s.gate_up_slot)).collect(),
-            up_stage: (0..geom.top_k).map(|_| z(s.gate_up_slot)).collect(),
+            gate_arena: z(s.gate_arena),
+            up_arena: z(s.gate_arena),
             down_stage: z(s.down_stage),
             moe_weights: z(s.moe_weights),
-            moe_out: z(s.moe_out),
         }
     }
 }
@@ -445,16 +427,7 @@ pub struct QsaLayerSizes {
     pub norm: usize,
     /// Layer router weights (`n_experts × d_model` f32).
     pub router_w: usize,
-    /// Shared `RMSNorm` scratch (the `norm_attn` and `norm_moe`
-    /// outputs sequence through it).
-    pub normed: usize,
-    /// q projection (`nodes × q_total`).
-    pub q: usize,
-    /// k projection (`nodes × kv_half`).
-    pub k: usize,
-    /// v projection (`nodes × kv_half`).
-    pub v: usize,
-    /// `RoPE`'d q (`nodes × q_total`).
+    /// `RoPE`'d q (`nodes × q_total`) — the projected append's output.
     pub q_rope: usize,
     /// Attention output (`nodes × q_total`).
     pub attn_out: usize,
@@ -483,22 +456,14 @@ pub struct QsaLayerSizes {
     pub summary: usize,
     /// Shared `MoE` intermediate (`nodes × top_k × expert_inter`).
     pub inter: usize,
-    /// One gathered gate/up matrix per slot (`expert_inter × d_model`).
-    pub gate_up_slot: usize,
+    /// Gathered gate/up arenas, slot-major (`top_k × expert_inter ×
+    /// d_model` f32 each; the fused `moe_gate_up_silu` reads its slot's
+    /// tiles out of the arena, §5.1 maximum-grid predication).
+    pub gate_arena: usize,
     /// Gathered down matrices (`top_k × d_model × expert_inter`).
     pub down_stage: usize,
     /// Gathered router weights (`top_k` f32).
     pub moe_weights: usize,
-    /// `MoE` output (`nodes × d_model`).
-    pub moe_out: usize,
-}
-
-impl QsaLayerSizes {
-    /// Per-slot staging buffer size (gate/up matrices, f32 bytes).
-    #[must_use]
-    pub fn slot(&self) -> usize {
-        self.gate_up_slot
-    }
 }
 
 /// Byte sizes of every decode-stack buffer for `geom` (shared buffers
@@ -591,10 +556,6 @@ pub fn stack_sizes(geom: &StackGeom) -> StackSizes {
             wo: f(g.d_model * g.qsa_q_total()),
             norm: f(g.d_model),
             router_w: f(g.n_experts * g.d_model),
-            normed: f(g.nodes * g.d_model),
-            q: f(g.nodes * g.qsa_q_total()),
-            k: f(g.nodes * kv_half),
-            v: f(g.nodes * kv_half),
             q_rope: f(g.nodes * g.qsa_q_total()),
             attn_out: f(g.nodes * g.qsa_q_total()),
             k_q8: g.max_slots * kv_half,
@@ -609,10 +570,9 @@ pub fn stack_sizes(geom: &StackGeom) -> StackSizes {
             counts: (g.n_experts + 1) * 4,
             summary: 4,
             inter: f(g.nodes * g.top_k * g.expert_inter),
-            gate_up_slot: f(g.expert_inter * g.d_model),
+            gate_arena: f(g.top_k * g.expert_inter * g.d_model),
             down_stage: f(g.top_k * g.d_model * g.expert_inter),
             moe_weights: f(g.top_k),
-            moe_out: f(g.nodes * g.d_model),
         },
     }
 }
@@ -632,7 +592,6 @@ pub struct StackLayerBuffers {
     pub norm_attn: crate::GpuBuffer,
     pub norm_moe: crate::GpuBuffer,
     pub router_w: crate::GpuBuffer,
-    pub normed: crate::GpuBuffer,
     pub q: crate::GpuBuffer,
     pub k: crate::GpuBuffer,
     pub v: crate::GpuBuffer,
@@ -640,20 +599,19 @@ pub struct StackLayerBuffers {
     pub alpha: crate::GpuBuffer,
     pub state: crate::GpuBuffer,
     pub gdn_out: crate::GpuBuffer,
-    pub proj: crate::GpuBuffer,
     pub router_logits: crate::GpuBuffer,
     pub sel: crate::GpuBuffer,
     pub rows: crate::GpuBuffer,
     pub counts: crate::GpuBuffer,
     pub summary: crate::GpuBuffer,
     pub inter: crate::GpuBuffer,
-    /// One gathered gate matrix per routed slot.
-    pub gate_stage: Vec<crate::GpuBuffer>,
-    /// One gathered up matrix per routed slot.
-    pub up_stage: Vec<crate::GpuBuffer>,
+    /// Gathered gate matrices, slot-major (the fused `moe_gate_up_silu`
+    /// reads its slot's tiles out of the arena).
+    pub gate_arena: crate::GpuBuffer,
+    /// Gathered up matrices, slot-major.
+    pub up_arena: crate::GpuBuffer,
     pub down_stage: crate::GpuBuffer,
     pub moe_weights: crate::GpuBuffer,
-    pub moe_out: crate::GpuBuffer,
 }
 
 /// One stack QSA layer's buffer handles (§5.5): the four QSA weight
@@ -670,10 +628,6 @@ pub struct QsaLayerBuffers {
     pub norm_attn: crate::GpuBuffer,
     pub norm_moe: crate::GpuBuffer,
     pub router_w: crate::GpuBuffer,
-    pub normed: crate::GpuBuffer,
-    pub q: crate::GpuBuffer,
-    pub k: crate::GpuBuffer,
-    pub v: crate::GpuBuffer,
     pub q_rope: crate::GpuBuffer,
     pub attn_out: crate::GpuBuffer,
     /// Staged Q8 K slots (slot `kv_len` = the self slot the
@@ -692,13 +646,13 @@ pub struct QsaLayerBuffers {
     pub counts: crate::GpuBuffer,
     pub summary: crate::GpuBuffer,
     pub inter: crate::GpuBuffer,
-    /// One gathered gate matrix per routed slot.
-    pub gate_stage: Vec<crate::GpuBuffer>,
-    /// One gathered up matrix per routed slot.
-    pub up_stage: Vec<crate::GpuBuffer>,
+    /// Gathered gate matrices, slot-major (the fused `moe_gate_up_silu`
+    /// reads its slot's tiles out of the arena).
+    pub gate_arena: crate::GpuBuffer,
+    /// Gathered up matrices, slot-major.
+    pub up_arena: crate::GpuBuffer,
     pub down_stage: crate::GpuBuffer,
     pub moe_weights: crate::GpuBuffer,
-    pub moe_out: crate::GpuBuffer,
 }
 
 /// The decode-stack buffer bag ([`build_decode_stack_graph`] binds
@@ -761,10 +715,6 @@ impl QsaLayerBuffers {
             norm_attn: z(s.norm),
             norm_moe: z(s.norm),
             router_w: z(s.router_w),
-            normed: z(s.normed),
-            q: z(s.q),
-            k: z(s.k),
-            v: z(s.v),
             q_rope: z(s.q_rope),
             attn_out: z(s.attn_out),
             k_q8: z(s.k_q8),
@@ -781,11 +731,10 @@ impl QsaLayerBuffers {
             counts: z(s.counts),
             summary: z(s.summary),
             inter: z(s.inter),
-            gate_stage: (0..geom.top_k).map(|_| z(s.gate_up_slot)).collect(),
-            up_stage: (0..geom.top_k).map(|_| z(s.gate_up_slot)).collect(),
+            gate_arena: z(s.gate_arena),
+            up_arena: z(s.gate_arena),
             down_stage: z(s.down_stage),
             moe_weights: z(s.moe_weights),
-            moe_out: z(s.moe_out),
         }
     }
 }
@@ -820,7 +769,6 @@ impl StackLayerBuffers {
             norm_attn: z(s.norm),
             norm_moe: z(s.norm),
             router_w: z(s.router_w),
-            normed: z(s.normed),
             q: z(s.q),
             k: z(s.k),
             v: z(s.v),
@@ -828,18 +776,16 @@ impl StackLayerBuffers {
             alpha: z(s.alpha),
             state: z(s.state),
             gdn_out: z(s.gdn_out),
-            proj: z(s.proj),
             router_logits: z(s.router_logits),
             sel: z(s.sel),
             rows: z(s.rows),
             counts: z(s.counts),
             summary: z(s.summary),
             inter: z(s.inter),
-            gate_stage: (0..geom.top_k).map(|_| z(s.gate_up_slot)).collect(),
-            up_stage: (0..geom.top_k).map(|_| z(s.gate_up_slot)).collect(),
+            gate_arena: z(s.gate_arena),
+            up_arena: z(s.gate_arena),
             down_stage: z(s.down_stage),
             moe_weights: z(s.moe_weights),
-            moe_out: z(s.moe_out),
         }
     }
 }
@@ -959,7 +905,6 @@ struct LayerBufs<'a> {
     norm_attn: &'a crate::GpuBuffer,
     norm_moe: &'a crate::GpuBuffer,
     router_w: &'a crate::GpuBuffer,
-    normed: &'a crate::GpuBuffer,
     q: &'a crate::GpuBuffer,
     k: &'a crate::GpuBuffer,
     v: &'a crate::GpuBuffer,
@@ -967,18 +912,16 @@ struct LayerBufs<'a> {
     alpha: &'a crate::GpuBuffer,
     state: &'a crate::GpuBuffer,
     gdn_out: &'a crate::GpuBuffer,
-    proj: &'a crate::GpuBuffer,
     router_logits: &'a crate::GpuBuffer,
     sel: &'a crate::GpuBuffer,
     rows: &'a crate::GpuBuffer,
     counts: &'a crate::GpuBuffer,
     summary: &'a crate::GpuBuffer,
     inter: &'a crate::GpuBuffer,
-    gate_stage: &'a [crate::GpuBuffer],
-    up_stage: &'a [crate::GpuBuffer],
+    gate_arena: &'a crate::GpuBuffer,
+    up_arena: &'a crate::GpuBuffer,
     down_stage: &'a crate::GpuBuffer,
     moe_weights: &'a crate::GpuBuffer,
-    moe_out: &'a crate::GpuBuffer,
     /// The residual stream this layer reads (embed row for layer 0,
     /// the accumulated stream for every later layer) and accumulates
     /// into.
@@ -998,7 +941,6 @@ impl Layer0Buffers {
             norm_attn: &self.norm_attn,
             norm_moe: &self.norm_moe,
             router_w: &self.router_w,
-            normed: &self.normed,
             q: &self.q,
             k: &self.k,
             v: &self.v,
@@ -1006,18 +948,16 @@ impl Layer0Buffers {
             alpha: &self.alpha,
             state: &self.state,
             gdn_out: &self.gdn_out,
-            proj: &self.proj,
             router_logits: &self.router_logits,
             sel: &self.sel,
             rows: &self.rows,
             counts: &self.counts,
             summary: &self.summary,
             inter: &self.inter,
-            gate_stage: &self.gate_stage,
-            up_stage: &self.up_stage,
+            gate_arena: &self.gate_arena,
+            up_arena: &self.up_arena,
             down_stage: &self.down_stage,
             moe_weights: &self.moe_weights,
-            moe_out: &self.moe_out,
             x: &self.x,
             arg: &self.arg,
         }
@@ -1040,7 +980,6 @@ impl StackBuffers {
             norm_attn: &l.norm_attn,
             norm_moe: &l.norm_moe,
             router_w: &l.router_w,
-            normed: &l.normed,
             q: &l.q,
             k: &l.k,
             v: &l.v,
@@ -1048,18 +987,16 @@ impl StackBuffers {
             alpha: &l.alpha,
             state: &l.state,
             gdn_out: &l.gdn_out,
-            proj: &l.proj,
             router_logits: &l.router_logits,
             sel: &l.sel,
             rows: &l.rows,
             counts: &l.counts,
             summary: &l.summary,
             inter: &l.inter,
-            gate_stage: &l.gate_stage,
-            up_stage: &l.up_stage,
+            gate_arena: &l.gate_arena,
+            up_arena: &l.up_arena,
             down_stage: &l.down_stage,
             moe_weights: &l.moe_weights,
-            moe_out: &l.moe_out,
             x: &self.x,
             arg: &self.arg,
         }
@@ -1070,6 +1007,14 @@ impl StackBuffers {
 /// (the layer's residual-stream input): `RMSNorm` over the `norm_attn`
 /// gains → the five fused in-projections → sigmoid β/α →
 /// [`gdn_recurrence`] over the staged per-layer state.
+/// One GDN layer's §5.4 fused attention prologue over `stream` (the
+/// layer's residual-stream input: the pristine embed row for layer 0, the
+/// accumulated stream for every later layer): the Days 27–28
+/// `gdn_inproj` dispatch — the §5.2 norm fold + the five fused q,k,v,β,α
+/// in-projections + the §5.4 sigmoid squash on the β/α segments ("fused
+/// q,k,v,β,gate + … norm-folded prologue"), one dispatch replacing the
+/// separate `rmsnorm`, five dense GEMVs and two `sigmoid`s. Behind a
+/// §5.1 barrier (the segment opens after the stream's producer).
 fn gdn_attention_commands(
     geom: &GraphGeom,
     b: &LayerBufs<'_>,
@@ -1077,54 +1022,38 @@ fn gdn_attention_commands(
 ) -> Vec<IndirectCommand> {
     let d = geom.d_model;
     let (v_heads, qk_total, v_total) = (geom.gdn.v_heads, geom.qk_total(), geom.v_total());
-    let nodes = geom.nodes;
-    let mut block = Vec::with_capacity(10);
-    // norm_attn over the layer's stream input (§5.4 norm-folded
-    // prologue, reference form: a separate fixed-order RMSNorm dispatch).
-    let mut cmd = IndirectCommand::new(
-        "rmsnorm",
-        vec![stream.clone(), b.norm_attn.clone(), b.normed.clone()],
-        vec_params(d),
-        nodes * d,
+    // GdnInprojParams{d, rows_q, rows_k, rows_v, rows_ba}: the five
+    // projection segments the kernel walks by thread position (§5.1
+    // maximum-size grid with early-exit predication).
+    let mut params = Vec::with_capacity(20);
+    for v in [d, qk_total, qk_total, v_total, v_heads] {
+        params.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    let rows = 2 * qk_total + v_total + 2 * v_heads;
+    let mut inproj = IndirectCommand::new(
+        "gdn_inproj",
+        vec![
+            b.wq.clone(),
+            b.wk.clone(),
+            b.wv.clone(),
+            b.w_beta.clone(),
+            b.w_alpha.clone(),
+            stream.clone(),
+            b.norm_attn.clone(),
+            b.q.clone(),
+            b.k.clone(),
+            b.v.clone(),
+            b.beta.clone(),
+            b.alpha.clone(),
+        ],
+        params,
+        geom.nodes * rows,
         32,
     );
-    cmd.barrier_before = true;
-    block.push(cmd);
-    // The five fused in-projections read the shared normed buffer and
-    // write disjoint outputs — mutually independent (one segment).
-    for (w, out, rows) in [
-        (b.wq, b.q, qk_total),
-        (b.wk, b.k, qk_total),
-        (b.wv, b.v, v_total),
-        (b.w_beta, b.beta, v_heads),
-        (b.w_alpha, b.alpha, v_heads),
-    ] {
-        let mut cmd = IndirectCommand::new(
-            "dense_gemv",
-            vec![w.clone(), b.normed.clone(), out.clone()],
-            mat_params(rows, d),
-            nodes * rows,
-            32,
-        );
-        cmd.barrier_before = true;
-        block.push(cmd);
-    }
-    // β/α squashing (§5.4: raw projections through the sigmoid), in
-    // place, independent of each other.
-    for (idx, buf) in [(7usize, b.beta), (8, b.alpha)] {
-        let mut cmd = IndirectCommand::new(
-            "sigmoid",
-            vec![buf.clone()],
-            vec_params(v_heads),
-            nodes * v_heads,
-            32,
-        );
-        cmd.barrier_before = idx == 7;
-        block.push(cmd);
-    }
+    inproj.barrier_before = true;
     // §5.4 gdn_recurrence over the staged per-layer pre-step state
     // (updated in place; the daemon verifies the post-state against the
-    // CPU oracle).
+    // CPU oracle) — the chain's second dispatch.
     let mut cmd = IndirectCommand::new(
         "gdn_recurrence",
         vec![
@@ -1137,29 +1066,27 @@ fn gdn_attention_commands(
             b.gdn_out.clone(),
         ],
         gdn_params(&geom.gdn),
-        nodes * v_heads,
+        geom.nodes * v_heads,
         32,
     );
     cmd.barrier_before = true;
-    block.push(cmd);
-    block
+    vec![inproj, cmd]
 }
 
 /// The §5.3 expert-block bindings every layer kind shares (the `MoE`
 /// scratch the `route_select_sort` → `moe_gate_up_silu` → `moe_down` →
 /// residual chain sequences through) plus the residual stream.
 struct ExpertBufs<'a> {
-    normed: &'a crate::GpuBuffer,
+    norm_moe: &'a crate::GpuBuffer,
     sel: &'a crate::GpuBuffer,
     rows: &'a crate::GpuBuffer,
     counts: &'a crate::GpuBuffer,
     summary: &'a crate::GpuBuffer,
     inter: &'a crate::GpuBuffer,
-    gate_stage: &'a [crate::GpuBuffer],
-    up_stage: &'a [crate::GpuBuffer],
+    gate_arena: &'a crate::GpuBuffer,
+    up_arena: &'a crate::GpuBuffer,
     down_stage: &'a crate::GpuBuffer,
     moe_weights: &'a crate::GpuBuffer,
-    moe_out: &'a crate::GpuBuffer,
     x: &'a crate::GpuBuffer,
     arg: &'a crate::GpuBuffer,
 }
@@ -1167,124 +1094,84 @@ struct ExpertBufs<'a> {
 impl LayerBufs<'_> {
     fn expert(&self) -> ExpertBufs<'_> {
         ExpertBufs {
-            normed: self.normed,
+            norm_moe: self.norm_moe,
             sel: self.sel,
             rows: self.rows,
             counts: self.counts,
             summary: self.summary,
             inter: self.inter,
-            gate_stage: self.gate_stage,
-            up_stage: self.up_stage,
+            gate_arena: self.gate_arena,
+            up_arena: self.up_arena,
             down_stage: self.down_stage,
             moe_weights: self.moe_weights,
-            moe_out: self.moe_out,
             x: self.x,
             arg: self.arg,
         }
     }
 }
 
-/// The shared post-attention router prelude of every layer block:
-/// `RMSNorm` over the `norm_moe` gains → the layer's router projection
-/// over the true post-attention input (§5.3).
-fn router_prelude(
+/// The shared post-attention router dispatch of every layer block: the
+/// layer's router projection over the raw post-attention stream `x`
+/// with the §5.2 norm fold over the `norm_moe` gains (§5.3) — one
+/// dispatch; the normed scratch the unfused prelude wrote is gone (each
+/// thread recomputes the norm bitwise the `rmsnorm` kernel).
+fn fused_router_command(
     geom: &GraphGeom,
     x: &crate::GpuBuffer,
     norm_moe: &crate::GpuBuffer,
-    normed: &crate::GpuBuffer,
     router_w: &crate::GpuBuffer,
     router_logits: &crate::GpuBuffer,
 ) -> Vec<IndirectCommand> {
     let d = geom.d_model;
     let nodes = geom.nodes;
-    let mut block = Vec::with_capacity(2);
     let mut cmd = IndirectCommand::new(
-        "rmsnorm",
-        vec![x.clone(), norm_moe.clone(), normed.clone()],
-        vec_params(d),
-        nodes * d,
-        32,
-    );
-    cmd.barrier_before = true;
-    block.push(cmd);
-    let mut cmd = IndirectCommand::new(
-        "dense_gemv",
-        vec![router_w.clone(), normed.clone(), router_logits.clone()],
-        mat_params(geom.n_experts, d),
-        nodes * geom.n_experts,
-        32,
-    );
-    cmd.barrier_before = true;
-    block.push(cmd);
-    block
-}
-
-/// The post-recurrence commands of one GDN layer: out-projection →
-/// residual into the stream — `x = embed_out + proj` when `embed_out`
-/// is given (layer 0, the §5.6/`MTP` residual primitive over the
-/// pristine embed row), `x += proj` otherwise — then `RMSNorm` over the
-/// `norm_moe` gains → the layer's router projection over the true
-/// post-attention input (§5.3).
-fn attn_residual_router_commands(
-    geom: &GraphGeom,
-    b: &LayerBufs<'_>,
-    embed_out: Option<&crate::GpuBuffer>,
-) -> Vec<IndirectCommand> {
-    let d = geom.d_model;
-    let v_total = geom.v_total();
-    let nodes = geom.nodes;
-    let mut block = Vec::with_capacity(4);
-    let mut cmd = IndirectCommand::new(
-        "dense_gemv",
-        vec![b.wo.clone(), b.gdn_out.clone(), b.proj.clone()],
-        mat_params(d, v_total),
-        nodes * d,
-        32,
-    );
-    cmd.barrier_before = true;
-    block.push(cmd);
-    let mut cmd = match embed_out {
-        Some(embed) => IndirectCommand::new(
-            "mtp_block",
-            vec![embed.clone(), b.proj.clone(), b.x.clone()],
-            vec_params(d),
-            nodes * d,
-            32,
-        ),
-        None => IndirectCommand::new(
-            "residual_add",
-            vec![b.x.clone(), b.proj.clone()],
-            vec_params(d),
-            nodes * d,
-            32,
-        ),
-    };
-    cmd.barrier_before = true;
-    block.push(cmd);
-    // norm_moe over the post-attention hidden, then the layer's router
-    // projection over the true post-attention input (§5.3).
-    let mut cmd = IndirectCommand::new(
-        "rmsnorm",
-        vec![b.x.clone(), b.norm_moe.clone(), b.normed.clone()],
-        vec_params(d),
-        nodes * d,
-        32,
-    );
-    cmd.barrier_before = true;
-    block.push(cmd);
-    let mut cmd = IndirectCommand::new(
-        "dense_gemv",
+        "router_logits",
         vec![
-            b.router_w.clone(),
-            b.normed.clone(),
-            b.router_logits.clone(),
+            router_w.clone(),
+            x.clone(),
+            norm_moe.clone(),
+            router_logits.clone(),
         ],
         mat_params(geom.n_experts, d),
         nodes * geom.n_experts,
         32,
     );
     cmd.barrier_before = true;
+    vec![cmd]
+}
+
+/// The post-recurrence commands of one GDN layer (Days 27–28 fusion):
+/// the §5.4 out-projection + residual — the `fd_reduce_oproj` kernel
+/// (the fused o-proj + residual primitive, embed mode for layer 0: `x =
+/// embed_out + proj` over the pristine embed row, `x += proj`
+/// otherwise) — then the §5.3 router projection with the §5.2 norm fold
+/// over the true post-attention input (one dispatch, no separate
+/// `rmsnorm`).
+fn attn_residual_router_commands(
+    geom: &GraphGeom,
+    b: &LayerBufs<'_>,
+    embed_out: Option<&crate::GpuBuffer>,
+) -> Vec<IndirectCommand> {
+    let d = geom.d_model;
+    let nodes = geom.nodes;
+    let mut block = Vec::with_capacity(2);
+    let embed_buf = embed_out.map_or(b.x.clone(), std::clone::Clone::clone);
+    let mut cmd = IndirectCommand::new(
+        "fd_reduce_oproj",
+        vec![b.gdn_out.clone(), b.wo.clone(), b.x.clone(), embed_buf],
+        fd_reduce_params(geom, u32::from(embed_out.is_some())),
+        nodes * d,
+        32,
+    );
+    cmd.barrier_before = true;
     block.push(cmd);
+    block.extend(fused_router_command(
+        geom,
+        b.x,
+        b.norm_moe,
+        b.router_w,
+        b.router_logits,
+    ));
     block
 }
 
@@ -1314,10 +1201,6 @@ struct QsaBufs<'a> {
     norm_attn: &'a crate::GpuBuffer,
     norm_moe: &'a crate::GpuBuffer,
     router_w: &'a crate::GpuBuffer,
-    normed: &'a crate::GpuBuffer,
-    q: &'a crate::GpuBuffer,
-    k: &'a crate::GpuBuffer,
-    v: &'a crate::GpuBuffer,
     q_rope: &'a crate::GpuBuffer,
     attn_out: &'a crate::GpuBuffer,
     k_q8: &'a crate::GpuBuffer,
@@ -1334,11 +1217,10 @@ struct QsaBufs<'a> {
     counts: &'a crate::GpuBuffer,
     summary: &'a crate::GpuBuffer,
     inter: &'a crate::GpuBuffer,
-    gate_stage: &'a [crate::GpuBuffer],
-    up_stage: &'a [crate::GpuBuffer],
+    gate_arena: &'a crate::GpuBuffer,
+    up_arena: &'a crate::GpuBuffer,
     down_stage: &'a crate::GpuBuffer,
     moe_weights: &'a crate::GpuBuffer,
-    moe_out: &'a crate::GpuBuffer,
     x: &'a crate::GpuBuffer,
     arg: &'a crate::GpuBuffer,
 }
@@ -1346,17 +1228,16 @@ struct QsaBufs<'a> {
 impl QsaBufs<'_> {
     fn expert(&self) -> ExpertBufs<'_> {
         ExpertBufs {
-            normed: self.normed,
+            norm_moe: self.norm_moe,
             sel: self.sel,
             rows: self.rows,
             counts: self.counts,
             summary: self.summary,
             inter: self.inter,
-            gate_stage: self.gate_stage,
-            up_stage: self.up_stage,
+            gate_arena: self.gate_arena,
+            up_arena: self.up_arena,
             down_stage: self.down_stage,
             moe_weights: self.moe_weights,
-            moe_out: self.moe_out,
             x: self.x,
             arg: self.arg,
         }
@@ -1377,10 +1258,6 @@ impl StackBuffers {
             norm_attn: &l.norm_attn,
             norm_moe: &l.norm_moe,
             router_w: &l.router_w,
-            normed: &l.normed,
-            q: &l.q,
-            k: &l.k,
-            v: &l.v,
             q_rope: &l.q_rope,
             attn_out: &l.attn_out,
             k_q8: &l.k_q8,
@@ -1397,11 +1274,10 @@ impl StackBuffers {
             counts: &l.counts,
             summary: &l.summary,
             inter: &l.inter,
-            gate_stage: &l.gate_stage,
-            up_stage: &l.up_stage,
+            gate_arena: &l.gate_arena,
+            up_arena: &l.up_arena,
             down_stage: &l.down_stage,
             moe_weights: &l.moe_weights,
-            moe_out: &l.moe_out,
             x: &self.x,
             arg: &self.arg,
         }
@@ -1410,12 +1286,20 @@ impl StackBuffers {
 
 /// `QsaAppendParams{q_total, kv_half, head_dim, theta}` — the
 /// `qkv_rope_append` geometry (theta as native f32 bits).
+/// `QsaAppendParams{q_total, kv_half, head_dim, theta, d}` — the
+/// projected `qkv_rope_append` geometry (the norm fold + projections ride
+/// the append prologue, so the stream width `d` rides the params).
 fn qsa_append_params(geom: &GraphGeom) -> Vec<u8> {
-    let mut b = Vec::with_capacity(16);
+    let mut b = Vec::with_capacity(20);
     for v in [geom.qsa_q_total(), geom.qsa_kv_half(), geom.qsa_head_dim] {
         b.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
     }
     b.extend_from_slice(&geom.rope_theta.to_bits().to_le_bytes());
+    b.extend_from_slice(
+        &u32::try_from(geom.d_model)
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
     b
 }
 
@@ -1476,16 +1360,16 @@ fn fd_reduce_params(geom: &GraphGeom, mode: u32) -> Vec<u8> {
 }
 
 /// One QSA layer's §5.5 attention block over `stream` (the layer's
-/// residual-stream input): `RMSNorm` over the `norm_attn` gains → the
-/// q/k/v projections → [`qkv_rope_append`] (rope at the Frame's QSA
-/// window position + Q8 append into the staged KV slots) →
-/// [`qsa_block_select`] (page scoring over the staged per-page K sums)
-/// → [`qsa_select_pages`] (top-`SELECT_PAGES` selection behind a §5.1
-/// barrier) → [`flash_decode_sparse`] (gathered softmax attention, Q8
-/// dequant inline) → [`fd_reduce_oproj`] (fused `o_proj` + residual into
-/// the stream), then the shared §5.3 router prelude. The three dynamic
-/// kernels bind the argument buffer at the Frame's QSA window (offset
-/// 48) — the ICB is never re-encoded (§5.1, §6.6).
+/// residual-stream input): the Days 27–28 projected [`qkv_rope_append`]
+/// — the §5.2 norm fold + the q/k/v projections folded into the append
+/// prologue (§5.7 "QSA layer (4)": append · block-select · flash ·
+/// reduce) — then [`qsa_block_select`] (page scoring over the staged
+/// per-page K sums), [`qsa_select_pages`] (top-`SELECT_PAGES` selection
+/// behind a §5.1 barrier), [`flash_decode_sparse`] (gathered softmax
+/// attention, Q8 dequant inline) and [`fd_reduce_oproj`] (fused
+/// `o_proj` + residual into the stream). The four dynamic kernels bind
+/// the argument buffer at the Frame's QSA window (offset 48) — the ICB
+/// is never re-encoded (§5.1, §6.6).
 ///
 /// [`qkv_rope_append`]: crate::cpu_ref::qkv_rope_append_cpu
 /// [`qsa_block_select`]: crate::cpu_ref::qsa_block_select_cpu
@@ -1500,38 +1384,11 @@ fn qsa_attention_commands(
 ) -> Vec<IndirectCommand> {
     let d = geom.d_model;
     let nodes = geom.nodes;
-    let (q_total, kv_half) = (geom.qsa_q_total(), geom.qsa_kv_half());
-    let mut block = Vec::with_capacity(9);
-    let mut cmd = IndirectCommand::new(
-        "rmsnorm",
-        vec![stream.clone(), qb.norm_attn.clone(), qb.normed.clone()],
-        vec_params(d),
-        nodes * d,
-        32,
-    );
-    cmd.barrier_before = true;
-    block.push(cmd);
-    // The three projections read the shared normed buffer and write
-    // disjoint outputs — mutually independent (one segment).
-    for (w, out, rows) in [
-        (qb.wq, qb.q, q_total),
-        (qb.wk, qb.k, kv_half),
-        (qb.wv, qb.v, kv_half),
-    ] {
-        let mut cmd = IndirectCommand::new(
-            "dense_gemv",
-            vec![w.clone(), qb.normed.clone(), out.clone()],
-            mat_params(rows, d),
-            nodes * rows,
-            32,
-        );
-        cmd.barrier_before = true;
-        block.push(cmd);
-    }
-    block.extend(qsa_dynamic_kernel_commands(geom, qb));
+    let mut block = Vec::with_capacity(5);
+    block.extend(qsa_dynamic_kernel_commands(geom, qb, stream));
     // §5.5 fd_reduce_oproj: fused `o_proj` + residual into the stream
     // (mode 1 for a QSA layer 0: initialize from the pristine embed
-    // row — the same primitive the GDN path's mtp_block covers).
+    // row — the same primitive the GDN path's out-projection binds).
     let embed_buf = embed_out.unwrap_or(qb.x);
     let mut cmd = IndirectCommand::new(
         "fd_reduce_oproj",
@@ -1551,23 +1408,33 @@ fn qsa_attention_commands(
 }
 
 /// The four §5.5 dispatches that consume per-iteration state through
-/// the Frame's QSA window (offset 48): `qkv_rope_append` (rope + Q8
-/// append into the staged KV slots), `qsa_block_select` (page scoring),
-/// `qsa_select_pages` (top-`SELECT_PAGES` selection) and
-/// `flash_decode_sparse` (gathered softmax attention, Q8 dequant
-/// inline) — each behind a §5.1 barrier, static params baked, the ICB
-/// never re-encoded (§5.1, §6.6).
-fn qsa_dynamic_kernel_commands(geom: &GraphGeom, qb: &QsaBufs<'_>) -> Vec<IndirectCommand> {
+/// the Frame's QSA window (offset 48): the projected `qkv_rope_append`
+/// (§5.2 norm fold + q/k/v projections fused into the append prologue,
+/// rope at the Frame's QSA window position + Q8 append into the staged
+/// KV slots), `qsa_block_select` (page scoring), `qsa_select_pages`
+/// (top-`SELECT_PAGES` selection) and `flash_decode_sparse` (gathered
+/// softmax attention, Q8 dequant inline) — each behind a §5.1 barrier,
+/// static params baked, the ICB never re-encoded (§5.1, §6.6).
+fn qsa_dynamic_kernel_commands(
+    geom: &GraphGeom,
+    qb: &QsaBufs<'_>,
+    stream: &crate::GpuBuffer,
+) -> Vec<IndirectCommand> {
     let mut block = Vec::with_capacity(4);
     // One 32-thread threadgroup per K group, per V group, then the q
-    // elements; params window = the Frame's QSA window.
+    // elements; params window = the Frame's QSA window. The projections
+    // fold into the append prologue: weights + the raw stream + the
+    // norm_attn gains in, q_rope + the staged Q8 slots out (§5.7 "QSA
+    // layer (4)").
     let append_tgs = 2 * (geom.qsa_kv_half() / 32) + geom.qsa_q_total().div_ceil(32);
     let cmd = IndirectCommand::with_arg_offset(
         "qkv_rope_append",
         vec![
-            qb.q.clone(),
-            qb.k.clone(),
-            qb.v.clone(),
+            qb.wq.clone(),
+            qb.wk.clone(),
+            qb.wv.clone(),
+            stream.clone(),
+            qb.norm_attn.clone(),
             qb.q_rope.clone(),
             qb.k_q8.clone(),
             qb.k_scales.clone(),
@@ -1653,11 +1520,10 @@ fn qsa_block(
     sort_barrier: bool,
 ) -> Vec<IndirectCommand> {
     let mut block = qsa_attention_commands(geom, qb, stream, embed_out);
-    block.extend(router_prelude(
+    block.extend(fused_router_command(
         geom,
         qb.x,
         qb.norm_moe,
-        qb.normed,
         qb.router_w,
         qb.router_logits,
     ));
@@ -1665,18 +1531,22 @@ fn qsa_block(
     block
 }
 
-/// One layer's §5.3 expert-major block: `route_select_sort` over the
-/// staged per-layer routing selections (params window = Frame offset 4)
-/// → the selected experts' `moe_gate_up_silu` (per slot, into the
-/// shared intermediate) → the weighted `moe_down` (fixed expert order)
-/// → the residual add into the stream. The sort opens a new segment
-/// behind the layer's router projection when `sort_barrier` (the stack
-/// graph); the layer-0 graph encodes it as `CB_B`'s first command,
-/// gated by `E` (§6.3), with no predecessor in its own list.
+/// One layer's §5.3 expert-major block (Days 27–28 fusion):
+/// `route_select_sort` over the staged per-layer routing selections
+/// (params window = Frame offset 4) → the fused `moe_gate_up_silu` — one
+/// §5.1 maximum-grid dispatch covering all `top_k` staged slots ("the TG
+/// streams that expert's tiles once"; the slot's gathered gate/up tiles
+/// ride one arena each, thread `i` owns slot `i / inter`'s element `i %
+/// inter`) → the weighted `moe_down_residual` writing the next residual
+/// stream directly (§5.3 "`x_next = residual + Σ partials` … in fixed
+/// expert order (no float atomics, deterministic)"). The sort opens a
+/// new segment behind the layer's router projection when `sort_barrier`
+/// (the stack graph); the layer-0 graph encodes it as `CB_B`'s first
+/// command, gated by `E` (§6.3), with no predecessor in its own list.
 fn expert_block(geom: &GraphGeom, b: &ExpertBufs<'_>, sort_barrier: bool) -> Vec<IndirectCommand> {
     let d = geom.d_model;
     let nodes = geom.nodes;
-    let mut block = Vec::with_capacity(3 + geom.top_k);
+    let mut block = Vec::with_capacity(3);
     // §5.3 route_select_sort: data at 0, params window = Frame offset 4.
     block.push(IndirectCommand::with_arg_offset(
         "route_select_sort",
@@ -1693,47 +1563,36 @@ fn expert_block(geom: &GraphGeom, b: &ExpertBufs<'_>, sort_barrier: bool) -> Vec
         geom.n_experts + 1,
         sort_barrier,
     ));
-    // Per-slot expert compute: the gathered gate/up matrices bind at 0,
-    // the shared intermediate at slot k's offset (§5.3: the selected
-    // experts stream once; slots are independent).
-    for k in 0..geom.top_k {
-        let mut cmd = IndirectCommand::new(
-            "moe_gate_up_silu",
-            vec![
-                b.gate_stage[k].clone(),
-                b.up_stage[k].clone(),
-                b.normed.clone(),
-                b.inter.clone(),
-            ],
-            moe_params(d, geom.expert_inter, geom.top_k),
-            nodes * geom.expert_inter,
-            32,
-        );
-        cmd.buffer_offsets = vec![0, 0, 0, k * geom.expert_inter * 4];
-        cmd.barrier_before = k == 0;
-        block.push(cmd);
-    }
-    // Weighted expert-major reduction in fixed expert order
-    // (§5.3: no float atomics, deterministic).
+    // The fused per-slot expert compute: gate/up tiles ride the slot-major
+    // arenas; thread `i` owns slot `i / inter`'s intermediate element
+    // `i % inter`, out[i] slot-major (§5.1 predication, the ICB never
+    // re-encodes).
     let mut cmd = IndirectCommand::new(
-        "moe_down",
+        "moe_gate_up_silu",
         vec![
+            b.gate_arena.clone(),
+            b.up_arena.clone(),
+            b.x.clone(),
+            b.norm_moe.clone(),
             b.inter.clone(),
-            b.down_stage.clone(),
-            b.moe_weights.clone(),
-            b.moe_out.clone(),
         ],
         moe_params(d, geom.expert_inter, geom.top_k),
-        nodes * d,
+        nodes * geom.top_k * geom.expert_inter,
         32,
     );
     cmd.barrier_before = true;
     block.push(cmd);
-    // Residual add into the stream: x += moe_out.
+    // Weighted expert-major reduction in fixed expert order, the
+    // §5.3 residual fold riding the epilogue: x += Σ w_e·(down_e·inter_e).
     let mut cmd = IndirectCommand::new(
-        "residual_add",
-        vec![b.x.clone(), b.moe_out.clone()],
-        vec_params(d),
+        "moe_down_residual",
+        vec![
+            b.inter.clone(),
+            b.down_stage.clone(),
+            b.moe_weights.clone(),
+            b.x.clone(),
+        ],
+        moe_params(d, geom.expert_inter, geom.top_k),
         nodes * d,
         32,
     );
@@ -1897,6 +1756,45 @@ pub fn build_decode_stack_graph(
     // `CB_B` — see [`head_tail_commands`].
     cb_b.extend(head_tail_commands(b, g));
     (cb_a, cb_b)
+}
+
+/// The §5.7 per-iteration dispatch inventory of the built decode-stack
+/// lists (the Days 27–28 fusion's measurable): the `CB_A`/`CB_B` command
+/// counts and the per-kernel histogram. The inter-dispatch gap is the
+/// per-dispatch cost §5.1 prices ("inter-dispatch gap ≈2–4 µs"), so the
+/// inventory is the iteration-time lever the fusion pulls — the
+/// `dispatch_fusion` bench turns it into the row's ≥3 % gain gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchInventory {
+    /// `CB_A` commands (the embed + layers 0..[`StackGeom::cb_a_layers`]).
+    pub cb_a: usize,
+    /// `CB_B` commands (the engram prologue + layers `cb_a_layers()..N`
+    /// + the §5.6 head tail).
+    pub cb_b: usize,
+    /// Kernel-name histogram over both lists.
+    pub by_kernel: BTreeMap<String, usize>,
+}
+
+impl DispatchInventory {
+    /// The per-iteration dispatch total (the §5.7 "Total" row).
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.cb_a + self.cb_b
+    }
+}
+
+/// Count the built decode-stack lists' dispatch inventory (§5.7).
+#[must_use]
+pub fn dispatch_inventory(cb_a: &[IndirectCommand], cb_b: &[IndirectCommand]) -> DispatchInventory {
+    let mut by_kernel = BTreeMap::new();
+    for cmd in cb_a.iter().chain(cb_b.iter()) {
+        *by_kernel.entry(cmd.kernel.clone()).or_insert(0) += 1;
+    }
+    DispatchInventory {
+        cb_a: cb_a.len(),
+        cb_b: cb_b.len(),
+        by_kernel,
+    }
 }
 
 /// The §5.6 head tail (Days 21–23) every decode-stack `CB_B` closes
@@ -2510,14 +2408,11 @@ fn verify_gdn_block_outputs(
         &rt.read_f32s(&bufs.gdn_out, geom.v_total()),
         &oracle.gdn_out,
     )?;
-    check("out-projection", &rt.read_f32s(&bufs.proj, d), &oracle.proj)?;
-    // The router input and logits over the true post-attention hidden
-    // (the GEMV reassociation tolerance the router checks use).
-    check(
-        "router input",
-        &rt.read_f32s(&bufs.normed, d),
-        &oracle.router_input,
-    )?;
+    // The fused out-projection + residual and the fused router's normed
+    // input have no standalone buffers (the Days 27–28 prologue/epilogue
+    // fusion): the router logits over the true post-attention hidden
+    // cover the whole path (the GEMV reassociation tolerance the router
+    // checks use).
     check(
         "router logits",
         &rt.read_f32s(&bufs.router_logits, geom.n_experts),
@@ -2540,12 +2435,6 @@ fn verify_gdn_block_outputs(
             }
         }
     }
-    // The weighted expert-major reduction.
-    check(
-        "moe output",
-        &rt.read_f32s(&bufs.moe_out, d),
-        &oracle.moe_out,
-    )?;
     Ok(())
 }
 
@@ -2595,10 +2484,6 @@ pub fn alloc_stack_buffers(
                 norm_attn: rt.buffer_from_bytes(&to_f32(&lw.norm_attn))?,
                 norm_moe: rt.buffer_from_bytes(&to_f32(&lw.norm_moe))?,
                 router_w: mat(&lw.moe.router)?,
-                normed: zbuf(s.qsa_layer.normed)?,
-                q: zbuf(s.qsa_layer.q)?,
-                k: zbuf(s.qsa_layer.k)?,
-                v: zbuf(s.qsa_layer.v)?,
                 q_rope: zbuf(s.qsa_layer.q_rope)?,
                 attn_out: zbuf(s.qsa_layer.attn_out)?,
                 k_q8: zbuf(s.qsa_layer.k_q8)?,
@@ -2615,15 +2500,10 @@ pub fn alloc_stack_buffers(
                 counts: zbuf(s.qsa_layer.counts)?,
                 summary: zbuf(s.qsa_layer.summary)?,
                 inter: zbuf(s.qsa_layer.inter)?,
-                gate_stage: (0..g.top_k)
-                    .map(|_| zbuf(s.qsa_layer.gate_up_slot))
-                    .collect::<Result<Vec<_>, _>>()?,
-                up_stage: (0..g.top_k)
-                    .map(|_| zbuf(s.qsa_layer.gate_up_slot))
-                    .collect::<Result<Vec<_>, _>>()?,
+                gate_arena: zbuf(s.qsa_layer.gate_arena)?,
+                up_arena: zbuf(s.qsa_layer.gate_arena)?,
                 down_stage: zbuf(s.qsa_layer.down_stage)?,
                 moe_weights: zbuf(s.qsa_layer.moe_weights)?,
-                moe_out: zbuf(s.qsa_layer.moe_out)?,
             });
             continue;
         }
@@ -2646,7 +2526,6 @@ pub fn alloc_stack_buffers(
             norm_attn: rt.buffer_from_bytes(&to_f32(&lw.norm_attn))?,
             norm_moe: rt.buffer_from_bytes(&to_f32(&lw.norm_moe))?,
             router_w: mat(&lw.moe.router)?,
-            normed: zbuf(s.gdn_layer.normed)?,
             q: zbuf(s.gdn_layer.q)?,
             k: zbuf(s.gdn_layer.k)?,
             v: zbuf(s.gdn_layer.v)?,
@@ -2654,22 +2533,16 @@ pub fn alloc_stack_buffers(
             alpha: zbuf(s.gdn_layer.alpha)?,
             state: zbuf(s.gdn_layer.state)?,
             gdn_out: zbuf(s.gdn_layer.gdn_out)?,
-            proj: zbuf(s.gdn_layer.proj)?,
             router_logits: zbuf(s.gdn_layer.router_logits)?,
             sel: zbuf(s.gdn_layer.sel)?,
             rows: zbuf(s.gdn_layer.rows)?,
             counts: zbuf(s.gdn_layer.counts)?,
             summary: zbuf(s.gdn_layer.summary)?,
             inter: zbuf(s.gdn_layer.inter)?,
-            gate_stage: (0..g.top_k)
-                .map(|_| zbuf(s.gdn_layer.gate_up_slot))
-                .collect::<Result<Vec<_>, _>>()?,
-            up_stage: (0..g.top_k)
-                .map(|_| zbuf(s.gdn_layer.gate_up_slot))
-                .collect::<Result<Vec<_>, _>>()?,
+            gate_arena: zbuf(s.gdn_layer.gate_arena)?,
+            up_arena: zbuf(s.gdn_layer.gate_arena)?,
             down_stage: zbuf(s.gdn_layer.down_stage)?,
             moe_weights: zbuf(s.gdn_layer.moe_weights)?,
-            moe_out: zbuf(s.gdn_layer.moe_out)?,
         });
     }
     Ok(StackBuffers {
@@ -2840,7 +2713,10 @@ pub fn stage_stack_iteration(
         // in router-rank order; unselected slots stay zero with weight 0
         // (their contribution is exactly 0 in the fixed-order reduce).
         let moe = &weights.layers[l].moe;
-        let mut down_bytes = vec![0u8; g.top_k * g.d_model * g.expert_inter * 4];
+        let slot_bytes = g.d_model * g.expert_inter * 4;
+        let mut down_bytes = vec![0u8; g.top_k * slot_bytes];
+        let mut gate_bytes = vec![0u8; g.top_k * slot_bytes];
+        let mut up_bytes = vec![0u8; g.top_k * slot_bytes];
         let mut weight_bytes = Vec::with_capacity(g.top_k * 4);
         for k in 0..g.top_k {
             let picked = layer_selections.get(k).and_then(|&(expert, weight)| {
@@ -2851,16 +2727,14 @@ pub fn stage_stack_iteration(
             });
             match picked {
                 Some((e, weight)) => {
-                    rt.write_buffer_bytes(
-                        &expert_gate_buf(bufs, geom, l, k),
-                        &f32_bytes(&moe.gate[e].data),
-                    );
-                    rt.write_buffer_bytes(
-                        &expert_up_buf(bufs, geom, l, k),
-                        &f32_bytes(&moe.up[e].data),
-                    );
-                    let off = k * g.d_model * g.expert_inter * 4;
-                    down_bytes[off..off + g.d_model * g.expert_inter * 4]
+                    // §5.3 expert-major gather: the slot's tiles ride the
+                    // slot-major gate/up arenas the fused
+                    // `moe_gate_up_silu` dispatch reads (offset `k · slot`).
+                    let off = k * slot_bytes;
+                    gate_bytes[off..off + slot_bytes]
+                        .copy_from_slice(&f32_bytes(&moe.gate[e].data));
+                    up_bytes[off..off + slot_bytes].copy_from_slice(&f32_bytes(&moe.up[e].data));
+                    down_bytes[off..off + slot_bytes]
                         .copy_from_slice(&f32_bytes(&moe.down[e].data));
                     weight_bytes.extend_from_slice(&weight.to_le_bytes());
                 }
@@ -2871,6 +2745,8 @@ pub fn stage_stack_iteration(
             let lw = &bufs.qsa_layers[qsa_ordinal];
             qsa_ordinal += 1;
             rt.write_buffer_bytes(&lw.sel, &sel_bytes);
+            rt.write_buffer_bytes(&lw.gate_arena, &gate_bytes);
+            rt.write_buffer_bytes(&lw.up_arena, &up_bytes);
             rt.write_buffer_bytes(&lw.down_stage, &down_bytes);
             rt.write_buffer_bytes(&lw.moe_weights, &weight_bytes);
             stage_qsa_kv(rt, lw, g, &kv.layers[qsa_ordinal - 1])?;
@@ -2883,6 +2759,8 @@ pub fn stage_stack_iteration(
             // the buffer in place and the verifier reads the post-state
             // back.
             rt.write_buffer_bytes(&lw.state, &f32_bytes(&pre_states[gdn_ordinal - 1]));
+            rt.write_buffer_bytes(&lw.gate_arena, &gate_bytes);
+            rt.write_buffer_bytes(&lw.up_arena, &up_bytes);
             rt.write_buffer_bytes(&lw.down_stage, &down_bytes);
             rt.write_buffer_bytes(&lw.moe_weights, &weight_bytes);
         }
@@ -2902,41 +2780,6 @@ fn config_gdn_layers(geom: &StackGeom) -> usize {
 #[cfg(target_os = "macos")]
 fn config_qsa_layers(geom: &StackGeom) -> usize {
     (0..geom.n_layers).filter(|&l| geom.is_qsa_layer(l)).count()
-}
-
-/// The gathered gate staging buffer of expert slot `k` on model layer
-/// `l` (GDN and QSA bags carry the same expert-stage fields).
-#[cfg(target_os = "macos")]
-fn expert_gate_buf<'a>(
-    bufs: &'a StackBuffers,
-    geom: &StackGeom,
-    l: usize,
-    k: usize,
-) -> &'a crate::GpuBuffer {
-    if geom.is_qsa_layer(l) {
-        let ordinal = (0..l).filter(|&i| geom.is_qsa_layer(i)).count();
-        &bufs.qsa_layers[ordinal].gate_stage[k]
-    } else {
-        let ordinal = (0..l).filter(|&i| !geom.is_qsa_layer(i)).count();
-        &bufs.gdn_layers[ordinal].gate_stage[k]
-    }
-}
-
-/// The gathered up staging buffer of expert slot `k` on model layer `l`.
-#[cfg(target_os = "macos")]
-fn expert_up_buf<'a>(
-    bufs: &'a StackBuffers,
-    geom: &StackGeom,
-    l: usize,
-    k: usize,
-) -> &'a crate::GpuBuffer {
-    if geom.is_qsa_layer(l) {
-        let ordinal = (0..l).filter(|&i| geom.is_qsa_layer(i)).count();
-        &bufs.qsa_layers[ordinal].up_stage[k]
-    } else {
-        let ordinal = (0..l).filter(|&i| !geom.is_qsa_layer(i)).count();
-        &bufs.gdn_layers[ordinal].up_stage[k]
-    }
 }
 
 /// Stage one QSA layer's committed KV view into the GPU buffers (§6.2):
@@ -3143,7 +2986,6 @@ pub fn verify_stack_outputs(
 #[cfg(target_os = "macos")]
 struct ExpertVerify<'a> {
     inter: &'a crate::GpuBuffer,
-    moe_out: &'a crate::GpuBuffer,
     sel: &'a crate::GpuBuffer,
     rows: &'a crate::GpuBuffer,
     counts: &'a crate::GpuBuffer,
@@ -3155,7 +2997,6 @@ impl StackLayerBuffers {
     fn expert_verify(&self) -> ExpertVerify<'_> {
         ExpertVerify {
             inter: &self.inter,
-            moe_out: &self.moe_out,
             sel: &self.sel,
             rows: &self.rows,
             counts: &self.counts,
@@ -3169,7 +3010,6 @@ impl QsaLayerBuffers {
     fn expert_verify(&self) -> ExpertVerify<'_> {
         ExpertVerify {
             inter: &self.inter,
-            moe_out: &self.moe_out,
             sel: &self.sel,
             rows: &self.rows,
             counts: &self.counts,
@@ -3192,6 +3032,7 @@ impl QsaLayerBuffers {
 fn verify_stack_layer_outputs(
     rt: &crate::device::MetalRuntime,
     lb: &StackLayerBuffers,
+    x: &crate::GpuBuffer,
     g: &GraphGeom,
     ol: &crate::cpu_ref::StackLayerOracle,
     l: usize,
@@ -3258,29 +3099,19 @@ fn verify_stack_layer_outputs(
         &ol.gdn_out,
         1e-3,
     )?;
-    check(
-        &name("out-projection"),
-        &rt.read_f32s(&lb.proj, d),
-        &ol.proj,
-        1e-3,
-    )?;
-    // The router input and logits over the true post-attention hidden
-    // (the GEMV reassociation tolerance the router checks use).
-    check(
-        &name("router input"),
-        &rt.read_f32s(&lb.normed, d),
-        &ol.router_input,
-        1e-3,
-    )?;
+    // The fused out-projection + residual and the fused router's normed
+    // input have no standalone buffers (the Days 27–28 fusion): the
+    // router logits over the true post-attention hidden cover the whole
+    // attention + residual path.
     check(
         &name("router logits"),
         &rt.read_f32s(&lb.router_logits, g.n_experts),
         &ol.router_logits,
         1e-2,
     )?;
-    // Per-slot expert compute (§5.3), the weighted reduction, and the
-    // §5.3 expert-major sort.
-    verify_stack_expert_outputs(rt, &lb.expert_verify(), g, &ol.gate_up, &ol.moe_out, l)
+    // Per-slot expert compute (§5.3), the weighted reduction folded into
+    // the residual stream, and the §5.3 expert-major sort.
+    verify_stack_expert_outputs(rt, &lb.expert_verify(), x, g, &ol.gate_up, &ol.post_moe, l)
 }
 
 /// Verify one stack QSA layer's stage outputs (§6 `CB_A` → `CB_B`
@@ -3303,6 +3134,7 @@ fn verify_stack_layer_outputs(
 fn verify_stack_qsa_outputs(
     rt: &crate::device::MetalRuntime,
     lb: &QsaLayerBuffers,
+    x: &crate::GpuBuffer,
     g: &GraphGeom,
     ol: &crate::cpu_ref::QsaLayerOracle,
     l: usize,
@@ -3393,21 +3225,18 @@ fn verify_stack_qsa_outputs(
         &ol.attn_out,
         1e-3,
     )?;
-    check(
-        &name("router input"),
-        &rt.read_f32s(&lb.normed, d),
-        &ol.router_input,
-        1e-3,
-    )?;
+    // The fused router's normed input has no standalone buffer (the
+    // Days 27–28 fusion): the router logits over the true post-attention
+    // hidden cover the whole attention + residual path.
     check(
         &name("router logits"),
         &rt.read_f32s(&lb.router_logits, g.n_experts),
         &ol.router_logits,
         1e-2,
     )?;
-    // Per-slot expert compute (§5.3), the weighted reduction, and the
-    // §5.3 expert-major sort.
-    verify_stack_expert_outputs(rt, &lb.expert_verify(), g, &ol.gate_up, &ol.moe_out, l)
+    // Per-slot expert compute (§5.3), the weighted reduction folded into
+    // the residual stream, and the §5.3 expert-major sort.
+    verify_stack_expert_outputs(rt, &lb.expert_verify(), x, g, &ol.gate_up, &ol.post_moe, l)
 }
 
 /// Verify one stack layer's §5.3 expert half: the per-slot
@@ -3423,9 +3252,10 @@ fn verify_stack_qsa_outputs(
 fn verify_stack_expert_outputs(
     rt: &crate::device::MetalRuntime,
     evb: &ExpertVerify<'_>,
+    x: &crate::GpuBuffer,
     g: &GraphGeom,
     gate_up: &[Vec<f32>],
-    moe_out: &[f32],
+    post_moe: &[f32],
     l: usize,
 ) -> Result<u32, String> {
     let d = g.d_model;
@@ -3463,11 +3293,13 @@ fn verify_stack_expert_outputs(
             }
         }
     }
-    // The weighted expert-major reduction.
+    // The weighted expert-major reduction folded into the residual
+    // stream (§5.3: x_next = residual + Σ partials — the fused
+    // `moe_down_residual` writes it; no standalone moe_out buffer).
     check(
-        &name("moe output"),
-        &rt.read_f32s(evb.moe_out, d),
-        moe_out,
+        &name("post-moe residual stream"),
+        &rt.read_f32s(x, d),
+        post_moe,
         1e-3,
     )?;
     // The §5.3 expert-major sort vs the CPU oracle over the staged
