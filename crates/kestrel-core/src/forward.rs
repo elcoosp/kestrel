@@ -553,6 +553,58 @@ impl ForwardState {
         state
     }
 
+    /// Fallible [`ForwardState::resume`]: validates the capture's
+    /// geometry against `config` and returns
+    /// [`ForwardError::ShapeMismatch`] instead of panicking. The path
+    /// foreign (corrupt or third-party `.kpfx`) snapshot restore blocks
+    /// take — the daemon must reject them with an error frame, never
+    /// abort. A capture that passes validation resumes through the
+    /// identical (assert-guarded) [`ForwardState::resume`] path.
+    ///
+    /// # Errors
+    /// [`ForwardError::ShapeMismatch`] on any GDN slice length, page
+    /// byte count, or table/page-count disagreement.
+    pub fn try_resume(
+        config: &ModelConfig,
+        capture: &ForwardCapture,
+    ) -> Result<Self, ForwardError> {
+        let probe = Self::new(config);
+        if capture.gdn_states.len() != probe.gdn_states.len() {
+            return Err(ForwardError::ShapeMismatch {
+                what: "capture GDN layer count".to_string(),
+                expected: probe.gdn_states.len(),
+                actual: capture.gdn_states.len(),
+            });
+        }
+        for (i, (dst, src)) in probe.gdn_states.iter().zip(&capture.gdn_states).enumerate() {
+            if dst.len() != src.len() {
+                return Err(ForwardError::ShapeMismatch {
+                    what: format!("capture GDN slice {i} length"),
+                    expected: dst.len(),
+                    actual: src.len(),
+                });
+            }
+        }
+        if capture.table.len() != capture.kv_pages.len() {
+            return Err(ForwardError::ShapeMismatch {
+                what: "capture block table length".to_string(),
+                expected: capture.kv_pages.len(),
+                actual: capture.table.len(),
+            });
+        }
+        for (i, page) in capture.kv_pages.iter().enumerate() {
+            probe
+                .kv
+                .validate_page_bytes(page)
+                .map_err(|(expected, actual)| ForwardError::ShapeMismatch {
+                    what: format!("capture KV page {i} byte count"),
+                    expected,
+                    actual,
+                })?;
+        }
+        Ok(Self::resume(config, capture))
+    }
+
     /// GDN-layer ordinal of model layer `l` (count of GDN layers below
     /// it).
     fn gdn_ordinal(&self, l: usize) -> usize {
