@@ -5,7 +5,7 @@ A Rust inference-engine workspace for Apple Silicon (see
 
 ## Status
 
-**All subsystems implemented and tested (277 tests)** against
+**All subsystems implemented and tested (290 tests)** against
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), with honestly documented
 scope limits instead of silent stubs:
 
@@ -45,6 +45,28 @@ scope limits instead of silent stubs:
   hybrid mirror surfaced: the forward's QSA attention now softmaxes
   per head (§5.5 flash-decode semantics) instead of jointly across
   heads. The committed tokens stay CPU-forward-exact either way.
+- The §12 Days 9–12 row's remaining noun — **measure ρ and α-proxy on
+  recorded agent traces** — lands end-to-end: a session's per-layer
+  routing trace plus its token stream and per-token span kinds record
+  into a real `.ktrc` artifact (`kestrel-core::trace::RecordedTrace`,
+  the `.kpfx` header conventions — magic, version, `sha256` payload
+  trailer; corrupt files are rejected, f32 weights round-trip
+  bit-exact), and the α-proxy measurement replays the trace through
+  the §7.2 standard-mode n-gram index (`trace::NgramTable` — the
+  daemon session index's insert order and token-verified draft
+  semantics, pinned per-position against the `cpu_ref` oracle by the
+  kestreld `row3_alpha_proxy` test) scoring every draft against the
+  recorded continuation: the §7.4 per-source α EMA split by
+  grammar-span vs. free-text (the `α_ngram` the controller and the
+  §7.2.1 arm gate consume), the mean accepted depth (the §11.2 `E` the
+  gain formula prices), and the §7.2.1 unique-4-gram exact-copy rate
+  with the longest verbatim span; `measure_recorded_trace` returns ρ +
+  α + the D12 `W_max` decision in one report. The `row3_alpha_proxy`
+  core tests pin the artifact round-trip, the corrupt-file errors, and
+  the α endpoints (verbatim re-emission → α = 1 and the copy gate
+  arms; unrepeatable tokens → α = 0); the `alpha_proxy` bench prices
+  the offline measurement at the plan's 2²²-slot geometry over a 10k
+  -token §12-protocol session.
 - `kestrel-convert` completes SafeTensors + `.q4m4`; ONNX/TensorFlow inputs
   return `Err(UnsupportedFormat)`.
 - Grammar masking covers token-level DFAs, literal sequences, and a
@@ -64,9 +86,14 @@ scope limits instead of silent stubs:
   `engram_stage` region) and the §6.3 `engram_fuse` CB_B prologue in the
   two-CB loop, bitwise pinned against the CPU oracle. The row's exit
   gates are pinned by benches: ring publish p99 ≈0.06 µs (gate <50 µs),
-  engram gather p99 ≈15 µs (gate <300 µs); the 10 h soak stays an
-  operational run on Apple hardware (`kestrel-bench` RSS/TTFT harnesses
-  report the quantities).
+  engram gather p99 ≈15 µs (gate <300 µs); the 10 h soak's measurement
+  half is now mechanical — `kestrel-bench::soak` samples the live
+  memory quantities (`/proc/self/status` `VmRSS`/`VmSwap` on Linux,
+  `ru_maxrss` elsewhere) and evaluates the row's exit gate (0
+  swapouts, RSS ≤ 28 GiB) over the whole run, and `kestreld`'s `soak`
+  example is the runnable overnight harness (`KESTREL_SOAK_SECS`,
+  default the plan's 36000 s; a gate failure exits nonzero) — the
+  10-hour run itself stays an operational run on Apple hardware.
 - The §12 Days 17–20 row's **slice 1 — the §7.2 source-1 n-gram draft
   index** lands end-to-end: the open-addressed 2²²-slot × 8 B table
   (FNV-1 3-gram/2-gram keys → history position, entries never
@@ -363,12 +390,12 @@ scope limits instead of silent stubs:
 | `kestrel-shm` | POSIX SHM (one 28 MiB mapping, 6 regions), SPSC rings, 128-byte UDS frames + handshake, `SCM_RIGHTS` fd passing, n-gram/tier-1 indexes | Implemented |
 | `kestrel-grammar` | Byte-level DFA + token-level DFA/mask rows (single-continuation `forced_token`/`mask_choice`), literal + regex-subset compilers, the §9 128-row mask-row LRU | Implemented |
 | `kestrel-tokenizer` | Lexical tokenizer + BPE (`vocab.json`/`merges.txt` loader, u32 ids) | Implemented |
-| `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v3 persistence (page-copy restore block + the §8.5 n-gram index fragment), dense+sparse rollback, the §7.3 draft-tree + §7.5 tree-verify walk (token-exact vs sequential decode), the §7.3 linear exact-copy chain builder + §7.4 per-source α EMA (`SourceAlpha`), the §7.4 cost-aware window controller (`pick_window`: the `(mode, W_cap, d_mtp)` gain argmax over the `Tree W≤8`/`ExactCopy W=16` ICB variants, §7.1 union model + §11.2 E + §11 roofline guard, §0.3/§11 constants as `TrafficModel`), the §7.2 source-2 MTP chain (`ModelWeights.mtp` head + `MtpStepper`/`mtp_chain`: the sequential `d ∈ {0..3}` passes through the shared masked `lm_head`), the §7.3 node source tags + `attach_chain` (shared-prefix dedupe), the §7.4 cost-aware node pruning (`NodeAcceptance` per-path acceptance history + `leaf_admitted` marginal-union leaf admission, the frontier preference) | Implemented |
+| `kestrel-core` | `ModelConfig`, full hybrid forward (chunked GDN prefill §10.1, sparse QSA attention §5.5, top-k MoE with routing traces), cost-aware controller inputs (expert-major `route_select_sort` §5.3, trace ρ measurement, D12 `W_max` decision), the §12 Days 9–12 recorded-trace artifact + α-proxy (`trace::RecordedTrace` `.ktrc` record/read + `trace::NgramTable` §7.2 replay, `measure_alpha_proxy`/`measure_recorded_trace`: per-span-kind α EMAs, mean accepted depth, §7.2.1 unique-4-gram copy rate, the ρ+α+D12 report), GDN delta-rule CPU reference, paged KV (Q8A32, CoW fork), snapshot capture/resume (`ForwardCapture`), `.kpfx` v3 persistence (page-copy restore block + the §8.5 n-gram index fragment), dense+sparse rollback, the §7.3 draft-tree + §7.5 tree-verify walk (token-exact vs sequential decode), the §7.3 linear exact-copy chain builder + §7.4 per-source α EMA (`SourceAlpha`), the §7.4 cost-aware window controller (`pick_window`: the `(mode, W_cap, d_mtp)` gain argmax over the `Tree W≤8`/`ExactCopy W=16` ICB variants, §7.1 union model + §11.2 E + §11 roofline guard, §0.3/§11 constants as `TrafficModel`), the §7.2 source-2 MTP chain (`ModelWeights.mtp` head + `MtpStepper`/`mtp_chain`: the sequential `d ∈ {0..3}` passes through the shared masked `lm_head`), the §7.3 node source tags + `attach_chain` (shared-prefix dedupe), the §7.4 cost-aware node pruning (`NodeAcceptance` per-path acceptance history + `leaf_admitted` marginal-union leaf admission, the frontier preference) | Implemented |
 | `kestrel-sdk` | Client API (open/append/generate/grammar/pin/fork/rewind/checkpoint) + C ABI | Implemented |
 | `kestrel-metal` | Real objc2-Metal backend: embedded shaders (§5.7 `embed`, §5.4 `gdn_recurrence`, §5.5 `qkv_rope_append`/`qsa_block_select`/`qsa_select_pages`/`flash_decode_sparse`/`fd_reduce_oproj`, §5.3 `route_select_sort` + expert compute, plane-split T8×256 `gemv_q4a64`), no-copy `.q4m4` section buffers + residency set (`load_q4m4`), ICBs executed via `executeCommandsInBuffer`, the §6 two-CB lifecycle with the decode-stack graph (`graph`: static ICB segments barriered at §5.1 dependencies, argument-buffer Frame windows incl. the QSA window at offset 48 and the §7.2 n-gram window at offset 56, `MTLSharedEvent` wait/signal) covering the full **hybrid** layer stack + §5.6 head + the §7.2 n-gram tail (`ngram_insert`/`ngram_draft`) + the §7.2 source-2 MTP tail (`mtp_norm`/`mtp_gemv`/`mtp_fuse_add`/`mtp_head_rows`, per-pass predicated by the Frame's MTP window at offset 64), the §5.6/§9 head tail (`lm_head_full`/`lm_head_masked` predicated by the Frame's head window at offset 80, `sample_mask`, `sample_argmax_part`/`sample_argmax_final` — the Days 21–23 masked head + fused sampler), the Days 27–28 fused per-layer kernels (`gdn_inproj`, the slot-fused `moe_gate_up_silu` over gate/up arenas, `moe_down_residual`, the projected `qkv_rope_append`, the norm-folded `router_logits`), CPU references incl. the layer-0, GDN-stack and hybrid-stack forward mirrors, the §9 row-mask/argmax oracles (`apply_mask_row_cpu`, `sample_argmax_cpu`), the n-gram oracle (`ngram_insert_cpu`/`ngram_bulk_insert_cpu`/`ngram_draft_cpu`, §7.2 semantics, 2/3/4-gram keys, token-verified matches), the §7.2.1 `exact_copy_cpu` long-span matcher, the §7.2 source-2 `mtp_tail_cpu` oracle (bitwise the core chain's unmasked stages) + the `mtp_tail_commands` builder + `verify_mtp_tail`, the §6.3 `engram_fuse` CB_B prologue (staged rows bitwise the oracle) | Implemented |
 | `kestrel-convert` | `.q4m4` container, Q4A64/Q4A32/Q8A32/Q3A64/Q6A256 quantizers (§4.2 plane nibble order), f64-bit-exact dequant, SafeTensors load/save, precision solver, `mmap` no-copy loader (`loader::Q4m4Mapping`) with §4.3 Engram-tier mechanics: `F_RDADVISE`/`MADV_WILLNEED` row prefetch, per-row Q6A256 dequant, `mincore` sampling + `MADV_DONTNEED` hot-set eviction | Implemented (ONNX/TensorFlow → `UnsupportedFormat`) |
 | `kestreld` | Serving daemon: control-socket dispatch, T1/T4/T5 worker threads (T4 polls the §3.1 governor every 5 s), real hybrid forward generation, §6 two-CB decode loop per committed token driving the full hybrid decode stack (GDN + §5.5 QSA blocks) + head + the §6.3 `engram_fuse` prologue + the §7.2 n-gram tail inside the static ICBs (macOS; fail-open to CPU elsewhere or on any GPU failure), §6.2 Engram gather into the `engram_stage` region, per-session §7.2 n-gram index (prefill bulk insert, per-commit insert, standard-mode draft query) with the device mirror verified bitwise against the host oracle, §3.1 pressure/thermal governor with context admission and checkpoint-ring trim, §7.3/§7.5 tree-verify bursts per iteration (E2aSlot `accepted_depth`), the §7.2.1 ExactCopy trigger (α-gated, Tier 0/1-span matches) with W=16 linear-chain bursts across consecutive slots, the §7.4 controller pick per verify iteration (`pick_window` over the governor's §3.1 caps + the per-source session α EMAs; the picked `W_cap` binds the tree window and the picked mode arms the chain; per-session `session_window_picks`/`session_last_window_pick`), the §7.2 source-2 MTP chain per iteration (`mtp_draft_chain`: the picked `d_mtp` sequential passes from the accepted position's hidden, masked head rows under a grammar, DFA-stepped per draft; the bootstrap measurement chain at the governor's cap on a session's first verify iteration; per-session `session_alpha_mtp`/`session_mtp_drafts`), the §7.2 source-2 `CB_B` tail on device hosts (the seed iteration's static tail armed at the decision's `d_mtp` mirror via the Frame's MTP window; every armed pass's fused hidden and head logits verified per iteration against the `mtp_tail_cpu` oracle, fail-open), the §7.4 cost-aware node pruning in `tree_build` (per-path acceptance history, frontier preference, `leaf_admitted` leaf admission; per-session `session_pruned_nodes`), the Days 21–23 seam: the §9 forced-token fast path (`next_token` returns a single-continuation state's token without sampling, §7.2 source 3; per-session `session_forced_picks`) + the §7.3 forced pass in `tree_build` (`NodeSource::Forced` continuations grow the window when both draft sources are empty) + the masked head (the active DFA state's mask row staged per iteration into the Frame's head window; the head pair + fused sampler verified per iteration against the §9 oracles, fail-open) | Implemented |
-| `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s CPU + real-Metal GPU GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT) | Implemented |
+| `kestrel-bench` | Timing helpers + harnesses (GEMV GB/s CPU + real-Metal GPU GB/s, GDN tok/s, tokenizer, rollback, RSS, TTFT), the §12 Days 13–16 soak sampler + gate (`soak::SoakRecorder`: live `VmRSS`/`VmSwap` sampling, the 0-swapouts / RSS ≤ 28 GiB evaluation, the run report) | Implemented |
 
 ## Build and test
 
@@ -392,6 +419,7 @@ cargo run --example server_demo -p kestrel-shm   # terminal 1
 cargo run --example client_demo -p kestrel-shm   # terminal 2
 cargo run -p kestrel-core --example row2_forward_gate   # Days 4–8 gate quantities
 cargo run -p kestrel-core --example row3_rho            # Days 9–12 ρ + D12 decision
+cargo run -p kestrel-core --example row3_alpha_proxy    # Days 9–12: .ktrc record/read → ρ + α-proxy → the D12 decision
 cargo run -p kestreld --example daemon_forward          # Days 9–12 slice 1: daemon ↔ real forward
 cargo run -p kestreld --example two_cb_loop             # Days 9–12 remaining slice: §6 hybrid decode stack (GDN + QSA layers + head) per token
 cargo run -p kestreld --example engram_tier             # Days 13–16: F_RDADVISE gather → engram_stage region → governor
@@ -407,6 +435,7 @@ cargo run -p kestrel-core --example qsa_eval        # Days 27–28 slice 1: §5.
 cargo run -p kestrel-convert --example turbo_profile # Days 27–28 slice 2: §3.1 profiles → §4.5 ranked turbo → bit2 container
 cargo run -p kestrel-core --example gdn_f16_drift   # Days 27–28 slice 3: §8.3 f16 state store → the drift quantities
 cargo run -p kestreld --example dispatch_fusion    # Days 27–28 slice 4: the fused dispatch inventory → the §5.1 gap-model ≥3 % gate
+KESTREL_SOAK_SECS=30 cargo run -p kestreld --example soak  # Days 13–16: the soak harness → the §12 0-swapouts / RSS ≤ 28 GiB gate
 ```
 
 ## Layout notes
