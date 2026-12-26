@@ -35,6 +35,19 @@ pub struct ModelConfig {
     pub max_context: usize,
     /// Tokens per KV page (§3: 64-token pages).
     pub page_tokens: usize,
+    /// §5.5 dense-attention A/B flag (R7): when `true`, QSA layers
+    /// attend every committed page instead of the §5.5 top-8 block
+    /// select. Sparse stays the default — the flag ships default-on
+    /// only if the §12 Days 27–28 eval's quality gate passes with ≥3 %
+    /// gain, so the eval bench (`qsa_eval`) is its measurement.
+    pub dense_attention: bool,
+    /// §8.3 `gdn_state=f16` flag: when `true`, the committed GDN state
+    /// store rounds through f16 halves (compute accumulates f32; the
+    /// recurrence is untouched). Halves the state block the §8.5
+    /// snapshots persist and the ping-pong store holds (the plan's
+    /// −0.063 GB, ≈3 %); ships off by default, gated on the Days 27–28
+    /// long-context drift evaluation.
+    pub gdn_state_f16: bool,
 }
 
 /// Errors from [`ModelConfig::from_json_str`] / validation.
@@ -87,6 +100,8 @@ impl Default for ModelConfig {
             mtp_kmax: 3,
             max_context: 131_072,
             page_tokens: 64,
+            dense_attention: false,
+            gdn_state_f16: false,
         }
     }
 }
@@ -118,6 +133,8 @@ impl ModelConfig {
             mtp_kmax: 1,
             max_context: 4096,
             page_tokens: 64,
+            dense_attention: false,
+            gdn_state_f16: false,
         }
     }
 
@@ -224,6 +241,11 @@ impl ModelConfig {
         h.update(self.mtp_kmax.to_le_bytes());
         h.update(self.max_context.to_le_bytes());
         h.update(self.page_tokens.to_le_bytes());
+        // The attention mode changes which KV pages inform the outputs,
+        // so a snapshot captured under one mode must not restore under
+        // the other (§4.1 "invalidates snapshots on mismatch").
+        h.update([u8::from(self.dense_attention)]);
+        h.update([u8::from(self.gdn_state_f16)]);
         h.finalize().into()
     }
 
@@ -258,6 +280,8 @@ impl ModelConfig {
         put64(152, self.expert_inter as u64);
         put64(160, self.max_context as u64);
         put64(168, self.page_tokens as u64);
+        b[176] = u8::from(self.dense_attention);
+        b[177] = u8::from(self.gdn_state_f16);
         b
     }
 
@@ -299,6 +323,8 @@ impl ModelConfig {
             expert_inter: get(152),
             max_context: get(160),
             page_tokens: get(168),
+            dense_attention: b[176] != 0,
+            gdn_state_f16: b[177] != 0,
         }
     }
 }
