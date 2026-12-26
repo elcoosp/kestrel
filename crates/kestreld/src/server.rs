@@ -51,9 +51,9 @@ use crate::governor::{Governor, GovernorLimits, PressureLevel, SharedGovernor};
 use kestrel_core::{
     Decision, DraftTree, EXACT_COPY_W, ForwardCapture, ForwardState, LoadedSnapshot, ModelConfig,
     ModelWeights, MtpStepper, NodeAcceptance, NodeSource, PageId, PruneInputs, RestoreCapture,
-    RoutingTraceRecorder, Snapshot, SnapshotId, SourceAlpha, TREE_W_MAX, Tier, TrafficModel,
-    TreeVerifier, WindowInputs, WindowMode, WindowPick, exact_copy_chain, leaf_admitted,
-    load_snapshot, pick_window, save_snapshot, save_snapshot_v3, snapshot_key,
+    RoutingEvent, RoutingTraceRecorder, Snapshot, SnapshotId, SourceAlpha, TREE_W_MAX, Tier,
+    TrafficModel, TreeVerifier, WindowInputs, WindowMode, WindowPick, exact_copy_chain,
+    leaf_admitted, load_snapshot, pick_window, save_snapshot, save_snapshot_v3, snapshot_key,
 };
 use kestrel_grammar::{MaskCache, TokenDfa};
 use kestrel_metal::EventSignal;
@@ -1267,6 +1267,15 @@ impl Daemon {
     #[must_use]
     pub fn routing_events(&self, sid: u64) -> Option<usize> {
         self.sessions.get(&sid).map(|s| s.trace.len())
+    }
+
+    /// The per-layer routing events `sid`'s forward recorded — the
+    /// trace the §12 Days 29–30 protocol's "observed ρ and m(W)"
+    /// measurement replays through `measure_trace`. `None` for an
+    /// unknown session.
+    #[must_use]
+    pub fn session_routing_trace(&self, sid: u64) -> Option<&[RoutingEvent]> {
+        self.sessions.get(&sid).map(|s| s.trace.events())
     }
 
     /// Two-CB iterations committed for `sid` whose unique-expert count
