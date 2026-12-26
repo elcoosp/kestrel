@@ -29,3 +29,7 @@ harness = false
 [[bench]]
 name = "ngram_draft"
 harness = false
+
+[[bench]]
+name = "dispatch_fusion"
+harness = false
