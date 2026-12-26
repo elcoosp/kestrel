@@ -11,6 +11,13 @@ kestrel-core.workspace = true
 kestrel-grammar.workspace = true
 kestrel-convert.workspace = true
 kestrel-metal.workspace = true
+# The §12 Days 29–30 final-bench runner drives the protocol through
+# the real serving path: the SDK client over the frame protocol and
+# the bench crate's report/gate types. (These were dev-dependencies
+# for the e2e suites; the `final_bench` runner module needs them at
+# lib scope.)
+kestrel-sdk.workspace = true
+kestrel-bench.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
@@ -57,6 +64,10 @@ harness = false
 
 [[bench]]
 name = "snapshot_restore"
+harness = false
+
+[[bench]]
+name = "final_bench"
 harness = false
 
 [lints]
