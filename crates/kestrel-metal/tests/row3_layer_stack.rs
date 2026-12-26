@@ -74,42 +74,25 @@ fn row3_layer0_graph_pins_the_plan_split() {
     let bufs = Layer0Buffers::placeholder(&geom);
     let (prologue, _layers) = kestrel_metal::graph::build_layer0_graph(&geom, &bufs);
 
-    // ---- `CB_A`: embed → GDN layer-0 attention block → router (§6.1).
+    // ---- `CB_A`: embed → the fused GDN layer-0 block → router (§6.1).
     let kernels: Vec<&str> = prologue.iter().map(|c| c.kernel.as_str()).collect();
     assert_eq!(
         kernels,
         vec![
-            "embed",          // §5.7 embed (tree nodes) — `CB_A`'s first dispatch
-            "rmsnorm",        // norm_attn over the embed row
-            "dense_gemv",     // wq
-            "dense_gemv",     // wk
-            "dense_gemv",     // wv
-            "dense_gemv",     // w_beta
-            "dense_gemv",     // w_alpha
-            "sigmoid",        // β (in place)
-            "sigmoid",        // α (in place)
-            "gdn_recurrence", // §5.4 delta rule over the staged state
-            "dense_gemv",     // wo out-projection
-            "mtp_block",      // residual: x = embed_out + proj
-            "rmsnorm",        // norm_moe over the post-attention hidden
-            "dense_gemv",     // layer-0 router over the true input
+            "embed",           // §5.7 embed (tree nodes) — `CB_A`'s first dispatch
+            "gdn_inproj",      // §5.4 fused norm + q,k,v,β,α projections + sigmoid (Days 27–28)
+            "gdn_recurrence",  // §5.4 delta rule over the staged state
+            "fd_reduce_oproj", // fused wo out-projection + residual (embed mode for layer 0)
+            "router_logits",   // §5.3 router over the true input, norm fold in the prologue
         ],
         "`CB_A` command chain"
     );
-    // §5.1 barriers: every dependent dispatch starts a new segment; the
-    // five in-projections (and the two sigmoids) are mutually
-    // independent and share one segment.
+    // §5.1 barriers: the embed starts `CB_A`; every chain dispatch opens
+    // its own segment (the fused chain is strictly dependent).
     let barrier: Vec<bool> = prologue.iter().map(|c| c.barrier_before).collect();
     assert_eq!(
         barrier,
-        vec![
-            false, // embed: `CB_A` starts without CPU involvement (§6.1)
-            true, true, true, true, true, true,  // in-projs depend on the norm…
-            true,  // sigmoid β (after the projections)
-            false, // sigmoid α independent of β — same segment
-            true, true, true, // recurrence → wo → residual
-            true, true, // norm_moe → router
-        ],
+        vec![false, true, true, true, true],
         "`CB_A` §5.1 barrier segments"
     );
     // Embed: data buffers bind at 0, the §5.1 argument buffer at the
@@ -119,26 +102,55 @@ fn row3_layer0_graph_pins_the_plan_split() {
         embed.buffer_offsets,
         vec![0, 0, 0, EmbedParams::FRAME_OFFSET]
     );
-    // Static params of the projection GEMVs (rows × d_model).
+    // The fused inproj's five projection segments (§5.1 maximum-grid
+    // predication): GdnInprojParams{d, rows_q, rows_k, rows_v, rows_ba}.
     let (qk_total, v_total, d) = (geom.qk_total(), geom.v_total(), geom.d_model);
-    let expect_mat = |cmd: &kestrel_metal::IndirectCommand, rows: usize, cols: usize| {
-        assert_eq!(le_u32(&cmd.params, 0), u32v(rows), "rows");
-        assert_eq!(le_u32(&cmd.params, 4), u32v(cols), "cols");
-        assert_eq!(cmd.threads, rows, "one thread per output row");
-    };
-    expect_mat(&prologue[2], qk_total, d);
-    expect_mat(&prologue[3], qk_total, d);
-    expect_mat(&prologue[4], v_total, d);
-    expect_mat(&prologue[5], geom.gdn.v_heads, d);
-    expect_mat(&prologue[6], geom.gdn.v_heads, d);
-    expect_mat(&prologue[13], geom.n_experts, d);
-    // RMSNorm / sigmoid / residual carry VecParams{n}.
-    assert_eq!(le_u32(&prologue[1].params, 0), u32v(d));
-    assert_eq!(prologue[1].threads, d);
-    assert_eq!(le_u32(&prologue[7].params, 0), u32v(geom.gdn.v_heads));
-    assert_eq!(le_u32(&prologue[11].params, 0), u32v(d));
+    let inproj = &prologue[1];
+    assert_eq!(
+        inproj.buffers.len(),
+        12,
+        "5 weights + stream + gains + 5 outputs"
+    );
+    for (off, want) in [
+        u32v(d),
+        u32v(qk_total),
+        u32v(qk_total),
+        u32v(v_total),
+        u32v(geom.gdn.v_heads),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(le_u32(&inproj.params, off * 4), *want, "segment {off} rows");
+    }
+    assert_eq!(
+        inproj.threads,
+        2 * qk_total + v_total + 2 * geom.gdn.v_heads,
+        "one thread per projected element"
+    );
+    // The out-projection rides the fused `fd_reduce_oproj` primitive;
+    // layer 0 initializes the stream from the pristine embed row (mode 1).
+    let outproj = &prologue[3];
+    assert_eq!(
+        outproj.buffers.len(),
+        4,
+        "gdn_out + wo + stream + embed row"
+    );
+    assert_eq!(le_u32(&outproj.params, 0), u32v(v_total), "o-proj rows");
+    assert_eq!(le_u32(&outproj.params, 4), u32v(d), "d_model");
+    assert_eq!(le_u32(&outproj.params, 8), u32v(1), "embed mode");
+    assert_eq!(outproj.threads, d);
+    // The fused router's projection geometry (MatParams{n_experts, d}).
+    let router = &prologue[4];
+    assert_eq!(
+        le_u32(&router.params, 0),
+        u32v(geom.n_experts),
+        "router rows"
+    );
+    assert_eq!(le_u32(&router.params, 4), u32v(d), "router cols");
+    assert_eq!(router.threads, geom.n_experts, "one thread per expert");
     // GdnParams{v_heads, qk_heads, head_dim} on the recurrence.
-    let gdn = &prologue[9];
+    let gdn = &prologue[2];
     assert_eq!(le_u32(&gdn.params, 0), u32v(geom.gdn.v_heads));
     assert_eq!(le_u32(&gdn.params, 4), u32v(geom.gdn.qk_heads));
     assert_eq!(le_u32(&gdn.params, 8), u32v(geom.gdn.head_dim));
@@ -157,25 +169,20 @@ fn row3_layer0_cb_b_pins_the_expert_major_block() {
     let (_prologue, layers) = kestrel_metal::graph::build_layer0_graph(&geom, &bufs);
     let d = geom.d_model;
     let layer_kernels: Vec<&str> = layers.iter().map(|c| c.kernel.as_str()).collect();
-    let mut want = vec!["route_select_sort"];
-    for k in 0..geom.top_k {
-        let _ = k;
-        want.push("moe_gate_up_silu");
-    }
-    want.push("moe_down");
-    want.push("residual_add");
+    let want = vec![
+        "route_select_sort", // §5.3 expert-major counting sort (1 TG)
+        "moe_gate_up_silu",  // §5.1 fused slot dispatch (Days 27–28)
+        "moe_down_residual", // §5.3 weighted reduction + residual fold
+    ];
     assert_eq!(layer_kernels, want, "`CB_B` command chain");
     let layer_barrier: Vec<bool> = layers.iter().map(|c| c.barrier_before).collect();
     assert_eq!(
         layer_barrier,
-        {
-            let mut b = vec![false]; // sort: first command, gated by E (§6.3)
-            b.push(true); // gate_up slot 0 after the sort
-            b.extend(std::iter::repeat_n(false, geom.top_k - 1)); // slots independent
-            b.push(true); // moe_down needs every slot
-            b.push(true); // residual after the MoE output
-            b
-        },
+        vec![
+            false, // sort: first command, gated by E (§6.3)
+            true,  // the fused gate_up covers every slot behind the sort
+            true,  // the down+residual writes the stream
+        ],
         "`CB_B` §5.1 barrier segments"
     );
     // Sort: data buffers at 0, the argument buffer at the Frame's sort
@@ -188,21 +195,27 @@ fn row3_layer0_cb_b_pins_the_expert_major_block() {
     );
     assert_eq!(sort.threads, geom.n_experts + 1, "§5.3 grid 1 × (n+1)");
     assert_eq!(sort.group_threads, geom.n_experts + 1, "one threadgroup");
-    // Expert compute: per-slot staging buffers at 0, the shared
-    // intermediate at slot k's offset; MoeParams{d, inter, topk}.
+    // The fused gate_up: slot-major arenas in, MoeParams{d, inter, topk},
+    // one thread per (slot, intermediate) element.
     let inter = geom.expert_inter;
-    for k in 0..geom.top_k {
-        let cmd = &layers[1 + k];
-        assert_eq!(cmd.buffer_offsets[3], k * inter * 4, "inter slot {k}");
-        assert_eq!(le_u32(&cmd.params, 0), u32v(d));
-        assert_eq!(le_u32(&cmd.params, 4), u32v(inter));
-        assert_eq!(le_u32(&cmd.params, 8), u32v(geom.top_k));
-        assert_eq!(cmd.threads, inter);
-    }
-    let down = &layers[1 + geom.top_k];
+    let gate_up = &layers[1];
+    assert_eq!(
+        gate_up.buffers.len(),
+        5,
+        "gate arena + up arena + stream + gains + inter"
+    );
+    assert_eq!(le_u32(&gate_up.params, 0), u32v(d));
+    assert_eq!(le_u32(&gate_up.params, 4), u32v(inter));
+    assert_eq!(le_u32(&gate_up.params, 8), u32v(geom.top_k));
+    assert_eq!(gate_up.threads, geom.top_k * inter);
+    let down = &layers[2];
+    assert_eq!(
+        down.buffers.len(),
+        4,
+        "inter + down arena + weights + the stream in/out"
+    );
     assert_eq!(le_u32(&down.params, 8), u32v(geom.top_k));
-    assert_eq!(down.threads, d);
-    assert_eq!(layers[2 + geom.top_k].threads, d, "residual over d_model");
+    assert_eq!(down.threads, d, "one thread per stream element");
 }
 
 /// The same graph over a wider staged window (`nodes = 2`): the sort's
@@ -329,34 +342,24 @@ fn head_tail_kernels() -> Vec<&'static str> {
 /// shared shape of every GDN layer block in the stack).
 #[cfg(not(target_os = "macos"))]
 fn attn_block_kernels(first_layer: bool) -> Vec<&'static str> {
-    let mut k = vec![
-        "rmsnorm",        // norm_attn over the stream
-        "dense_gemv",     // wq
-        "dense_gemv",     // wk
-        "dense_gemv",     // wv
-        "dense_gemv",     // w_beta
-        "dense_gemv",     // w_alpha
-        "sigmoid",        // β (in place)
-        "sigmoid",        // α (in place)
-        "gdn_recurrence", // §5.4 delta rule over the staged state
-        "dense_gemv",     // wo out-projection
-    ];
-    k.push(if first_layer {
-        "mtp_block"
-    } else {
-        "residual_add"
-    });
-    k.extend(["rmsnorm", "dense_gemv"]); // norm_moe → router
-    k
+    let _ = first_layer; // the out-projection's embed/residual mode rides the params
+    vec![
+        "gdn_inproj",      // §5.4 fused norm + projections + sigmoid (Days 27–28)
+        "gdn_recurrence",  // §5.4 delta rule over the staged state
+        "fd_reduce_oproj", // fused wo out-projection + residual (embed mode for layer 0)
+        "router_logits",   // §5.3 router, the §5.2 norm fold in its prologue
+    ]
 }
 
 /// The §5.3 expert-major block command sequence.
 #[cfg(not(target_os = "macos"))]
 fn expert_block_kernels(top_k: usize) -> Vec<&'static str> {
-    let mut k = vec!["route_select_sort"];
-    k.extend(std::iter::repeat_n("moe_gate_up_silu", top_k));
-    k.extend(["moe_down", "residual_add"]);
-    k
+    let _ = top_k; // the fused gate_up covers all slots in one dispatch
+    vec![
+        "route_select_sort", // §5.3 expert-major counting sort
+        "moe_gate_up_silu",  // §5.1 fused slot dispatch (Days 27–28)
+        "moe_down_residual", // §5.3 weighted reduction + residual fold
+    ]
 }
 
 /// The §6 decode-stack split over a 2-layer GDN config: `CB_A` carries
@@ -407,24 +410,13 @@ fn row3_stack_graph_pins_the_day9_split() {
         "`CB_B` chain (engram prologue + head)"
     );
 
-    // §5.1 barriers: the embed starts `CB_A`; each dependent dispatch
-    // starts a new segment; the five in-projections and the two
-    // sigmoids keep the layer-0 segments; the sort lands after the
-    // router projection; the head's norm and GEMV chain.
+    // §5.1 barriers: the embed starts `CB_A`; every chain dispatch of
+    // the fused blocks opens its own segment (strictly dependent).
     let barrier: Vec<bool> = prologue.iter().map(|c| c.barrier_before).collect();
-    let attn_barrier = [
-        true, true, true, true, true, true, true, false, true, true, true, true, true,
-    ];
-    let expert_barrier = {
-        let mut b = vec![true, true];
-        b.extend(std::iter::repeat_n(false, top_k - 1));
-        b.extend([true, true]);
-        b
-    };
     let mut want_barrier = vec![false];
     for _ in 0..2 {
-        want_barrier.extend(attn_barrier);
-        want_barrier.extend(expert_barrier.clone());
+        want_barrier.extend([true, true, true, true]); // fused attn chain
+        want_barrier.extend([true, true, true]); // fused expert chain
     }
     assert_eq!(barrier, want_barrier, "`CB_A` §5.1 barrier segments");
     // Segments: engram prologue, the head norm, the mutually exclusive
@@ -484,9 +476,12 @@ fn row3_stack_graph_pins_the_day9_split() {
     // The recurrence of layer 1 stages through its own state buffer
     // (per-layer GDN state, §5.4): same GdnParams geometry as layer 0.
     let l1_attn_start = 1 + attn_block_kernels(true).len() + expert_block_kernels(top_k).len();
-    let l1_rec = &prologue[l1_attn_start + 8];
+    let l1_rec = &prologue[l1_attn_start + 1];
     assert_eq!(l1_rec.kernel, "gdn_recurrence");
     assert_eq!(le_u32(&l1_rec.params, 0), u32v(geom.graph.gdn.v_heads));
+    // The fused per-iteration inventory at this fixture: 1 embed + 2 ×
+    // (4 + 3) = 15 `CB_A` dispatches (Days 27–28).
+    assert_eq!(prologue.len(), 15);
 }
 
 /// The §6 split beyond the fixture: a 4-layer GDN config moves layers
