@@ -433,3 +433,238 @@ pub mod harness {
         }
     }
 }
+
+/// The §12 Days 13–16 soak's measurement half: the RSS/swap sampler,
+/// the gate evaluation ("**soak: 0 swapouts, RSS ≤28 GB**"), and the
+/// report the overnight run leaves behind. The operational half —
+/// driving the daemon under real agent load for the plan's 10 hours —
+/// is `kestreld`'s `soak` example; on this host the gate quantities
+/// the sampler reads are `/proc/self/status` (`VmRSS`, `VmSwap`).
+pub mod soak {
+    /// §12 exit gate: the soak's resident ceiling ("RSS ≤28 GB"; the
+    /// §11.4 model puts the daemon's peak at ≈27.1 GB).
+    pub const RSS_GATE_BYTES: u64 = 28 * 1024 * 1024 * 1024;
+
+    /// One periodic memory sample. `swap_bytes > 0` anywhere is a
+    /// swapout — the gate's zero-swapouts clause fails the run.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct SoakSample {
+        /// Seconds since the soak started.
+        pub elapsed_secs: f64,
+        /// Current resident set (Linux `VmRSS`; `ru_maxrss` peak
+        /// elsewhere).
+        pub rss_bytes: u64,
+        /// Currently swapped-out bytes (Linux `VmSwap`; 0 where the
+        /// platform reports none).
+        pub swap_bytes: u64,
+    }
+
+    /// What the soak run produced, and whether the row's exit gate
+    /// holds over it.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SoakReport {
+        /// Wall seconds the soak ran.
+        pub duration_secs: f64,
+        /// Samples taken (`duration_secs / sample_interval`, ≥ 1).
+        pub samples: u32,
+        /// Smallest observed RSS.
+        pub rss_min_bytes: u64,
+        /// Largest observed RSS — the quantity the RSS gate binds.
+        pub rss_max_bytes: u64,
+        /// Mean RSS.
+        pub rss_mean_bytes: u64,
+        /// Largest observed swap (0 = no swapouts observed).
+        pub swap_max_bytes: u64,
+        /// Committed tokens the workload produced over the run (the
+        /// throughput the report pairs with the memory gate).
+        pub tokens_committed: u64,
+        /// Mean decode throughput (committed tokens / wall seconds).
+        pub tok_s: f64,
+        /// **The §12 exit gate:** 0 swapouts **and** RSS ≤
+        /// [`RSS_GATE_BYTES`] throughout.
+        pub gate_pass: bool,
+    }
+
+    /// Read one memory sample. Linux parses `/proc/self/status`
+    /// (`VmRSS`/`VmSwap`, KiB units); any other platform (and any
+    /// read failure) falls back to the `ru_maxrss` peak with 0 swap,
+    /// documented as such in the report's semantics.
+    #[must_use]
+    pub fn sample_memory(elapsed_secs: f64) -> SoakSample {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                let rss = read_status_kib(&status, "VmRSS:");
+                let swap = read_status_kib(&status, "VmSwap:");
+                if let (Some(rss), Some(swap)) = (rss, swap) {
+                    return SoakSample {
+                        elapsed_secs,
+                        rss_bytes: rss.saturating_mul(1024),
+                        swap_bytes: swap.saturating_mul(1024),
+                    };
+                }
+            }
+        }
+        SoakSample {
+            elapsed_secs,
+            rss_bytes: crate::harness::rss_bytes(),
+            swap_bytes: 0,
+        }
+    }
+
+    /// Pull one `field: <KiB> kB` value out of a `/proc` status file.
+    #[cfg(target_os = "linux")]
+    fn read_status_kib(status: &str, field: &str) -> Option<u64> {
+        status.lines().find_map(|line| {
+            let rest = line.strip_prefix(field)?;
+            rest.split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+    }
+
+    /// Fold one sample into the running aggregates.
+    #[derive(Debug)]
+    pub struct SoakRecorder {
+        started: std::time::Instant,
+        samples: u32,
+        rss_min: u64,
+        rss_max: u64,
+        rss_sum: u128,
+        swap_max: u64,
+        tokens: u64,
+    }
+
+    impl Default for SoakRecorder {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl SoakRecorder {
+        /// Start recording at now.
+        #[must_use]
+        pub fn new() -> Self {
+            Self {
+                started: std::time::Instant::now(),
+                samples: 0,
+                rss_min: u64::MAX,
+                rss_max: 0,
+                rss_sum: 0,
+                swap_max: 0,
+                tokens: 0,
+            }
+        }
+
+        /// Seconds elapsed since the soak started.
+        #[must_use]
+        pub fn elapsed_secs(&self) -> f64 {
+            self.started.elapsed().as_secs_f64()
+        }
+
+        /// Take one sample now and fold it in.
+        pub fn sample(&mut self) -> SoakSample {
+            let s = sample_memory(self.elapsed_secs());
+            self.samples += 1;
+            self.rss_min = self.rss_min.min(s.rss_bytes);
+            self.rss_max = self.rss_max.max(s.rss_bytes);
+            self.rss_sum += u128::from(s.rss_bytes);
+            self.swap_max = self.swap_max.max(s.swap_bytes);
+            s
+        }
+
+        /// Add a generate round's committed tokens to the throughput
+        /// tally.
+        pub fn add_tokens(&mut self, committed: usize) {
+            self.tokens += committed as u64;
+        }
+
+        /// Finish the run: compute the report and evaluate the §12
+        /// exit gate (0 swapouts, RSS ≤ [`RSS_GATE_BYTES`]).
+        #[must_use]
+        pub fn finish(&self) -> SoakReport {
+            let rss_mean = if self.samples == 0 {
+                0
+            } else {
+                u64::try_from(self.rss_sum / u128::from(self.samples)).unwrap_or(u64::MAX)
+            };
+            let duration = self.elapsed_secs();
+            SoakReport {
+                duration_secs: duration,
+                samples: self.samples,
+                rss_min_bytes: if self.samples == 0 { 0 } else { self.rss_min },
+                rss_max_bytes: self.rss_max,
+                rss_mean_bytes: rss_mean,
+                swap_max_bytes: self.swap_max,
+                tokens_committed: self.tokens,
+                tok_s: if duration > 0.0 {
+                    self.tokens as f64 / duration
+                } else {
+                    0.0
+                },
+                gate_pass: self.swap_max == 0 && self.rss_max <= RSS_GATE_BYTES,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn gate_binds_rss_and_swap() {
+            // A run inside the gate passes.
+            let mut rec = SoakRecorder::new();
+            rec.sample();
+            rec.add_tokens(128);
+            let report = rec.finish();
+            assert!(report.gate_pass, "no swap, tiny RSS: {report:?}");
+            assert!(report.tok_s > 0.0);
+            assert!(report.samples >= 1);
+        }
+
+        #[test]
+        fn swapouts_fail_the_gate() {
+            // Simulate a swapout by folding a sample by hand: the
+            // recorder's fold is what the gate reads.
+            let mut rec = SoakRecorder::new();
+            let swapped = SoakSample {
+                elapsed_secs: 1.0,
+                rss_bytes: 1024,
+                swap_bytes: 4096,
+            };
+            rec.samples += 1;
+            rec.rss_min = rec.rss_min.min(swapped.rss_bytes);
+            rec.rss_max = rec.rss_max.max(swapped.rss_bytes);
+            rec.rss_sum += u128::from(swapped.rss_bytes);
+            rec.swap_max = rec.swap_max.max(swapped.swap_bytes);
+            let report = rec.finish();
+            assert!(!report.gate_pass, "any swapout fails: {report:?}");
+            assert_eq!(report.swap_max_bytes, 4096);
+        }
+
+        #[test]
+        fn over_rss_gate_fails() {
+            let mut rec = SoakRecorder::new();
+            let huge = SoakSample {
+                elapsed_secs: 1.0,
+                rss_bytes: RSS_GATE_BYTES + 1,
+                swap_bytes: 0,
+            };
+            rec.samples += 1;
+            rec.rss_min = rec.rss_min.min(huge.rss_bytes);
+            rec.rss_max = rec.rss_max.max(huge.rss_bytes);
+            rec.rss_sum += u128::from(huge.rss_bytes);
+            let report = rec.finish();
+            assert!(!report.gate_pass, "RSS over the gate fails: {report:?}");
+            assert_eq!(report.rss_max_bytes, RSS_GATE_BYTES + 1);
+        }
+
+        #[test]
+        fn sampler_reads_this_host() {
+            let s = sample_memory(0.5);
+            assert!((s.elapsed_secs - 0.5).abs() < 1.0);
+            assert!(s.rss_bytes > 0, "this host must report resident size");
+        }
+    }
+}
