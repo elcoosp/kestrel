@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use kestreld::server::{Daemon, DaemonConfigFile};
+use kestreld::server::{Daemon, DaemonConfigFile, resolve_launch_profile};
 
 fn smoke() -> ExitCode {
     let ps = kestrel_shm::transport::detect_page_size();
@@ -76,12 +76,15 @@ fn load_model_mapping(
 
 /// Construct the daemon (config, checkpoint dir, and the loaded
 /// container's Days 13–16 Engram tier: the §6.2 gather + §3.1
-/// governor's hot-set evictions).
+/// governor's hot-set evictions). `profile` is the resolved §3.1
+/// launch profile: turbo applies its governor limits (the freed
+/// routed-expert bytes enlarge the §3 hot-set target).
 fn build_daemon(
     model_config: kestrel_core::ModelConfig,
     file: &DaemonConfigFile,
     mapping: Option<Arc<kestrel_convert::loader::Q4m4Mapping>>,
     checkpoint_dir: PathBuf,
+    profile: kestrel_convert::Profile,
 ) -> io::Result<Daemon> {
     let mut daemon = Daemon::new(
         model_config,
@@ -97,7 +100,33 @@ fn build_daemon(
     if let Some(secs) = file.checkpoint_interval_secs {
         daemon.set_checkpoint_interval(secs);
     }
+    // §3.1 profile governor limits (turbo's freed bytes enlarge the
+    // governed Engram hot set to the §3 table's ≤4.5 GB).
+    daemon.set_governor_limits(kestreld::governor::GovernorLimits::for_profile(profile));
     Ok(daemon)
+}
+
+/// §3.1 "Profiles (converter output, selectable at launch)": resolve
+/// the launch profile (`--profile` override, else the config file,
+/// else balanced) against the loaded container's §4.1 flags word
+/// (turbo ⇔ bit2). `None` for the mapping means no container loaded
+/// (flags 0).
+fn resolve_profile_or_fail(
+    file: &DaemonConfigFile,
+    mapping: Option<&Arc<kestrel_convert::loader::Q4m4Mapping>>,
+) -> Option<kestrel_convert::Profile> {
+    let container_flags = mapping.map_or(0, |m| m.flags());
+    let cli = arg_value("--profile");
+    match resolve_launch_profile(file, cli.as_deref(), container_flags) {
+        Ok(p) => {
+            println!("kestreld launch profile: {} (§3.1)", profile_name(p));
+            Some(p)
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            None
+        }
+    }
 }
 
 fn serve(config_path: Option<String>, ctl_override: Option<String>) -> ExitCode {
@@ -137,6 +166,12 @@ fn serve(config_path: Option<String>, ctl_override: Option<String>) -> ExitCode 
             return ExitCode::FAILURE;
         }
     };
+    // §3.1 "Profiles (converter output, selectable at launch)": the
+    // resolved profile must agree with the container's §4.1 flags word
+    // (turbo ⇔ bit2), then drives the governor's hot-set limits.
+    let Some(profile) = resolve_profile_or_fail(&file, mapping.as_ref()) else {
+        return ExitCode::FAILURE;
+    };
     let ctl_path: PathBuf = ctl_override
         .map(PathBuf::from)
         .or_else(|| file.ctl_sock.clone().map(PathBuf::from))
@@ -168,7 +203,7 @@ fn serve(config_path: Option<String>, ctl_override: Option<String>) -> ExitCode 
         );
         return ExitCode::FAILURE;
     }
-    let mut daemon = match build_daemon(model_config, &file, mapping, checkpoint_dir) {
+    let mut daemon = match build_daemon(model_config, &file, mapping, checkpoint_dir, profile) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("error: daemon init failed: {e}");
@@ -203,4 +238,13 @@ fn main() -> ExitCode {
         return smoke();
     }
     serve(config, ctl)
+}
+
+/// The §3.1 profile's launch name (for the startup banner).
+fn profile_name(profile: kestrel_convert::Profile) -> &'static str {
+    match profile {
+        kestrel_convert::Profile::Balanced => "balanced",
+        kestrel_convert::Profile::Turbo => "turbo",
+        kestrel_convert::Profile::Safe => "safe",
+    }
 }
