@@ -16,13 +16,15 @@ pub mod gdn;
 pub mod kv;
 pub mod mtp;
 pub mod persist;
+pub mod trace;
 pub mod tree;
 
 pub use config::{ConfigError, ModelConfig};
 pub use controller::{
-    D12Decision, ExpertMajorGroups, NodeAcceptance, PruneInputs, RhoReport, TrafficModel,
-    WindowInputs, WindowMode, WindowPick, d12_decision, e_committed, estimate_rho,
-    expected_unique_experts, leaf_admitted, measure_trace, pick_window, route_select_sort,
+    AlphaProxyInputs, AlphaProxyReport, D12Decision, ExpertMajorGroups, NodeAcceptance,
+    PruneInputs, RhoReport, TraceReport, TrafficModel, WindowInputs, WindowMode, WindowPick,
+    d12_decision, e_committed, estimate_rho, expected_unique_experts, leaf_admitted,
+    measure_alpha_proxy, measure_recorded_trace, measure_trace, pick_window, route_select_sort,
     union_multiplier, w_cap_decision,
 };
 pub use forward::{
@@ -37,6 +39,7 @@ pub use persist::{
     LoadedSnapshot, PersistError, RestoreCapture, load_snapshot, save_snapshot, save_snapshot_v3,
     snapshot_key,
 };
+pub use trace::{NGRAM_DRAFT_TOKENS, NGRAM_SLOTS, NgramTable, RecordedTrace, SpanKind, TraceError};
 pub use tree::{
     Decision, DraftNode, DraftTree, EXACT_COPY_ALPHA_GATE, EXACT_COPY_W, NodeSource, SourceAlpha,
     TREE_W_MAX, TreeVerifier, TreeVerifyOutput, exact_copy_chain, masked_argmax,
