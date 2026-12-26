@@ -22,6 +22,12 @@ jobs:
         run: cargo test -p kestrel-core --bench row2_forward --locked
       - name: Row 3 daemon forward bench
         run: cargo test -p kestreld --bench row3_daemon_forward --locked
+      - name: Row 9-12 α-proxy recorded-trace pins
+        run: cargo test -p kestrel-core --test row3_alpha_proxy --locked
+      - name: Row 9-12 α-proxy oracle cross-pin
+        run: cargo test -p kestreld --test row3_alpha_proxy --locked
+      - name: Row 9-12 α-proxy measurement bench
+        run: cargo test -p kestrel-core --bench alpha_proxy --locked
       - name: Row 3 two-CB CPU encode gate bench
         run: cargo test -p kestrel-metal --bench two_cb_encode --locked
       - name: Row 3 decode-stack CPU encode gate bench
@@ -125,6 +131,12 @@ jobs:
         run: cargo test -p kestrel-core --bench row2_forward --locked
       - name: Row 3 daemon forward bench
         run: cargo test -p kestreld --bench row3_daemon_forward --locked
+      - name: Row 9-12 α-proxy recorded-trace pins
+        run: cargo test -p kestrel-core --test row3_alpha_proxy --locked
+      - name: Row 9-12 α-proxy oracle cross-pin
+        run: cargo test -p kestreld --test row3_alpha_proxy --locked
+      - name: Row 9-12 α-proxy measurement bench
+        run: cargo test -p kestrel-core --bench alpha_proxy --locked
       - name: Row 3 two-CB CPU encode gate bench
         run: cargo test -p kestrel-metal --bench two_cb_encode --locked
       - name: Row 3 decode-stack CPU encode gate bench
