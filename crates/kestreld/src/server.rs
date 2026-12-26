@@ -48,11 +48,11 @@ use crate::engram::{self, EngramSource};
 use crate::governor::{Governor, GovernorLimits, PressureLevel, SharedGovernor};
 
 use kestrel_core::{
-    Decision, DraftTree, EXACT_COPY_W, ForwardState, LoadedSnapshot, ModelConfig, ModelWeights,
-    MtpStepper, NodeAcceptance, NodeSource, PageId, PruneInputs, RoutingTraceRecorder, Snapshot,
-    SourceAlpha, TREE_W_MAX, Tier, TrafficModel, TreeVerifier, WindowInputs, WindowMode,
-    WindowPick, exact_copy_chain, leaf_admitted, load_snapshot, pick_window, save_snapshot,
-    snapshot_key,
+    Decision, DraftTree, EXACT_COPY_W, ForwardCapture, ForwardState, LoadedSnapshot, ModelConfig,
+    ModelWeights, MtpStepper, NodeAcceptance, NodeSource, PageId, PruneInputs, RestoreCapture,
+    RoutingTraceRecorder, Snapshot, SnapshotId, SourceAlpha, TREE_W_MAX, Tier, TrafficModel,
+    TreeVerifier, WindowInputs, WindowMode, WindowPick, exact_copy_chain, leaf_admitted,
+    load_snapshot, pick_window, save_snapshot, save_snapshot_v3, snapshot_key,
 };
 use kestrel_grammar::{MaskCache, TokenDfa};
 use kestrel_metal::EventSignal;
@@ -61,10 +61,11 @@ use kestrel_metal::two_cb::{EmbedParams, IterationFrame, SortParams, TwoCbLoop};
 #[cfg(target_os = "macos")]
 use kestrel_metal::{GpuBuffer, MetalError, MetalRuntime, graph};
 use kestrel_shm::protocol::{
-    Append, Checkpoint, DropSnapshot, Error as ErrorFrame, Fork, Generate, Hello, HelloAck,
-    KIND_APPEND, KIND_CANCEL, KIND_CHECKPOINT, KIND_DROP_SNAPSHOT, KIND_ERROR, KIND_FORK,
-    KIND_GENERATE, KIND_HELLO, KIND_OPEN_SESSION, KIND_PIN_PREFIX, KIND_RESTORE, KIND_REWIND,
-    KIND_SHUTDOWN, KIND_STATS, OpenSession, PinPrefix, PrefixPinned, Restore, Rewind, Stats,
+    APPEND_FINAL, APPEND_STREAM, Append, Checkpoint, DropSnapshot, Error as ErrorFrame, Fork,
+    Generate, Hello, HelloAck, KIND_APPEND, KIND_CANCEL, KIND_CHECKPOINT, KIND_DROP_SNAPSHOT,
+    KIND_ERROR, KIND_FORK, KIND_GENERATE, KIND_HELLO, KIND_OPEN_SESSION, KIND_PIN_PREFIX,
+    KIND_RESTORE, KIND_REWIND, KIND_SHUTDOWN, KIND_STATS, OpenSession, PinPrefix, PrefixPinned,
+    Restore, Rewind, Stats,
 };
 use kestrel_shm::ring::{E2aSlot, RingHeader, SpscRing};
 use kestrel_shm::transport::{
@@ -88,6 +89,10 @@ pub struct DaemonConfigFile {
     pub checkpoint_dir: Option<String>,
     /// Expected model config hash (hex, 64 chars); enforced on Hello.
     pub expected_hash_hex: Option<String>,
+    /// §8.5 periodic session-checkpoint interval in seconds (the plan's
+    /// 15-minute low-QoS checkpoint). Defaults to 900; `0` disables the
+    /// periodic writer (explicit `Checkpoint` frames still work).
+    pub checkpoint_interval_secs: Option<u64>,
 }
 
 impl DaemonConfigFile {
@@ -190,6 +195,22 @@ fn splitmix64(mut x: u64) -> u64 {
 /// `.kpfx` replay stays exact).
 pub const DEFAULT_WEIGHTS_SEED: u64 = 0x6b_65_73_74_72_65_6c;
 
+/// §10.2: STREAM appends prefill in ≥256-token micro-chunks while the
+/// tool streams its output ("the GPU is idle while the tool runs"); the
+/// <256-token tail stays buffered until `FINAL` (or the next
+/// `Generate`) drains it through the real prefill.
+const STREAM_MICRO_CHUNK_TOKENS: usize = 256;
+/// §8.4: "one T2 checkpoint at every turn end (ring of 6)" — the
+/// in-memory per-session turn-checkpoint ring capacity.
+const TURN_CHECKPOINT_RING: usize = 6;
+/// §8.5: the 15-minute session checkpoint written by the low-QoS T5
+/// thread (the plan's default interval; launch- and test-configurable).
+const CHECKPOINT_INTERVAL_DEFAULT: Duration = Duration::from_secs(900);
+/// Serve-loop wake cadence for the §8.5 periodic scheduler: the read
+/// timeout that lets an idle daemon (no client frames in flight) reach
+/// a scheduler tick. Matches the T4 heartbeat's 100 ms cadence.
+const SERVE_TICK: Duration = Duration::from_millis(100);
+
 /// One client session: token history, the real hybrid forward state
 /// (GDN layers + paged Q8 KV + routing traces), grammar cursor, RNG,
 /// the §7.2 n-gram draft index over the history, and the §7.4 `m_est`
@@ -280,6 +301,29 @@ struct Session {
     /// continuation — the §9 fast-path seed picks (`next_token`) plus
     /// the §7.3 forced tree nodes the builder merged.
     forced_picks: u64,
+    /// §10.2 streaming prefill: whether a STREAM append is open (no
+    /// `FINAL` seen yet for it).
+    stream_open: bool,
+    /// §10.2: appended-but-unprefilled tail — the STREAM bytes below the
+    /// ≥256-token micro-chunk floor, drained by `FINAL` or the next
+    /// `Generate` ("only the unprocessed tail remains").
+    pending: Vec<u32>,
+    /// §8.4: one T2 checkpoint at every turn end (ring of 6) — newest
+    /// first. Rewind adopts the nearest checkpoint ≤ `to_pos` from here
+    /// (state resume, no forward replay) and re-prefills only the gap.
+    turn_ckpts: VecDeque<TurnCheckpoint>,
+}
+
+/// One T2 turn checkpoint (§8.4): the committed forward state at a turn
+/// boundary, the token position it covers, the grammar cursor and the
+/// post-stack hidden — everything `Rewind` needs to adopt the state and
+/// re-prefill only the gap.
+#[derive(Clone, Debug)]
+struct TurnCheckpoint {
+    capture: ForwardCapture,
+    tokens_len: u32,
+    dfa_state: u32,
+    last_hidden: Vec<f32>,
 }
 
 impl Session {
@@ -311,6 +355,9 @@ impl Session {
             accept_history: NodeAcceptance::new(),
             pruned_nodes: 0,
             forced_picks: 0,
+            stream_open: false,
+            pending: Vec::new(),
+            turn_ckpts: VecDeque::new(),
         }
     }
 
@@ -374,7 +421,16 @@ enum GapRequest {
     Signal(u64),
 }
 
-type PersistRequest = (String, Snapshot, Vec<u32>, mpsc::Sender<Result<(), String>>);
+type PersistRequest = (
+    String,
+    Snapshot,
+    Vec<u32>,
+    // The v3 §8.5 page-copy restore block when the checkpoint carries
+    // the live KV pages (`save_snapshot_v3`); `None` keeps the v2
+    // chain-only layout.
+    Option<RestoreCapture>,
+    mpsc::Sender<Result<(), String>>,
+);
 
 struct DaemonThreads {
     gap_tx: Option<mpsc::Sender<GapRequest>>,
@@ -429,10 +485,25 @@ impl DaemonThreads {
                     .spawn(move || {
                         while !stop.load(Ordering::Relaxed) {
                             match persist_rx.recv() {
-                                Ok((path, snap, tokens, reply)) => {
-                                    let res =
-                                        save_snapshot(std::path::Path::new(&path), &snap, &tokens)
-                                            .map_err(|e| e.to_string());
+                                Ok((path, snap, tokens, restore, reply)) => {
+                                    // The T5 thread is the §8.5 low-QoS
+                                    // writer: one sequential file write
+                                    // per request, v3 page-copy layout
+                                    // when the daemon staged the pages.
+                                    let res = match &restore {
+                                        Some(rc) => save_snapshot_v3(
+                                            std::path::Path::new(&path),
+                                            &snap,
+                                            &tokens,
+                                            rc,
+                                        ),
+                                        None => save_snapshot(
+                                            std::path::Path::new(&path),
+                                            &snap,
+                                            &tokens,
+                                        ),
+                                    }
+                                    .map_err(|e| e.to_string());
                                     let _ = reply.send(res);
                                 }
                                 Err(_) => break,
@@ -496,15 +567,39 @@ impl DaemonThreads {
             .map_err(|e| format!("gap signal: {e}"))
     }
 
-    fn persist(&self, path: String, snap: Snapshot, tokens: Vec<u32>) -> Result<(), String> {
+    fn persist(
+        &self,
+        path: String,
+        snap: Snapshot,
+        tokens: Vec<u32>,
+        restore: Option<RestoreCapture>,
+    ) -> Result<(), String> {
         let tx = self
             .persist_tx
             .as_ref()
             .ok_or_else(|| "persist thread gone".to_string())?;
         let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send((path, snap, tokens, reply_tx))
+        tx.send((path, snap, tokens, restore, reply_tx))
             .map_err(|e| e.to_string())?;
         reply_rx.recv().map_err(|e| e.to_string())?
+    }
+
+    /// Enqueue a checkpoint write without waiting for the T5 thread:
+    /// the §8.5 periodic scheduler must not stall the serve loop on
+    /// the low-QoS file write.
+    fn persist_async(
+        &self,
+        path: String,
+        snap: Snapshot,
+        tokens: Vec<u32>,
+        restore: Option<RestoreCapture>,
+    ) -> Result<(), String> {
+        let tx = self
+            .persist_tx
+            .as_ref()
+            .ok_or_else(|| "persist thread gone".to_string())?;
+        tx.send((path, snap, tokens, restore, mpsc::channel().0))
+            .map_err(|e| e.to_string())
     }
 
     fn heartbeat(&self) -> u64 {
@@ -766,6 +861,27 @@ pub struct Daemon {
     /// Gather/region-write failures (fail-open: the iteration runs
     /// without engram rows).
     engram_errors: u64,
+    /// §8.5 periodic session-checkpoint interval (the plan's 15-minute
+    /// low-QoS checkpoint; `0` disables the periodic writer).
+    checkpoint_interval: Duration,
+    /// Last §8.5 periodic scheduler pass (fires at most once per
+    /// interval, at frame boundaries and serve-loop wakes).
+    last_periodic: Instant,
+    /// Token length each session was last periodically checkpointed at
+    /// (an unchanged chain is not rewritten).
+    periodic_marks: HashMap<u64, usize>,
+    /// Restores that adopted the v3 §8.5 page-copy restore block
+    /// (`ForwardState::try_resume`, no forward replay).
+    restored_adoptions: u64,
+    /// Restores served by the v1/v2 chain-replay path.
+    restored_replays: u64,
+    /// Rewinds served by the §8.4 T2 turn-checkpoint ring (state adopt
+    /// + gap re-prefill instead of a full rebuild).
+    turn_ckpt_restores: u64,
+    /// §8.5 periodic checkpoints enqueued to the T5 thread.
+    periodic_ckpts: u64,
+    /// Checkpoint persist failures (explicit + periodic), counted.
+    checkpoint_errors: u64,
 }
 
 fn ring_slot_count(region_bytes: usize, slot_bytes: usize) -> usize {
@@ -892,6 +1008,14 @@ impl Daemon {
             engram_source: None,
             engram_gathers: 0,
             engram_errors: 0,
+            checkpoint_interval: CHECKPOINT_INTERVAL_DEFAULT,
+            last_periodic: Instant::now(),
+            periodic_marks: HashMap::new(),
+            restored_adoptions: 0,
+            restored_replays: 0,
+            turn_ckpt_restores: 0,
+            periodic_ckpts: 0,
+            checkpoint_errors: 0,
         })
     }
 
@@ -929,6 +1053,49 @@ impl Daemon {
     #[must_use]
     pub const fn engram_errors(&self) -> u64 {
         self.engram_errors
+    }
+
+    /// Override the §8.5 periodic checkpoint interval at launch time
+    /// (tests inject short intervals deterministically; `0` disables
+    /// the periodic writer, explicit `Checkpoint` frames still work).
+    pub fn set_checkpoint_interval(&mut self, secs: u64) {
+        self.checkpoint_interval = Duration::from_secs(secs);
+        self.last_periodic = Instant::now();
+    }
+
+    /// Restores that adopted the v3 §8.5 page-copy restore block
+    /// (no forward replay) so far (observability/tests).
+    #[must_use]
+    pub const fn restored_page_adoptions(&self) -> u64 {
+        self.restored_adoptions
+    }
+
+    /// Restores served by the v1/v2 chain-replay path so far
+    /// (observability/tests).
+    #[must_use]
+    pub const fn restored_replays(&self) -> u64 {
+        self.restored_replays
+    }
+
+    /// Rewinds served by the §8.4 T2 turn-checkpoint ring so far
+    /// (observability/tests).
+    #[must_use]
+    pub const fn turn_checkpoint_restores(&self) -> u64 {
+        self.turn_ckpt_restores
+    }
+
+    /// §8.5 periodic checkpoints enqueued to the T5 thread so far
+    /// (observability/tests).
+    #[must_use]
+    pub const fn periodic_checkpoints(&self) -> u64 {
+        self.periodic_ckpts
+    }
+
+    /// Checkpoint persist failures (explicit + periodic), counted
+    /// (observability/tests).
+    #[must_use]
+    pub const fn checkpoint_errors(&self) -> u64 {
+        self.checkpoint_errors
     }
 
     /// The §6.2 engram gather for one committed token: keys → rows →
@@ -1253,16 +1420,26 @@ impl Daemon {
         snap
     }
 
-    /// Rebuild a session from a loaded snapshot: replay the persisted
-    /// token chain (v2) — or the `last3` boundary for v1 files — through
-    /// the real forward. The deterministic chunk schedule (§10.1)
-    /// recomputes the exact committed GDN/KV state of the checkpoint.
+    /// Rebuild a session from a loaded snapshot. The v3 §8.5
+    /// page-copy restore block adopts the persisted state directly
+    /// (`ForwardState::try_resume` — per-layer GDN slices + raw Q8 KV
+    /// pages + the last hidden, no forward replay; the row's "<2 ms"
+    /// restore gate). v1/v2 files (or a block whose chain/state pair
+    /// disagrees) replay the persisted token chain — or the `last3`
+    /// boundary for v1 files — through the real forward; the
+    /// deterministic chunk schedule (§10.1) recomputes the exact
+    /// committed GDN/KV state of the checkpoint.
     ///
     /// # Errors
-    /// A replay token outside the config vocab (corrupt or foreign
-    /// `.kpfx`), or a forward shape error.
+    /// A restore block whose geometry disagrees with this daemon's
+    /// config (corrupt or foreign `.kpfx` — rejected before any state
+    /// is built), a replay token outside the config vocab, or a
+    /// forward shape error.
     fn session_from_loaded(&mut self, loaded: &LoadedSnapshot) -> Result<Session, String> {
         let snap = &loaded.snapshot;
+        if let Some(rc) = &loaded.restore {
+            return self.session_from_restore_block(rc, loaded);
+        }
         let replay: Vec<u32> = if loaded.tokens.is_empty() {
             snap.last3.iter().copied().filter(|&t| t != 0).collect()
         } else {
@@ -1287,6 +1464,68 @@ impl Daemon {
             self.ngram_errors += 1;
         }
         self.stamp_ngram_epoch(&mut session);
+        self.restored_replays += 1;
+        Ok(session)
+    }
+
+    /// Adopt a v3 restore block: the persisted pages and GDN state come
+    /// back through [`ForwardState::try_resume`] (validated against
+    /// this daemon's config first — a foreign file errors, never
+    /// panics), the last hidden and the n-gram fragment load as-is, and
+    /// the replay path is skipped entirely.
+    fn session_from_restore_block(
+        &mut self,
+        rc: &RestoreCapture,
+        loaded: &LoadedSnapshot,
+    ) -> Result<Session, String> {
+        let chain: Vec<u32> = loaded.tokens.iter().copied().filter(|&t| t != 0).collect();
+        if chain.len() != usize::try_from(rc.kv_len).unwrap_or(usize::MAX) {
+            return Err(format!(
+                "restore: chain length {} != committed kv_len {}",
+                chain.len(),
+                rc.kv_len
+            ));
+        }
+        if rc.last_hidden.len() != self.config.d_model {
+            return Err(format!(
+                "restore: hidden len {} != d_model {}",
+                rc.last_hidden.len(),
+                self.config.d_model
+            ));
+        }
+        let capture = ForwardCapture {
+            gdn_states: rc.gdn_layers.clone(),
+            kv_pages: rc.kv_pages.clone(),
+            table: (0..u32::try_from(rc.kv_pages.len()).unwrap_or(u32::MAX)).collect(),
+            kv_len: rc.kv_len,
+            pos: rc.pos,
+        };
+        let fs = ForwardState::try_resume(&self.config, &capture)
+            .map_err(|e| format!("restore page-copy: {e}"))?;
+        let mut session = Session::new(&self.config);
+        session.fs = fs;
+        session.last_hidden.clone_from(&rc.last_hidden);
+        session.tokens = chain;
+        session.dfa_state = loaded.snapshot.dfa;
+        // §8.5: the n-gram index fragment loads as-is (the file's
+        // "n-gram index fragment"); a fragment-free block falls back to
+        // the chain's bulk insert (the drop-on-full prefill contract).
+        if rc.ngram_fragment.is_empty() {
+            let len = session.tokens.len();
+            if session.ngram_bulk_insert(0, len).is_err() {
+                self.ngram_errors += 1;
+            }
+        } else {
+            let slots = u64::from(NGRAM_SLOTS);
+            for (slot, entry) in &rc.ngram_fragment {
+                if u64::from(*slot) >= slots {
+                    return Err(format!("restore: n-gram slot {slot} out of range"));
+                }
+                session.ngram_table[*slot as usize] = *entry;
+            }
+        }
+        self.stamp_ngram_epoch(&mut session);
+        self.restored_adoptions += 1;
         Ok(session)
     }
 }
@@ -2867,20 +3106,101 @@ impl Daemon {
         );
         stream.write_all(&frame_bytes(&ack))?;
         send_fd(stream.as_raw_fd(), self.shm_fd)?;
+        // The §8.5 periodic scheduler rides a SERVE_TICK read timeout:
+        // an idle daemon (no client frames) still reaches its tick.
+        stream.set_read_timeout(Some(SERVE_TICK))?;
 
         let mut current: Option<u64> = None;
+        let mut filled = 0usize;
         loop {
-            match stream.read_exact(&mut buf) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) => return Ok(false),
+                Ok(n) => {
+                    filled += n;
+                    if filled < buf.len() {
+                        continue;
+                    }
+                    self.apply_governor();
+                    self.maybe_periodic_checkpoints();
+                    match self.dispatch_frame(&mut stream, &buf, current)? {
+                        Flow::Continue(c) => current = c,
+                        Flow::Shutdown => return Ok(true),
+                        Flow::Close => return Ok(false),
+                    }
+                    filled = 0;
+                }
+                // The timeout wake reaches the §8.5 periodic scheduler
+                // while an idle connection waits; a partially received
+                // frame resumes where it stopped (the wake returns zero
+                // bytes).
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    self.maybe_periodic_checkpoints();
+                }
                 Err(e) => return Err(e),
             }
-            self.apply_governor();
-            match self.dispatch_frame(&mut stream, &buf, current)? {
-                Flow::Continue(c) => current = c,
-                Flow::Shutdown => return Ok(true),
-                Flow::Close => return Ok(false),
+        }
+    }
+
+    /// §8.5 periodic session checkpoint (the plan's 15-minute low-QoS
+    /// checkpoint): when the interval elapsed, every live session whose
+    /// token chain changed since its last periodic checkpoint is
+    /// enqueued to the T5 thread as a v3 `.kpfx` write — sequential
+    /// `NVMe` I/O off the serve loop, no GPU stall (the harness's
+    /// crash/power-loss resume path; §8.5 "a crash resumes in
+    /// seconds").
+    fn maybe_periodic_checkpoints(&mut self) {
+        if self.checkpoint_interval.is_zero()
+            || self.last_periodic.elapsed() < self.checkpoint_interval
+        {
+            return;
+        }
+        self.last_periodic = Instant::now();
+        let mut work: Vec<(u64, Snapshot, RestoreCapture, Vec<u32>, String)> = Vec::new();
+        for (sid, session) in &self.sessions {
+            let len = session.tokens.len();
+            if len == 0 || self.periodic_marks.get(sid) == Some(&len) {
+                continue;
             }
+            let snap = self.build_snapshot(session, Tier::T1);
+            let restore = Self::build_restore_capture(session);
+            let tokens = session.tokens.clone();
+            let path = self.checkpoint_dir.join(format!("snap-{sid:016x}.kpfx"));
+            work.push((
+                *sid,
+                snap,
+                restore,
+                tokens,
+                path.to_string_lossy().into_owned(),
+            ));
+        }
+        let mut enqueued = 0u64;
+        for (sid, snap, restore, tokens, path_string) in work {
+            match self
+                .threads
+                .persist_async(path_string.clone(), snap, tokens, Some(restore))
+            {
+                Ok(()) => {
+                    self.periodic_marks.insert(sid, {
+                        // The mark is the chain length the write covers.
+                        self.sessions.get(&sid).map_or(0, |s| s.tokens.len())
+                    });
+                    self.checkpoint_paths.retain(|(s, _)| *s != sid);
+                    self.checkpoint_paths.push_back((sid, path_string));
+                    enqueued += 1;
+                }
+                Err(_) => self.checkpoint_errors += 1,
+            }
+        }
+        if enqueued > 0 {
+            self.periodic_ckpts += enqueued;
+            let ring_cap = self
+                .governor
+                .lock()
+                .map_or(usize::MAX, |g| g.checkpoint_ring());
+            self.trim_checkpoints(ring_cap);
         }
     }
 
@@ -2957,11 +3277,16 @@ impl Daemon {
         Ok(Flow::Continue(Some(open.sid)))
     }
 
-    /// `Append{sid, blob_off, n, flags}`: copy `n` little-endian tokens
-    /// from the SHM `blob` region into the session and run one real
-    /// chunked-prefill pass through the hybrid forward. The
-    /// `STREAM`/`FINAL` flags of §10.2 are accepted but not yet acted on
-    /// (see PR notes — Days 24–26 row).
+    /// `Append{sid, blob_off, n, flags}` (§10.2 streaming prefill):
+    /// copy `n` little-endian tokens from the SHM `blob` region into
+    /// the session and prefill them through the real hybrid forward. A
+    /// `STREAM` append prefills whole ≥[`STREAM_MICRO_CHUNK_TOKENS`]
+    /// micro-chunks immediately — the GPU is idle while the tool
+    /// streams ("most of its output is already in state") — and
+    /// buffers the <256-token tail; `FINAL` closes the append by
+    /// draining the tail; a flagless append prefills everything (the
+    /// §2.5 legacy shape). The unprocessed tail also drains at the next
+    /// `Generate` (§10.2 "only the unprocessed tail remains").
     ///
     /// # Errors
     /// I/O errors writing the error frame.
@@ -2976,41 +3301,108 @@ impl Daemon {
             Self::write_error(stream, 5, "append: unknown session")?;
             return Ok(Flow::Continue(current));
         }
+        if append.flags & !(APPEND_STREAM | APPEND_FINAL) != 0 {
+            Self::write_error(stream, 5, "append: unknown flag bits")?;
+            return Ok(Flow::Continue(current));
+        }
         // §3.1 governor admission: WARN/CRITICAL refuse contexts beyond
-        // the level's ceiling (64k under pressure).
+        // the level's ceiling (64k under pressure). The §10.2 stream
+        // tail counts — it is content the harness already sent.
         let cap = self
             .governor
             .lock()
             .map_or(u32::MAX, |g| g.max_context_tokens());
-        let current_len = self
-            .sessions
-            .get(&sid)
-            .map_or(0u32, |s| u32::try_from(s.tokens.len()).unwrap_or(u32::MAX));
+        let current_len = self.sessions.get(&sid).map_or(0u32, |s| {
+            u32::try_from(s.tokens.len() + s.pending.len()).unwrap_or(u32::MAX)
+        });
         if current_len.saturating_add(append.n) > cap {
             Self::write_error(stream, 5, "append: context exceeds governor cap")?;
             return Ok(Flow::Continue(current));
         }
-        let n = append.n as usize; // u32 → usize widening
-        let off = usize::try_from(append.blob_off).unwrap_or(usize::MAX);
-        let blob_len = BLOB_BYTES;
-        if off > blob_len || n > (blob_len - off) / 4 {
-            Self::write_error(stream, 5, "append: blob range out of bounds")?;
-            return Ok(Flow::Continue(current));
-        }
-        let tokens: Vec<u32> = match self.shm.region_ptr(ShmRegion::Blob) {
-            Some(base) => (0..n)
-                .map(|i| {
-                    // SAFETY: bounds-checked against BLOB_BYTES.
-                    let p = unsafe { base.add(off + i * 4) };
-                    u32::from_le_bytes(unsafe { std::ptr::read_unaligned(p.cast::<[u8; 4]>()) })
-                })
-                .collect(),
-            None => Vec::new(),
+        let tokens = match self.read_blob_tokens(append.blob_off, append.n) {
+            Ok(t) => t,
+            Err(msg) => {
+                Self::write_error(stream, 5, &format!("append: {msg}"))?;
+                return Ok(Flow::Continue(current));
+            }
         };
-        if let Err(msg) = self.prefill_tokens(sid, &tokens) {
+        if let Err(msg) = self.enqueue_append(sid, &tokens, append.flags & APPEND_STREAM != 0) {
             Self::write_error(stream, 5, &msg)?;
         }
         Ok(Flow::Continue(Some(sid)))
+    }
+
+    /// Read `n` little-endian tokens at `blob_off` from the SHM blob
+    /// region (`Err` when the range leaves the mapping; empty when the
+    /// blob region is unmapped).
+    fn read_blob_tokens(&self, blob_off: u64, n: u32) -> Result<Vec<u32>, String> {
+        let off = usize::try_from(blob_off).unwrap_or(usize::MAX);
+        let n = n as usize; // u32 → usize widening
+        if off > BLOB_BYTES || n > (BLOB_BYTES - off) / 4 {
+            return Err("blob range out of bounds".to_string());
+        }
+        let Some(base) = self.shm.region_ptr(ShmRegion::Blob) else {
+            return Ok(Vec::new());
+        };
+        Ok((0..n)
+            .map(|i| {
+                // SAFETY: bounds-checked against BLOB_BYTES.
+                let p = unsafe { base.add(off + i * 4) };
+                u32::from_le_bytes(unsafe { std::ptr::read_unaligned(p.cast::<[u8; 4]>()) })
+            })
+            .collect())
+    }
+
+    /// Stage an append's tokens: a STREAM append prefills whole
+    /// micro-chunks now and holds the tail (§10.2); `FINAL`/flagless
+    /// drains everything through the prefill and closes the stream.
+    fn enqueue_append(&mut self, sid: u64, tokens: &[u32], streaming: bool) -> Result<(), String> {
+        {
+            let session = self
+                .sessions
+                .get_mut(&sid)
+                .ok_or_else(|| format!("append: unknown session {sid}"))?;
+            session.pending.extend_from_slice(tokens);
+            session.stream_open |= streaming;
+        }
+        if !streaming {
+            return self.drain_stream_tail(sid);
+        }
+        let chunk = {
+            let session = self.sessions.get_mut(&sid).expect("session checked above");
+            let chunk = session.pending.len() - session.pending.len() % STREAM_MICRO_CHUNK_TOKENS;
+            if chunk == 0 {
+                return Ok(());
+            }
+            session.pending.drain(..chunk).collect::<Vec<u32>>()
+        };
+        self.prefill_tokens(sid, &chunk)
+    }
+
+    /// Drain a session's §10.2 unprocessed tail through the real
+    /// prefill and close the stream (used by `FINAL` appends,
+    /// `Generate`, checkpointing, rewind and pinning).
+    fn drain_stream_tail(&mut self, sid: u64) -> Result<(), String> {
+        let Some(session) = self.sessions.get_mut(&sid) else {
+            return Ok(());
+        };
+        session.stream_open = false;
+        if session.pending.is_empty() {
+            return Ok(());
+        }
+        let tail = std::mem::take(&mut session.pending);
+        self.prefill_tokens(sid, &tail)
+    }
+
+    /// Stamp the round's grammar id and drain any open §10.2 stream
+    /// tail — "only the unprocessed tail remains" after the streaming
+    /// micro-chunks, and the decode consumes it before the first
+    /// seeded step.
+    fn prep_generate(&mut self, sid: u64, grammar_id: u32) -> Result<(), String> {
+        if let Some(session) = self.sessions.get_mut(&sid) {
+            session.grammar_id = grammar_id;
+        }
+        self.drain_stream_tail(sid)
     }
 
     /// One seeded-sampler step (§7.5 temperature > 0): the step's
@@ -3068,8 +3460,9 @@ impl Daemon {
             Self::write_error(stream, 7, "generate: unknown grammar id")?;
             return Ok(Flow::Continue(current));
         };
-        if let Some(session) = self.sessions.get_mut(&sid) {
-            session.grammar_id = generate.grammar_id;
+        if let Err(msg) = self.prep_generate(sid, generate.grammar_id) {
+            Self::write_error(stream, 6, &msg)?;
+            return Ok(Flow::Continue(current));
         }
         let epoch = self.cancel_epoch.load(Ordering::Relaxed);
         // §7.5 temperature-0 verification drives the burst path; the
@@ -3091,6 +3484,10 @@ impl Daemon {
             if self.cancel_epoch.load(Ordering::Relaxed) != epoch {
                 break;
             }
+            // §8.5: a long generate round still hits the periodic
+            // checkpoint tick (cheap Instant check; at most one enqueue
+            // per interval).
+            self.maybe_periodic_checkpoints();
             let iter_start = Instant::now();
             let first = pending_seed.is_none();
             // §7.3 "root = last committed token": each seed is the
@@ -3147,11 +3544,7 @@ impl Daemon {
             if round_finished {
                 break;
             }
-            // §3.1 thermal governor input: the 60 s EMA of
-            // ms/iteration vs. the calibrated baseline.
-            if let Ok(mut gov) = self.governor.lock() {
-                gov.observe_iteration_ms(iter_start.elapsed().as_secs_f32() * 1_000.0);
-            }
+            self.observe_iteration_thermal(iter_start.elapsed().as_secs_f32() * 1_000.0);
         }
         // The last burst's correction was reported but not forwarded
         // (it seeds an iteration that never runs at `max_out`): commit
@@ -3161,15 +3554,9 @@ impl Daemon {
         // (one routing event per (layer, token), §12 Days 4–8).
         if failure.is_none()
             && let Some(corr) = pending_seed
+            && let Err(msg) = self.commit_trailing_seed(sid, corr, grammar.as_ref())
         {
-            match self.commit_decode_step(sid, corr, grammar.as_ref()) {
-                // The round is over: this commit only restores the
-                // §7.3 "root = last committed token" state invariant —
-                // the next round's tree drafts from its own seed's
-                // hidden, so the tail stays disarmed here.
-                Ok((_dfa, pre_step)) => self.publish_forwarded(sid, &pre_step, 0),
-                Err(msg) => failure = Some(msg),
-            }
+            failure = Some(msg);
         }
         if failure.is_none()
             && !round_finished
@@ -3179,13 +3566,67 @@ impl Daemon {
         }
         if let Some(msg) = failure {
             Self::write_error(stream, 6, &msg)?;
+            return Ok(Flow::Continue(Some(sid)));
         }
+        // §8.4: one T2 checkpoint at every turn end (ring of 6) — the
+        // round's finish terminator is the turn boundary, and the state
+        // above carries the trailing correction commit (the §7.3
+        // "root = last committed token" invariant the checkpoint
+        // captures).
+        self.record_turn_checkpoint(sid);
         Ok(Flow::Continue(Some(sid)))
     }
 
-    /// `PinPrefix{tier, ...}`: snapshot the current session at the
-    /// requested tier, keyed by the content hash of its token chain
-    /// (§2.5, §8.5), and reply with `PrefixPinned`.
+    /// Commit the round's trailing correction through the real forward:
+    /// this commit only restores the §7.3 "root = last committed token"
+    /// state invariant — the next round's tree drafts from its own
+    /// seed's hidden, so the two-CB tail stays disarmed here.
+    fn commit_trailing_seed(
+        &mut self,
+        sid: u64,
+        corr: u32,
+        grammar: Option<&Arc<TokenDfa>>,
+    ) -> Result<(), String> {
+        match self.commit_decode_step(sid, corr, grammar) {
+            Ok((_dfa, pre_step)) => {
+                self.publish_forwarded(sid, &pre_step, 0);
+                Ok(())
+            }
+            Err(msg) => Err(msg),
+        }
+    }
+
+    /// §3.1 thermal governor input: the 60 s EMA of ms/iteration vs.
+    /// the calibrated baseline.
+    fn observe_iteration_thermal(&mut self, iteration_ms: f32) {
+        if let Ok(mut gov) = self.governor.lock() {
+            gov.observe_iteration_ms(iteration_ms);
+        }
+    }
+
+    /// Take the session's T2 turn checkpoint (§8.4): the committed
+    /// forward state, token position, grammar cursor and post-stack
+    /// hidden, newest-first in the [`TURN_CHECKPOINT_RING`] ring.
+    fn record_turn_checkpoint(&mut self, sid: u64) {
+        let Some(session) = self.sessions.get_mut(&sid) else {
+            return;
+        };
+        let ckpt = TurnCheckpoint {
+            capture: session.fs.capture(),
+            tokens_len: u32::try_from(session.tokens.len()).unwrap_or(u32::MAX),
+            dfa_state: session.dfa_state,
+            last_hidden: session.last_hidden.clone(),
+        };
+        session.turn_ckpts.push_front(ckpt);
+        while session.turn_ckpts.len() > TURN_CHECKPOINT_RING {
+            session.turn_ckpts.pop_back();
+        }
+    }
+
+    /// `PinPrefix{tier, parent_snapshot, blob_off, n}` (§2.5): `n = 0`
+    /// snapshots the current session at the requested tier, keyed by
+    /// the content hash of its token chain (§8.5); `n > 0` pins the
+    /// blob-carried prefix itself. Replies with `PrefixPinned`.
     ///
     /// # Errors
     /// I/O errors writing error/reply frames.
@@ -3208,6 +3649,47 @@ impl Daemon {
                 return Ok(Flow::Continue(current));
             }
         };
+        // The pinned parent chains (§8.2 "T1 … chained on T0"): a
+        // non-zero `parent_snapshot` prefixes the pinned snapshot's
+        // id — the first 8 bytes of the parent's content key.
+        let parent = (pin.parent_snapshot != 0).then(|| {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&pin.parent_snapshot.to_le_bytes());
+            SnapshotId(id)
+        });
+        // §2.5 `PinPrefix{tier, parent_snapshot, blob_off, n}`: `n > 0`
+        // pins the blob prefix itself — the harness re-pins a T0/T1
+        // span (system prompt, repo file) without a session around it.
+        // Already-pinned prefixes reuse the stored snapshot (§8.2 "T1 …
+        // refreshed … without re-prefilling T0"); a new prefix prefills
+        // through the real forward once and reports the real time.
+        if pin.n > 0 {
+            let tokens = match self.read_blob_tokens(pin.blob_off, pin.n) {
+                Ok(t) => t,
+                Err(msg) => {
+                    Self::write_error(stream, 10, &format!("pin_prefix: {msg}"))?;
+                    return Ok(Flow::Continue(current));
+                }
+            };
+            let key = snapshot_key(&self.config_hash, &tokens);
+            let (state_bytes, kv_blocks, prefill_ms) = match self.pin_blob_prefix(&tokens, tier) {
+                Ok(v) => v,
+                Err(msg) => {
+                    Self::write_error(stream, 10, &format!("pin_prefix: {msg}"))?;
+                    return Ok(Flow::Continue(current));
+                }
+            };
+            if let Some(snap) = self.snapshots.get_mut(&key) {
+                snap.parent.clone_from(&parent);
+            }
+            let pinned = PrefixPinned::new(key, state_bytes, kv_blocks, prefill_ms);
+            stream.write_all(&frame_bytes(&pinned))?;
+            return Ok(Flow::Continue(current));
+        }
+        if let Err(msg) = self.drain_stream_tail(sid) {
+            Self::write_error(stream, 10, &format!("pin_prefix stream tail: {msg}"))?;
+            return Ok(Flow::Continue(current));
+        }
         let pin_tokens = self
             .sessions
             .get(&sid)
@@ -3216,35 +3698,88 @@ impl Daemon {
             Self::write_error(stream, 8, "pin_prefix: session gone")?;
             return Ok(Flow::Continue(current));
         };
-        let snap = self.build_snapshot(session, tier);
+        let mut snap = self.build_snapshot(session, tier);
+        snap.parent.clone_from(&parent);
         let key = snapshot_key(&self.config_hash, &pin_tokens);
-        self.snapshots.insert(key, snap);
+        let state_bytes = u64::try_from(snap.gdn_state.data.len() * 4).unwrap_or(u64::MAX);
         let kv_blocks = self
             .sessions
             .get(&sid)
             .map_or(0, |s| u64::try_from(s.fs.kv_page_count()).unwrap_or(0));
-        let pinned = PrefixPinned::new(key, 0, kv_blocks, 0);
+        self.snapshots.insert(key, snap);
+        let pinned = PrefixPinned::new(key, state_bytes, kv_blocks, 0);
         stream.write_all(&frame_bytes(&pinned))?;
         Ok(Flow::Continue(current))
     }
 
-    /// `Checkpoint{sid}`: persist a T1 snapshot of the session to
-    /// `<checkpoint_dir>/snap-<sid>.kpfx` via the T5 thread (§8.5).
+    /// Pin a blob-carried prefix at `tier`: keyed by its content hash,
+    /// prefilled through the real forward the first time (the §2.5
+    /// `prefill_ms` reply field is the measured prefill), reused from
+    /// the snapshot store on a re-pin. Returns
+    /// `(state_bytes, kv_blocks, prefill_ms)` for the `PrefixPinned`
+    /// reply.
+    fn pin_blob_prefix(&mut self, tokens: &[u32], tier: Tier) -> Result<(u64, u64, u64), String> {
+        let key = snapshot_key(&self.config_hash, tokens);
+        if self.snapshots.contains_key(&key) {
+            // §8.2: an already-pinned prefix refreshes without
+            // re-prefilling.
+            return Ok((0, 0, 0));
+        }
+        let start = Instant::now();
+        let mut scratch = Session::new(&self.config);
+        let hiddens = scratch
+            .fs
+            .prefill(&self.weights, tokens, Some(&mut scratch.trace))
+            .map_err(|e| format!("pin prefill: {e}"))?;
+        if let Some(h) = hiddens.last() {
+            scratch.last_hidden.clone_from(h);
+        }
+        scratch.tokens = tokens.to_vec();
+        // The pinned span is the §7.2 (a) Tier 0/1 content the
+        // exact-copy trigger indexes against.
+        if scratch.ngram_bulk_insert(0, scratch.tokens.len()).is_err() {
+            self.ngram_errors += 1;
+        }
+        scratch.tier_spans.push((0, scratch.tokens.len()));
+        let snap = self.build_snapshot(&scratch, tier);
+        let state_bytes = u64::try_from(snap.gdn_state.data.len() * 4).unwrap_or(u64::MAX);
+        let kv_blocks = u64::try_from(scratch.fs.kv_page_count()).unwrap_or(0);
+        let prefill_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.snapshots.insert(key, snap);
+        Ok((state_bytes, kv_blocks, prefill_ms))
+    }
+
+    /// `Checkpoint{sid}`: persist the session as a v3 `.kpfx` to
+    /// `<checkpoint_dir>/snap-<sid>.kpfx` via the T5 thread (§8.5) —
+    /// the page-copy restore block carries the live KV pages, so a
+    /// restart adopts the state through
+    /// [`ForwardState::try_resume`] without replaying the chain. Any
+    /// open §10.2 stream tail drains first: the checkpoint covers
+    /// every token the harness sent.
     ///
     /// # Errors
     /// I/O errors writing the error frame.
     fn handle_checkpoint(&mut self, stream: &mut UnixStream, ckpt: Checkpoint) -> io::Result<Flow> {
+        if let Err(msg) = self.drain_stream_tail(ckpt.sid) {
+            Self::write_error(stream, 9, &format!("checkpoint stream tail: {msg}"))?;
+            return Ok(Flow::Continue(None));
+        }
         let Some(session) = self.sessions.get(&ckpt.sid) else {
             Self::write_error(stream, 9, "checkpoint: unknown session")?;
             return Ok(Flow::Continue(None));
         };
         let snap = self.build_snapshot(session, Tier::T1);
+        let restore = Self::build_restore_capture(session);
         let tokens = session.tokens.clone();
         let path = self
             .checkpoint_dir
             .join(format!("snap-{:016x}.kpfx", ckpt.sid));
         let path_string = path.to_string_lossy().into_owned();
-        if let Err(e) = self.threads.persist(path_string.clone(), snap, tokens) {
+        if let Err(e) = self
+            .threads
+            .persist(path_string.clone(), snap, tokens, Some(restore))
+        {
+            self.checkpoint_errors += 1;
             Self::write_error(stream, 7, &format!("checkpoint failed: {e}"))?;
         }
         // §8.4/§3.1: the daemon's retained checkpoint set is a ring the
@@ -3257,6 +3792,29 @@ impl Daemon {
             .map_or(usize::MAX, |g| g.checkpoint_ring());
         self.trim_checkpoints(ring_cap);
         Ok(Flow::Continue(None))
+    }
+
+    /// The §8.5 page-copy restore block for a session's live state:
+    /// per-layer GDN slices, raw Q8 KV pages, `kv_len`/`pos`, the
+    /// post-stack hidden, and the session's n-gram index fragment
+    /// (nonzero slot→entry pairs, ascending slot order).
+    fn build_restore_capture(session: &Session) -> RestoreCapture {
+        let cap = session.fs.capture();
+        let ngram_fragment = session
+            .ngram_table
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| **entry != 0)
+            .map(|(i, entry)| (u32::try_from(i).unwrap_or(u32::MAX), *entry))
+            .collect();
+        RestoreCapture {
+            gdn_layers: cap.gdn_states,
+            kv_pages: cap.kv_pages,
+            kv_len: cap.kv_len,
+            pos: cap.pos,
+            last_hidden: session.last_hidden.clone(),
+            ngram_fragment,
+        }
     }
 
     /// `Restore{path}`: load a `.kpfx` snapshot, verify its config hash,
@@ -3325,6 +3883,13 @@ impl Daemon {
             accept_history: src.accept_history.clone(),
             pruned_nodes: src.pruned_nodes,
             forced_picks: src.forced_picks,
+            // The branch starts at the source's committed state: no
+            // open §10.2 stream and no pending tail of its own (the
+            // source's tail stays with the source). The §8.4 turn
+            // checkpoints are valid ancestors for the branch.
+            stream_open: false,
+            pending: Vec::new(),
+            turn_ckpts: src.turn_ckpts.clone(),
         });
         if let Some(mut session) = cloned {
             // A fresh session id: the device mirror re-seeds for it on
@@ -3338,10 +3903,13 @@ impl Daemon {
         Ok(Flow::Continue(current))
     }
 
-    /// `Rewind{sid, to_pos}`: truncate the token chain to `to_pos`,
-    /// rebuild the forward state from scratch, and re-prefill the
-    /// retained chain (§8.4: truncate KV, re-prefill the gap), DFA
-    /// state included.
+    /// `Rewind{sid, to_pos}` (§8.4): restore the nearest checkpoint ≤
+    /// `to_pos` — the §8.2/§8.4 T2 turn-checkpoint ring first (state
+    /// adopt via [`ForwardState::resume`], no forward replay, then
+    /// re-prefill only the gap "≤ one turn") — and fall back to the
+    /// full chain replay when no checkpoint covers the cut. Any open
+    /// §10.2 stream tail drains first: sent content enters the
+    /// committed state the rewind truncates.
     ///
     /// # Errors
     /// I/O errors writing the error frame.
@@ -3355,6 +3923,10 @@ impl Daemon {
             Self::write_error(stream, 13, "rewind: unknown session")?;
             return Ok(Flow::Continue(current));
         }
+        if let Err(msg) = self.drain_stream_tail(rewind.sid) {
+            Self::write_error(stream, 13, &format!("rewind stream tail: {msg}"))?;
+            return Ok(Flow::Continue(current));
+        }
         let plan = self.sessions.get(&rewind.sid).map(|s| {
             let to = usize::try_from(rewind.to_pos)
                 .unwrap_or(usize::MAX)
@@ -3364,6 +3936,28 @@ impl Daemon {
         let Some((retained, grammar_id)) = plan else {
             return Ok(Flow::Continue(current));
         };
+        // §8.4 "restores the nearest checkpoint ≤ to_pos": newest-first
+        // ring scan for the first turn checkpoint that covers the cut.
+        let ckpt = self
+            .sessions
+            .get(&rewind.sid)
+            .and_then(|s| {
+                let to_u32 = u32::try_from(retained.len()).unwrap_or(u32::MAX);
+                s.turn_ckpts.iter().find(|c| c.tokens_len <= to_u32)
+            })
+            .cloned();
+        if let Some(ckpt) = ckpt {
+            match self.rewind_via_checkpoint(rewind.sid, &ckpt, &retained, grammar_id) {
+                Ok(()) => {
+                    self.turn_ckpt_restores += 1;
+                    return Ok(Flow::Continue(current));
+                }
+                Err(msg) => {
+                    Self::write_error(stream, 13, &msg)?;
+                    return Ok(Flow::Continue(current));
+                }
+            }
+        }
         let grammar = (grammar_id != 0)
             .then(|| self.grammars.get(&grammar_id).cloned())
             .flatten();
@@ -3403,6 +3997,70 @@ impl Daemon {
             }
         }
         Ok(Flow::Continue(current))
+    }
+
+    /// Adopt a T2 turn checkpoint for `sid` and re-prefill the gap
+    /// (§8.4: truncate KV at the checkpoint, replay only the gap —
+    /// "≤ one turn"). The n-gram index rebuilds over the retained chain
+    /// (checkpoint span + gap), the DFA cursor re-steps the gap, and a
+    /// fresh n-gram epoch re-seeds the device mirror.
+    fn rewind_via_checkpoint(
+        &mut self,
+        sid: u64,
+        ckpt: &TurnCheckpoint,
+        retained: &[u32],
+        grammar_id: u32,
+    ) -> Result<(), String> {
+        let ck_len = usize::try_from(ckpt.tokens_len).unwrap_or(usize::MAX);
+        if ck_len > retained.len() {
+            return Err("rewind checkpoint beyond the retained chain".to_string());
+        }
+        let gap = retained[ck_len..].to_vec();
+        let mut fresh = Session::new(&self.config);
+        fresh.fs = ForwardState::resume(&self.config, &ckpt.capture);
+        if gap.is_empty() {
+            fresh.last_hidden.clone_from(&ckpt.last_hidden);
+        } else {
+            let hiddens = fresh
+                .fs
+                .prefill(&self.weights, &gap, Some(&mut fresh.trace))
+                .map_err(|e| format!("rewind gap prefill: {e}"))?;
+            if let Some(h) = hiddens.last() {
+                fresh.last_hidden.clone_from(h);
+            }
+        }
+        fresh.tokens = retained.to_vec();
+        // §7.2 (a): the retained chain re-enters a fresh n-gram index —
+        // the checkpoint's span first, then the gap (same drop-on-full
+        // contract as the prefill path).
+        if fresh.ngram_bulk_insert(0, ck_len).is_err() {
+            self.ngram_errors += 1;
+        }
+        if !gap.is_empty() && fresh.ngram_bulk_insert(ck_len, fresh.tokens.len()).is_err() {
+            self.ngram_errors += 1;
+        }
+        let mut state = ckpt.dfa_state;
+        if grammar_id != 0
+            && let Some(dfa) = self.grammars.get(&grammar_id)
+        {
+            for &token in &gap {
+                state = dfa
+                    .step(state as usize, token)
+                    .map_or(0, |s| u32::try_from(s).unwrap_or(u32::MAX));
+            }
+        } else {
+            state = 0;
+        }
+        fresh.dfa_state = state;
+        fresh.grammar_id = grammar_id;
+        // The old branch's turn checkpoints do not carry over: the ring
+        // belongs to the rebuilt session (§8.4 branches accumulate
+        // their own turn ends).
+        self.stamp_ngram_epoch(&mut fresh);
+        if let Some(session) = self.sessions.get_mut(&sid) {
+            *session = fresh;
+        }
+        Ok(())
     }
 
     /// `Stats`: pending E2A ring depth, committed token totals, and the
