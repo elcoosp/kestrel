@@ -369,7 +369,7 @@ impl StackGeom {
             .validate()
             .map_err(|e| format!("decode-stack graph: {e}"))?;
         let half = config.qsa_kv_heads * config.qsa_head_dim;
-        if config.n_qsa_layers != 0 && half % 32 != 0 {
+        if config.n_qsa_layers != 0 && !half.is_multiple_of(32) {
             return Err(format!(
                 "decode-stack graph: QSA KV width {half} is not a multiple of \
                  32; the in-kernel Q8A32 quantize needs whole scale groups"
