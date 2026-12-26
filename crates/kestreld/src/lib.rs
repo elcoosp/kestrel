@@ -6,6 +6,7 @@
 //! memory is one mapping with six logical sub-regions (§2.3).
 
 pub mod engram;
+pub mod final_bench;
 pub mod governor;
 pub mod server;
 
