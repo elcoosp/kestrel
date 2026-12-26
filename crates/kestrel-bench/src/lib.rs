@@ -434,6 +434,16 @@ pub mod harness {
     }
 }
 
+/// The §12 Days 29–30 final-benchmark row's pure measurement half:
+/// the benchmark protocol's corpora + report types, the head-to-head
+/// gate ("**≥1.25× … vs latest oMLX … with 0 swapouts, or written
+/// per-kernel gap analysis**"), the real spawned-process baseline
+/// legs, the `powermetrics` tokens/J sampler, and the written
+/// per-block gap analysis. `kestreld::final_bench` is the
+/// daemon-driving half that fills the report from the real serving
+/// path.
+pub mod final_bench;
+
 /// The §12 Days 13–16 soak's measurement half: the RSS/swap sampler,
 /// the gate evaluation ("**soak: 0 swapouts, RSS ≤28 GB**"), and the
 /// report the overnight run leaves behind. The operational half —
