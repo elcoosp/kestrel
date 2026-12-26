@@ -92,6 +92,11 @@ fn build_daemon(
     if let Some(mapping) = mapping {
         daemon.attach_engram_mapping(mapping);
     }
+    // §8.5 periodic checkpoint interval (0 disables the periodic
+    // writer; explicit `Checkpoint` frames always work).
+    if let Some(secs) = file.checkpoint_interval_secs {
+        daemon.set_checkpoint_interval(secs);
+    }
     Ok(daemon)
 }
 
