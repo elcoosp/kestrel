@@ -183,5 +183,9 @@ jobs:
         run: cargo test -p kestrel-core --test gdn_f16_state --locked
       - name: Row 27-28 gdn_state=f16 drift eval bench
         run: cargo test -p kestrel-core --bench gdn_f16_drift --locked
+      - name: Row 27-28 dispatch fusion structure pins (fused inventory, gap-model gain gate)
+        run: cargo test -p kestrel-metal --test dispatch_fusion --locked
+      - name: Row 27-28 dispatch fusion inventory gate bench
+        run: cargo test -p kestrel-metal --bench dispatch_fusion --locked
       - name: Row 3 layer-0 + decode-stack graph (device tests run when a device exists)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
