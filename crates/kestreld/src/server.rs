@@ -576,7 +576,7 @@ impl DaemonThreads {
                         while !stop.load(Ordering::Relaxed) {
                             hb.fetch_add(1, Ordering::Relaxed);
                             ticks += 1;
-                            if ticks % 50 == 0
+                            if ticks.is_multiple_of(50)
                                 && let Ok(mut gov) = governor.lock()
                             {
                                 gov.poll();
