@@ -170,9 +170,9 @@ fn row3_hybrid_stack_graph_pins_the_qsa_block() {
     // argument buffer at the Frame's QSA window (offset 48).
     let qsa_first = 1 + gdn_block_kernels(true, geom.graph.top_k).len();
     for (off, name) in [
-        (qsa_first + 4, "qkv_rope_append"),
-        (qsa_first + 5, "qsa_block_select"),
-        (qsa_first + 7, "flash_decode_sparse"),
+        (qsa_first, "qkv_rope_append"),
+        (qsa_first + 1, "qsa_block_select"),
+        (qsa_first + 3, "flash_decode_sparse"),
     ] {
         assert_eq!(prologue[off].kernel, name);
         let last = prologue[off].buffer_offsets.len() - 1;
@@ -183,7 +183,7 @@ fn row3_hybrid_stack_graph_pins_the_qsa_block() {
         );
     }
     // fd_reduce_oproj is static (o_proj + residual over baked weights).
-    let fd = &prologue[qsa_first + 8];
+    let fd = &prologue[qsa_first + 4];
     assert_eq!(fd.kernel, "fd_reduce_oproj");
     assert!(
         fd.buffer_offsets.iter().all(|&o| o == 0),
@@ -333,26 +333,16 @@ fn head_tail_kernels() -> Vec<&'static str> {
 /// `row3_layer_stack` tests pin, shared here for the hybrid want-lists).
 #[cfg(not(target_os = "macos"))]
 fn gdn_block_kernels(first_layer: bool, top_k: usize) -> Vec<&'static str> {
-    let mut k = vec![
-        "rmsnorm",
-        "dense_gemv",
-        "dense_gemv",
-        "dense_gemv",
-        "dense_gemv",
-        "dense_gemv",
-        "sigmoid",
-        "sigmoid",
-        "gdn_recurrence",
-        "dense_gemv",
-    ];
-    k.push(if first_layer {
-        "mtp_block"
-    } else {
-        "residual_add"
-    });
-    k.extend(["rmsnorm", "dense_gemv"]);
-    k.extend(expert_block_kernels(top_k));
-    k
+    let _ = (first_layer, top_k); // the embed mode rides the params; the slots share one dispatch
+    vec![
+        "gdn_inproj",      // §5.4 fused norm + q,k,v,β,α + sigmoid (Days 27–28)
+        "gdn_recurrence",  // §5.4 delta rule over the staged state
+        "fd_reduce_oproj", // fused wo out-projection + residual
+        "router_logits",   // §5.3 router, the §5.2 norm fold in its prologue
+        "route_select_sort",
+        "moe_gate_up_silu",  // §5.1 fused slot dispatch (Days 27–28)
+        "moe_down_residual", // §5.3 weighted reduction + residual fold
+    ]
 }
 
 /// The pinned §5.5 QSA layer-block command sequence (+ the shared
@@ -363,31 +353,21 @@ fn gdn_block_kernels(first_layer: bool, top_k: usize) -> Vec<&'static str> {
 #[cfg(not(target_os = "macos"))]
 fn qsa_block_kernels(first_layer: bool, top_k: usize) -> Vec<&'static str> {
     let _ = first_layer; // the QSA residual primitive handles both modes
-    let mut k = vec![
-        "rmsnorm",             // norm_attn over the stream
-        "dense_gemv",          // wq
-        "dense_gemv",          // wk
-        "dense_gemv",          // wv
-        "qkv_rope_append",     // §5.5 rope + Q8 append into the staging slots
-        "qsa_block_select",    // §5.5 page scoring (q · meanK)
-        "qsa_select_pages",    // §5.5 top-8 selection (tie-band, stable)
+    let _ = top_k; // the fused gate_up covers all slots in one dispatch
+    vec![
+        "qkv_rope_append",  // §5.5 projections + norm fold + rope + Q8 append (Days 27–28)
+        "qsa_block_select", // §5.5 page scoring (q · meanK)
+        "qsa_select_pages", // §5.5 top-8 selection (tie-band, stable)
         "flash_decode_sparse", // §5.5 gathered softmax attention, Q8 dequant inline
-        "fd_reduce_oproj",     // §5.5 fixed-order combine + o_proj + residual
-        "rmsnorm",             // norm_moe
-        "dense_gemv",          // router
-    ];
-    k.extend(expert_block_kernels(top_k));
-    k
+        "fd_reduce_oproj",  // §5.5 fixed-order combine + o_proj + residual
+        "router_logits",    // §5.3 router, the §5.2 norm fold in its prologue
+        "route_select_sort",
+        "moe_gate_up_silu",  // §5.1 fused slot dispatch (Days 27–28)
+        "moe_down_residual", // §5.3 weighted reduction + residual fold
+    ]
 }
 
 #[cfg(not(target_os = "macos"))]
-fn expert_block_kernels(top_k: usize) -> Vec<&'static str> {
-    let mut k = vec!["route_select_sort"];
-    k.extend(std::iter::repeat_n("moe_gate_up_silu", top_k));
-    k.extend(["moe_down", "residual_add"]);
-    k
-}
-
 /// Frame round trip through the new QSA window: `pos`/`kv_len` land at
 /// offset 48 and read back identically (the per-iteration QSA state the
 /// three dynamic kernels consume without re-encoding, §5.1/§6.6).
