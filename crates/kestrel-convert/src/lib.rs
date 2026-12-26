@@ -118,60 +118,7 @@ impl From<std::io::Error> for ConversionError {
 
 // ---------- f16 helpers (scales are half2{d,m} per §4.2) ----------
 
-/// f32 → f16 bits (round-to-nearest-even, flushes subnormals toward zero
-/// beyond the smallest normal — scales in this crate are normal-range).
-#[must_use]
-pub fn f32_to_f16(x: f32) -> u16 {
-    let bits = x.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = i32::try_from((bits >> 23) & 0xff).unwrap_or(0) - 112;
-    let mant = bits & 0x7f_ffff;
-    if exp >= 31 {
-        return sign | 0x7c00; // inf/nan magnitude
-    }
-    if exp <= 0 {
-        if exp < -10 {
-            return sign;
-        }
-        // Subnormal: shift mantissa with implicit bit.
-        let m = mant | 0x80_0000;
-        let shift = 14 - exp;
-        let half = (m >> shift) & 0x3ff;
-        let round = (m >> (shift - 1)) & 1;
-        return sign | ((half + round) as u16).min(0x3ff);
-    }
-    let half = ((exp as u32) << 10) | (mant >> 13);
-    let round = (mant >> 12) & 1;
-    (sign | ((half + round) as u16).min(0x7bff)) & 0x7fff | sign
-}
-
-/// f16 bits → f32 (exact).
-#[must_use]
-pub fn f16_to_f32(h: u16) -> f32 {
-    let sign = u32::from(h & 0x8000) << 16;
-    let exp = (h >> 10) & 0x1f;
-    let mant = u32::from(h & 0x3ff);
-    let bits = match exp {
-        0 => {
-            if mant == 0 {
-                sign
-            } else {
-                // Subnormal: normalize.
-                let mut e = 0i32;
-                let mut m = mant;
-                while m & 0x400 == 0 {
-                    m <<= 1;
-                    e -= 1;
-                }
-                m &= 0x3ff;
-                sign | (((127 - 15 + e) as u32) << 23) | (m << 13)
-            }
-        }
-        31 => sign | (0xff << 23) | (mant << 13),
-        _ => sign | ((u32::from(exp + 112)) << 23) | (mant << 13),
-    };
-    f32::from_bits(bits)
-}
+pub use kestrel_core::f16::{f16_to_f32, f32_to_f16};
 
 fn put_half2(buf: &mut [u8], d: f32, m: f32) {
     buf[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
@@ -494,12 +441,84 @@ pub struct SolverTensor {
     pub cols: usize,
 }
 
-/// Greedy precision solver: start every tensor at Q4A64, then apply
-/// priority upgrades while the byte budget allows. With `turbo`,
-/// routed experts start at Q3A64 in pass 1 (freeing budget), matching
-/// §4.5's two-pass turbo behavior.
+/// §3.1 launch profiles — the converter output the daemon selects at
+/// launch: *"balanced (19.5 GB, default), turbo (≈16.5 GB: routed
+/// experts `Q3A64`, frees 3 GB for larger Engram hot set + deeper
+/// snapshot arena), safe (wired ≤20.5 GB if the wired limit cannot be
+/// raised)"*.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Profile {
+    /// The plan default: `Q4A64` everywhere, §4.5 upgrades while the
+    /// 19.5 GB weights budget allows.
+    #[default]
+    Balanced,
+    /// §4.5's two-pass turbo: routed experts demote to `Q3A64` (hot
+    /// ones re-upgrade first when routing frequencies are supplied) and
+    /// the weights budget drops to ≈16.5 GB.
+    Turbo,
+    /// The wired-ceiling fallback: no routed demotion, weights budget
+    /// keeps headroom under the plan's 20.5 GB wired cap (the §3
+    /// table's ≈1.7 GB of non-weight wired state: KV 1.426 + staging
+    /// 0.10 + GDN 0.126 + conv/replay/MTP 0.02 + snapshot arena 0.54 —
+    /// rounded to the GB grid).
+    Safe,
+}
+
+impl Profile {
+    /// Parse the launch-config profile name.
+    #[must_use]
+    pub fn for_name(name: &str) -> Option<Self> {
+        match name {
+            "balanced" => Some(Self::Balanced),
+            "turbo" => Some(Self::Turbo),
+            "safe" => Some(Self::Safe),
+            _ => None,
+        }
+    }
+
+    /// §3.1 weights byte budget for the profile.
+    #[must_use]
+    pub const fn budget_bytes(self) -> usize {
+        match self {
+            Self::Balanced => 19_500_000_000,
+            Self::Turbo => 16_500_000_000,
+            Self::Safe => 17_800_000_000,
+        }
+    }
+
+    /// Whether the profile carries the §4.5 turbo pass.
+    #[must_use]
+    pub const fn is_turbo(self) -> bool {
+        matches!(self, Self::Turbo)
+    }
+
+    /// §4.1 container flags word for the profile: bit2 turbo-profile,
+    /// clear on the other outputs.
+    #[must_use]
+    pub const fn container_flags(self) -> u32 {
+        if self.is_turbo() { 0b0100 } else { 0 }
+    }
+}
+
+/// Greedy precision solver over a §3.1 profile (the
+/// [`solve_precision`] turbo flag generalized): start every tensor at
+/// `Q4A64` (routed experts at `Q3A64` under [`Profile::Turbo`]), then
+/// apply priority upgrades while the byte budget allows.
+///
+/// `frequency` (parallel to `tensors`, `0.0` for non-routed tensors)
+/// feeds §4.5's *"tries `Q3A64` on routed experts ranked by routing
+/// frequency (hot experts stay `Q4A64`)"*: under [`Profile::Turbo`],
+/// routed experts re-upgrade to `Q4A64` hottest-first while the budget
+/// holds. An empty `frequency` slice keeps the unranked two-pass
+/// behavior (every routed expert demoted).
 #[must_use]
-pub fn solve_precision(tensors: &[SolverTensor], budget_bytes: usize, turbo: bool) -> Vec<Dtype> {
+pub fn solve_precision_ranked(
+    tensors: &[SolverTensor],
+    budget_bytes: usize,
+    profile: Profile,
+    frequency: &[f32],
+) -> Vec<Dtype> {
+    let turbo = profile.is_turbo();
     let mut chosen: Vec<Dtype> = tensors
         .iter()
         .map(|t| {
@@ -517,6 +536,30 @@ pub fn solve_precision(tensors: &[SolverTensor], budget_bytes: usize, turbo: boo
             .map(|(t, d)| tiled_bytes(t.rows, t.cols, *d))
             .sum()
     };
+    // §4.5 hot-expert retention: re-upgrade routed experts to `Q4A64`
+    // hottest-first while the budget allows (frequency ties keep tensor
+    // order, so an unmeasured list behaves deterministically).
+    if turbo && frequency.len() == tensors.len() {
+        let mut ranked: Vec<usize> = (0..tensors.len())
+            .filter(|&i| tensors[i].kind == TensorKind::RoutedExpert && chosen[i] != Dtype::Q4A64)
+            .collect();
+        ranked.sort_by(|a, b| {
+            frequency[*b]
+                .total_cmp(&frequency[*a])
+                .then_with(|| a.cmp(b))
+        });
+        for &i in &ranked {
+            let delta = i64::try_from(tiled_bytes(tensors[i].rows, tensors[i].cols, Dtype::Q4A64))
+                .unwrap_or(i64::MAX)
+                - i64::try_from(tiled_bytes(tensors[i].rows, tensors[i].cols, chosen[i]))
+                    .unwrap_or(i64::MAX);
+            let total_now = i64::try_from(total(&chosen)).unwrap_or(i64::MAX);
+            let budget = i64::try_from(budget_bytes).unwrap_or(i64::MAX);
+            if delta > 0 && total_now + delta <= budget {
+                chosen[i] = Dtype::Q4A64;
+            }
+        }
+    }
     // Priority upgrades in §4.5 order.
     let upgrades: [(TensorKind, Dtype); 5] = [
         (TensorKind::LmHead, Dtype::Q4A32),
@@ -540,6 +583,24 @@ pub fn solve_precision(tensors: &[SolverTensor], budget_bytes: usize, turbo: boo
         }
     }
     chosen
+}
+
+/// Greedy precision solver: start every tensor at Q4A64, then apply
+/// priority upgrades while the byte budget allows. With `turbo`,
+/// routed experts start at Q3A64 in pass 1 (freeing budget), matching
+/// §4.5's two-pass turbo behavior.
+#[must_use]
+pub fn solve_precision(tensors: &[SolverTensor], budget_bytes: usize, turbo: bool) -> Vec<Dtype> {
+    solve_precision_ranked(
+        tensors,
+        budget_bytes,
+        if turbo {
+            Profile::Turbo
+        } else {
+            Profile::Balanced
+        },
+        &[],
+    )
 }
 
 // ---------- `.q4m4` container (§4.1) ----------
@@ -585,12 +646,33 @@ fn align16k(n: usize) -> usize {
     n.div_ceil(DATA_START) * DATA_START
 }
 
-/// Serialize a full `.q4m4` image in memory.
+/// Serialize a full `.q4m4` image in memory with the §4.1 container
+/// flags word set for `profile` (bit2 turbo-profile on the turbo
+/// output, clear otherwise — the word the daemon's launch profile
+/// check reads back through `Q4m4Mapping::flags`).
 ///
 /// # Panics
 /// Panics if a payload length disagrees with its shape/dtype tiles.
 #[must_use]
-pub fn write_q4m4_bytes(config: &kestrel_core::ModelConfig, tensors: &[Q4m4Tensor]) -> Vec<u8> {
+pub fn write_q4m4_bytes_profile(
+    config: &kestrel_core::ModelConfig,
+    tensors: &[Q4m4Tensor],
+    profile: Profile,
+) -> Vec<u8> {
+    write_q4m4_bytes_flags(config, tensors, profile.container_flags())
+}
+
+/// Serialize a full `.q4m4` image in memory with an explicit §4.1
+/// flags word (bit0 engram, bit1 MTP, bit2 turbo-profile).
+///
+/// # Panics
+/// Panics if a payload length disagrees with its shape/dtype tiles.
+#[must_use]
+pub fn write_q4m4_bytes_flags(
+    config: &kestrel_core::ModelConfig,
+    tensors: &[Q4m4Tensor],
+    flags: u32,
+) -> Vec<u8> {
     let cfg_hash = config.config_hash();
     let mut offsets: Vec<u32> = Vec::new();
     let mut cursor = DATA_START;
@@ -602,6 +684,7 @@ pub fn write_q4m4_bytes(config: &kestrel_core::ModelConfig, tensors: &[Q4m4Tenso
     let mut out = vec![0u8; total_len];
     out[0..8].copy_from_slice(&Q4M4_MAGIC);
     out[8..12].copy_from_slice(&1u32.to_le_bytes());
+    out[12..16].copy_from_slice(&flags.to_le_bytes());
     out[16..48].copy_from_slice(&cfg_hash);
     out[48..52].copy_from_slice(&(tensors.len() as u32).to_le_bytes());
     out[52..56].copy_from_slice(&(tensors.len() as u32).to_le_bytes());
@@ -626,6 +709,17 @@ pub fn write_q4m4_bytes(config: &kestrel_core::ModelConfig, tensors: &[Q4m4Tenso
     let digest: [u8; 32] = Sha256::digest(&out[DATA_START..]).into();
     out[64..96].copy_from_slice(&digest);
     out
+}
+
+/// Serialize a full `.q4m4` image in memory with a clear §4.1 flags
+/// word (the pre-profile entry point the Engram fixtures and examples
+/// use).
+///
+/// # Panics
+/// Panics if a payload length disagrees with its shape/dtype tiles.
+#[must_use]
+pub fn write_q4m4_bytes(config: &kestrel_core::ModelConfig, tensors: &[Q4m4Tensor]) -> Vec<u8> {
+    write_q4m4_bytes_flags(config, tensors, 0)
 }
 
 pub(crate) fn kind_from_u32(v: u32) -> Result<TensorKind, ConversionError> {
