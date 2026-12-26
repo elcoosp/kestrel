@@ -30,7 +30,8 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::config::ModelConfig;
 use crate::forward::RoutingTraceRecorder;
-use crate::tree::TREE_W_MAX;
+use crate::trace::{NGRAM_SLOTS, NgramTable, RecordedTrace, TraceError, ngram_hash};
+use crate::tree::{EXACT_COPY_ALPHA_GATE, TREE_W_MAX};
 
 /// One expert's routed work: `(node, route_weight)` pairs in node order.
 pub type ExpertGroup = (u32, Vec<(u32, f32)>);
@@ -239,6 +240,248 @@ pub fn measure_trace(
         m_est,
         w_cap: w_cap_decision(rho_mean),
     }
+}
+
+// ---------- §12 Days 9–12: the recorded-trace α proxy ----------
+//
+// The row's remaining noun half: "measure ρ **and α-proxy** on
+// **recorded** agent traces". The ρ half is [`measure_trace`] over the
+// recorded events; this half replays the trace's own token stream
+// through the §7.2 standard-mode n-gram draft (`NgramTable`, the
+// daemon index's semantics) and scores every draft against the
+// recorded continuation — the per-source α the §7.4 controller
+// consumes ("an EMA per (draft source, position, grammar-span vs.
+// free-text)"), measured offline without running the speculation loop.
+// It also measures the §7.2.1 exact-copy trigger's index quantity: the
+// unique strictly-earlier 4-gram match rate that arms the `W = 16`
+// chain once α crosses the gate.
+
+/// Inputs for [`measure_alpha_proxy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlphaProxyInputs {
+    /// The replayed §7.2 index's slot count — a non-empty power of two;
+    /// [`crate::trace::NGRAM_SLOTS`] (the plan's 2²²) at scale, smaller
+    /// for fixtures.
+    pub ngram_slots: usize,
+}
+
+impl Default for AlphaProxyInputs {
+    fn default() -> Self {
+        Self {
+            ngram_slots: NGRAM_SLOTS,
+        }
+    }
+}
+
+/// What the recorded-trace α-proxy measurement produced (§12 Days 9–12
+/// outputs, the α half of the row's noun).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AlphaProxyReport {
+    /// Drafting opportunities measured: positions with a recorded
+    /// continuation (trace length − 2).
+    pub positions: u32,
+    /// Positions where the §7.2 standard-mode draft offered tokens and
+    /// the recording covers the whole offer — an offer reaching past
+    /// the trace's end is not an observation (the live loop's verify
+    /// walk supplies every drafted token's outcome; a truncated
+    /// recording cannot), so it is neither counted nor folded.
+    pub drafted: u32,
+    /// Drafts whose first token equals the recorded continuation (the
+    /// temperature-0 walk's acceptance condition).
+    pub first_token_hits: u32,
+    /// The n-gram source's α EMA (weight 0.3, the repo's EMA weight,
+    /// over per-draft `accepted/offered`); 0.0 when nothing drafted.
+    pub alpha_ngram: f32,
+    /// The same EMA restricted to structured-span drafts (§7.4's
+    /// "grammar-span" axis); 0.0 when none measured.
+    pub alpha_structured: f32,
+    /// The same EMA restricted to free-text drafts; 0.0 when none
+    /// measured.
+    pub alpha_free: f32,
+    /// Scored drafts whose continuation tokens sit in a structured
+    /// span (the structured EMA's observation count).
+    pub structured_drafted: u32,
+    /// Scored drafts whose continuation tokens sit in free text.
+    pub free_drafted: u32,
+    /// Mean accepted prefix depth over scored drafts (≤
+    /// [`crate::trace::NGRAM_DRAFT_TOKENS`]; `E − 1` evidence for the
+    /// §11.2 commitment the §7.4 gain formula prices).
+    pub mean_accepted: f32,
+    /// Positions holding a unique strictly-earlier verified 4-gram
+    /// match (§7.2.1 — the exact-copy trigger's index quantity).
+    pub copy_positions: u32,
+    /// Longest run of consecutive copy positions (the verbatim span
+    /// length the `W = 16` chain would carry).
+    pub longest_copy_span: usize,
+    /// Whether the measured α crosses the §7.2.1 arm gate
+    /// (`EXACT_COPY_ALPHA_GATE`): the trigger's α half on real trace
+    /// data.
+    pub alpha_over_copy_gate: bool,
+}
+
+/// One fold of the α EMA: the first observation seeds with the raw
+/// rate, later ones apply the repo's 0.3-weight update.
+fn fold_alpha(prev: f32, rate: f32, first: bool) -> f32 {
+    if first {
+        rate
+    } else {
+        prev.mul_add(0.7, 0.3 * rate)
+    }
+}
+
+/// Measure the §7.4 α-proxy on a recorded agent trace (§12 Days 9–12):
+/// replay `trace`'s token stream through the §7.2 standard-mode n-gram
+/// draft — inserting each committed position into the replayed index,
+/// drafting at the position the live daemon would have, and scoring
+/// the draft against the recorded continuation — and fold the
+/// per-draft acceptance into the per-span-kind α EMAs the §7.4
+/// controller consumes. A draft never sees its own future: the replay
+/// table holds only strictly-earlier positions, so every drafted token
+/// comes from the trace's committed past, exactly as in the live
+/// serving loop.
+///
+/// Also measures the §7.2.1 exact-copy trigger's index quantity per
+/// position — the unique strictly-earlier verified 4-gram match — and
+/// the longest consecutive verbatim span it would drive the `W = 16`
+/// chain over.
+///
+/// # Errors
+/// [`TraceError::BadGeometry`] for a non-power-of-two
+/// [`AlphaProxyInputs::ngram_slots`]; [`TraceError::TableFull`] when
+/// that index fills (geometry far too small for the trace).
+#[must_use = "the measurement runs the full §7.2 replay"]
+pub fn measure_alpha_proxy(
+    trace: &RecordedTrace,
+    inputs: &AlphaProxyInputs,
+) -> Result<AlphaProxyReport, TraceError> {
+    let tokens = trace.tokens();
+    let spans = trace.spans();
+    let mut table = NgramTable::with_slots(inputs.ngram_slots)?;
+    let mut report = AlphaProxyReport::default();
+    let mut sum_accepted = 0u64;
+    let mut current_run = 0usize;
+    let mut last_copy_pos: Option<usize> = None;
+    // Every position with a recorded continuation is a drafting
+    // opportunity; the last token has none and neither drafts nor
+    // inserts (the cross-pinned loop inserts 2..len-1, mirroring the
+    // daemon's insert-every-commit before the next draft).
+    if tokens.len() < 3 {
+        report.alpha_over_copy_gate = report.alpha_ngram > EXACT_COPY_ALPHA_GATE;
+        return Ok(report);
+    }
+    for pos in 2..tokens.len() - 1 {
+        table.insert(tokens, pos)?;
+        report.positions += 1;
+
+        // §7.2 standard-mode draft, scored against the recorded
+        // continuation (temperature 0: accept the matching prefix).
+        // An offer reaching past the recording is not an observation:
+        // the live loop's verify walk always supplies the outcome for
+        // every drafted token, a truncated recording cannot, and
+        // folding it would book unconfirmable tokens as misses.
+        let history = &tokens[..=pos];
+        let draft = table.draft(history, pos);
+        if !draft.is_empty() && pos + 1 + draft.len() <= tokens.len() {
+            let mut accepted = 0usize;
+            while accepted < draft.len() && draft[accepted] == tokens[pos + 1 + accepted] {
+                accepted += 1;
+            }
+            report.drafted += 1;
+            report.first_token_hits += u32::from(draft[0] == tokens[pos + 1]);
+            sum_accepted += accepted as u64;
+            let rate = accepted as f32 / draft.len() as f32;
+            let first = report.drafted == 1;
+            report.alpha_ngram = fold_alpha(report.alpha_ngram, rate, first);
+            match spans[pos + 1] {
+                crate::trace::SpanKind::Structured => {
+                    let first_span = report.structured_drafted == 0;
+                    report.structured_drafted += 1;
+                    report.alpha_structured = fold_alpha(report.alpha_structured, rate, first_span);
+                }
+                crate::trace::SpanKind::Free => {
+                    let first_span = report.free_drafted == 0;
+                    report.free_drafted += 1;
+                    report.alpha_free = fold_alpha(report.alpha_free, rate, first_span);
+                }
+            }
+        }
+
+        // §7.2.1 exact-copy quantity: the 4-gram ending at `pos` must
+        // have exactly one strictly-earlier verified occurrence (the
+        // just-inserted entry at `pos` never counts).
+        if pos >= 3 {
+            let query = &tokens[pos - 3..=pos];
+            let key4 = ngram_hash(query);
+            let mut matched: Option<usize> = None;
+            let mut ambiguous = false;
+            for m in table.chain(key4) {
+                if m == pos || m < 3 || tokens[m - 3..=m] != *query {
+                    continue;
+                }
+                if matched.is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                matched = Some(m);
+            }
+            if !ambiguous && matched.is_some() {
+                report.copy_positions += 1;
+                current_run = if last_copy_pos == Some(pos - 1) {
+                    current_run + 1
+                } else {
+                    1
+                };
+                last_copy_pos = Some(pos);
+                report.longest_copy_span = report.longest_copy_span.max(current_run);
+            }
+        }
+    }
+    report.mean_accepted = if report.drafted == 0 {
+        0.0
+    } else {
+        sum_accepted as f32 / report.drafted as f32
+    };
+    report.alpha_over_copy_gate = report.alpha_ngram > EXACT_COPY_ALPHA_GATE;
+    Ok(report)
+}
+
+/// The full Days 9–12 measurement over one recorded agent trace: the
+/// ρ half ([`measure_trace`] over the recorded events), the α half
+/// ([`measure_alpha_proxy`] over the recorded tokens), and the D12
+/// gate's decision on the measured ρ — the row's
+/// "measure ρ and α-proxy on recorded agent traces" observable, plus
+/// the §12 decision band it feeds.
+///
+/// # Errors
+/// Propagates [`measure_alpha_proxy`]'s errors.
+#[must_use = "the measurement runs the full §7.2 replay"]
+pub fn measure_recorded_trace(
+    trace: &RecordedTrace,
+    window: usize,
+    config: &ModelConfig,
+    inputs: &AlphaProxyInputs,
+) -> Result<TraceReport, TraceError> {
+    let rho = measure_trace(&trace.to_recorder(), window, config);
+    let alpha = measure_alpha_proxy(trace, inputs)?;
+    let decision = d12_decision(rho.rho_mean);
+    Ok(TraceReport {
+        rho,
+        alpha,
+        decision,
+    })
+}
+
+/// Everything one recorded-trace measurement produced (§12 Days 9–12).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceReport {
+    /// The ρ half: sliding-window routing overlap over the recorded
+    /// events.
+    pub rho: RhoReport,
+    /// The α half: the §7.4 per-source α proxies over the recorded
+    /// tokens.
+    pub alpha: AlphaProxyReport,
+    /// The D12 decision band on the measured ρ.
+    pub decision: D12Decision,
 }
 
 /// §7.4 window-controller constants: the §0.3 byte split and §11
