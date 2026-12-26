@@ -32,7 +32,10 @@ pub use forward::{
 pub use gdn::{DeferredGdn, GdnGeom, GdnInput, delta_rule_step, prefill_chunk};
 pub use kv::{KvPageBytes, PagedKv, QsaLayerKv, dequantize_q8a32, quantize_q8a32};
 pub use mtp::{MtpStepper, mtp_chain};
-pub use persist::{LoadedSnapshot, PersistError, load_snapshot, save_snapshot, snapshot_key};
+pub use persist::{
+    LoadedSnapshot, PersistError, RestoreCapture, load_snapshot, save_snapshot, save_snapshot_v3,
+    snapshot_key,
+};
 pub use tree::{
     Decision, DraftNode, DraftTree, EXACT_COPY_ALPHA_GATE, EXACT_COPY_W, NodeSource, SourceAlpha,
     TREE_W_MAX, TreeVerifier, TreeVerifyOutput, exact_copy_chain, masked_argmax,
