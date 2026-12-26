@@ -88,6 +88,10 @@ jobs:
         run: cargo test -p kestrel-core --bench gdn_f16_drift --locked
       - name: Row 3 layer-0 + decode-stack graph (structure + oracle pins)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
+      - name: Row 29-30 final-bench protocol e2e (§12 quantities through the real serving path)
+        run: cargo test -p kestreld --test final_bench_e2e --locked
+      - name: Row 29-30 final-bench harness-pricing bench (§1 Axiom 4 share)
+        run: cargo test -p kestreld --bench final_bench --locked
       - name: Deny
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -201,3 +205,9 @@ jobs:
         run: cargo test -p kestrel-metal --bench dispatch_fusion --locked
       - name: Row 3 layer-0 + decode-stack graph (device tests run when a device exists)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
+      - name: Row 29-30 final-bench protocol e2e (§12 quantities through the real serving path)
+        run: cargo test -p kestreld --test final_bench_e2e --locked
+      - name: Row 29-30 final-bench harness-pricing bench (§1 Axiom 4 share)
+        run: cargo test -p kestreld --bench final_bench --locked
+      - name: Row 29-30 final-bench example smoke run (the harness runs on the Metal host)
+        run: KESTREL_FINAL_JSON_TOKENS=300 KESTREL_FINAL_RETRIEVAL_TOKENS=300 KESTREL_FINAL_PROSE_TOKENS=300 KESTREL_FINAL_ROUNDS=4 cargo run -p kestreld --example final_bench --locked
