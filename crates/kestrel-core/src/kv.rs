@@ -352,6 +352,25 @@ impl PagedKv {
         })
     }
 
+    /// Fallible check that a foreign page's byte counts match this
+    /// store's geometry — the guard a snapshot-restore path runs before
+    /// [`PagedKv::import_page`] (whose geometry asserts must never
+    /// fire on corrupt or third-party `.kpfx` files).
+    ///
+    /// # Errors
+    /// `Err((expected, actual))` of the first mismatching length.
+    pub fn validate_page_bytes(&self, page: &KvPageBytes) -> Result<(), (usize, usize)> {
+        let elems = self.page_tokens * self.n_qsa * self.kv_elems();
+        let layout_scales = self.page_tokens * self.n_qsa * 2 * self.groups_per_block();
+        if page.data.len() != elems {
+            return Err((elems, page.data.len()));
+        }
+        if page.scales.len() != layout_scales {
+            return Err((layout_scales, page.scales.len()));
+        }
+        Ok(())
+    }
+
     /// Import exported page bytes as a fresh physical page (refcount 1)
     /// and return its new id. The source store is untouched, so import
     /// builds an independent copy (host-side snapshot resume; the plan's
@@ -359,7 +378,8 @@ impl PagedKv {
     ///
     /// # Panics
     /// Panics if `page.data`/`page.scales` lengths disagree with this
-    /// store's geometry (capture came from a different config).
+    /// store's geometry (capture came from a different config). Validate
+    /// foreign pages with [`PagedKv::validate_page_bytes`] first.
     pub fn import_page(&mut self, page: KvPageBytes) -> u32 {
         let elems = self.page_tokens * self.n_qsa * self.kv_elems();
         let layout_scales = self.page_tokens * self.n_qsa * 2 * self.groups_per_block();
