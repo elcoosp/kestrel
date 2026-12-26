@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod controller;
+pub mod f16;
 pub mod forward;
 pub mod gdn;
 pub mod kv;
