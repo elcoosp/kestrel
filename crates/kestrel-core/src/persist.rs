@@ -8,21 +8,34 @@
 //! `parent[32]` (if set), `gdn` f32 elements, `kv` page count u32 + page ids;
 //! **v2 appends** the token chain (`count` u32 + tokens u32) so a restart
 //! can replay the chain through the real forward and resume with the
-//! exact committed state (KV page contents are still not persisted —
-//! replay recomputes them deterministically; §8.5's page-copy restore is
-//! the Days 24–26 row). v1 files (no token chain) load with an empty
-//! chain; consumers fall back to the `last3` boundary.
+//! exact committed state. **v3 appends the §8.5 page-copy restore
+//! block** (`RestoreCapture`): per-layer GDN slices, raw `Q8A32` KV
+//! page contents, `kv_len`/`pos`, the post-stack hidden of the last
+//! committed token, and the session's n-gram index fragment (nonzero
+//! slot→entry pairs) — `load_snapshot` hands it to the daemon as a
+//! [`ForwardCapture`](crate::ForwardCapture) so restore adopts the
+//! persisted pages directly (`ForwardState::try_resume`, the §8.5
+//! page-copy restore, no forward replay; the file format's "header +
+//! GDN state + KV pages + n-gram index fragment"). v1/v2 files load
+//! with `restore: None` and replay the chain instead (v1: empty chain,
+//! `last3` boundary fallback).
 
 use std::io::{Read, Write};
 
 use sha2::{Digest, Sha256};
 
+use crate::kv::KvPageBytes;
 use crate::{ChaCha12State, GpuSlice, PageId, Snapshot, SnapshotId, Tier};
 
 const MAGIC: &[u8; 4] = b"KPFX";
+/// Layout [`save_snapshot`] writes (chain-only restore; pages replay).
 const VERSION: u32 = 2;
+/// Layout [`save_snapshot_v3`] writes: the §8.5 page-copy restore block.
+const V3_VERSION: u32 = 3;
 /// Oldest payload layout [`load_snapshot`] accepts.
 const MIN_VERSION: u32 = 1;
+/// Newest payload layout [`load_snapshot`] accepts.
+const MAX_VERSION: u32 = V3_VERSION;
 const HEADER_LEN: usize = 4 + 4 + 4 + 32 + 32 + 8;
 
 /// Why persistence failed.
@@ -126,6 +139,55 @@ pub fn save_snapshot(
     snap: &Snapshot,
     tokens: &[u32],
 ) -> Result<(), PersistError> {
+    let payload = snapshot_payload(snap, tokens)?;
+    write_snapshot_file(path, VERSION, &snap.config_hash, tokens, &payload)
+}
+
+/// The §8.5 page-copy restore block: everything a restart needs to
+/// adopt the committed state directly (no forward replay). Produced by
+/// a daemon checkpoint from the session's live `ForwardState::capture`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestoreCapture {
+    /// One committed GDN state slice per GDN layer (ordinal order).
+    pub gdn_layers: Vec<Vec<f32>>,
+    /// Raw Q8A32 KV page contents in block-table order (the §8.5 "KV
+    /// pages" the file persists — `ForwardState::try_resume` imports
+    /// them instead of replaying the chain).
+    pub kv_pages: Vec<KvPageBytes>,
+    /// Committed KV length in tokens.
+    pub kv_len: u32,
+    /// Absolute position of the next token.
+    pub pos: u32,
+    /// Post-stack hidden of the last committed token (the `lm_head`
+    /// input the daemon's next decode step reads).
+    pub last_hidden: Vec<f32>,
+    /// The session's n-gram index fragment (§8.5): nonzero
+    /// `(slot, entry)` pairs, ascending slot order.
+    pub ngram_fragment: Vec<(u32, u64)>,
+}
+
+/// Serialize `snap` + `tokens` + the §8.5 page-copy restore block for
+/// `path` (v3): a restart adopts the persisted KV pages and GDN state
+/// through [`ForwardState::try_resume`](crate::ForwardState::try_resume)
+/// instead of replaying the chain — the row's restore gate ("<2 ms",
+/// no forward recompute).
+///
+/// # Errors
+/// Propagates I/O failures writing the file, plus sizes exceeding the
+/// u32 length fields.
+pub fn save_snapshot_v3(
+    path: &std::path::Path,
+    snap: &Snapshot,
+    tokens: &[u32],
+    restore: &RestoreCapture,
+) -> Result<(), PersistError> {
+    let mut payload = snapshot_payload(snap, tokens)?;
+    append_restore_block(&mut payload, restore)?;
+    write_snapshot_file(path, V3_VERSION, &snap.config_hash, tokens, &payload)
+}
+
+/// The shared v2 payload body (snapshot state + replayable chain).
+fn snapshot_payload(snap: &Snapshot, tokens: &[u32]) -> Result<Vec<u8>, PersistError> {
     let mut payload: Vec<u8> = Vec::new();
     put_u32(&mut payload, tier_to_u32(&snap.tier));
     put_len_u32(&mut payload, snap.gdn_state.stride)?;
@@ -168,20 +230,69 @@ pub fn save_snapshot(
     for t in tokens {
         put_u32(&mut payload, *t);
     }
-    let checksum: [u8; 32] = Sha256::digest(&payload).into();
-    let key = snapshot_key(&snap.config_hash, tokens);
+    Ok(payload)
+}
+
+/// Append the v3 §8.5 page-copy restore block (per-layer GDN slices,
+/// raw KV pages, `kv_len`/`pos`, last hidden, n-gram fragment).
+fn append_restore_block(payload: &mut Vec<u8>, rc: &RestoreCapture) -> Result<(), PersistError> {
+    put_len_u32(payload, rc.gdn_layers.len())?;
+    for layer in &rc.gdn_layers {
+        put_len_u32(payload, layer.len())?;
+        for x in &**layer {
+            payload.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    put_len_u32(payload, rc.kv_pages.len())?;
+    for page in &rc.kv_pages {
+        put_len_u32(payload, page.filled)?;
+        put_len_u32(payload, page.scales.len())?;
+        for s in &page.scales {
+            payload.extend_from_slice(&s.to_le_bytes());
+        }
+        put_len_u32(payload, page.data.len())?;
+        // Q8 bytes are written as raw u8 planes; `i8` bit patterns.
+        for b in &page.data {
+            payload.push(*b as u8);
+        }
+    }
+    put_u32(payload, rc.kv_len);
+    put_u32(payload, rc.pos);
+    put_len_u32(payload, rc.last_hidden.len())?;
+    for x in &rc.last_hidden {
+        payload.extend_from_slice(&x.to_le_bytes());
+    }
+    put_len_u32(payload, rc.ngram_fragment.len())?;
+    for (slot, entry) in &rc.ngram_fragment {
+        put_u32(payload, *slot);
+        payload.extend_from_slice(&entry.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Write the fixed header (`version`, config hash, content key), payload
+/// body and payload checksum.
+fn write_snapshot_file(
+    path: &std::path::Path,
+    version: u32,
+    config_hash: &[u8; 32],
+    tokens: &[u32],
+    payload: &[u8],
+) -> Result<(), PersistError> {
+    let checksum: [u8; 32] = Sha256::digest(payload).into();
+    let key = snapshot_key(config_hash, tokens);
 
     let header_len =
         u32::try_from(HEADER_LEN).map_err(|_| PersistError::Truncated("header length"))?;
     let payload_len = u64::try_from(payload.len()).map_err(|_| PersistError::TrailingBytes)?;
     let mut file = std::fs::File::create(path)?;
     file.write_all(MAGIC)?;
-    file.write_all(&VERSION.to_le_bytes())?;
+    file.write_all(&version.to_le_bytes())?;
     file.write_all(&header_len.to_le_bytes())?;
-    file.write_all(&snap.config_hash)?;
+    file.write_all(config_hash)?;
     file.write_all(&key)?;
     file.write_all(&payload_len.to_le_bytes())?;
-    file.write_all(&payload)?;
+    file.write_all(payload)?;
     file.write_all(&checksum)?;
     Ok(())
 }
@@ -200,7 +311,7 @@ fn parse_header(bytes: &[u8]) -> Result<(usize, [u8; 32], u32), PersistError> {
         return Err(PersistError::BadMagic);
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if !(MIN_VERSION..=VERSION).contains(&version) {
+    if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
         return Err(PersistError::UnsupportedVersion(version));
     }
     let payload_len = usize::try_from(u64::from_le_bytes(bytes[76..84].try_into().unwrap()))
@@ -219,33 +330,101 @@ fn parse_header(bytes: &[u8]) -> Result<(usize, [u8; 32], u32), PersistError> {
 }
 
 /// A loaded `.kpfx`: the snapshot state plus the persisted token chain
-/// (empty for v1 files, which carried only the `last3` boundary).
+/// (empty for v1 files, which carried only the `last3` boundary), and —
+/// v3 only — the §8.5 page-copy restore block the daemon adopts without
+/// replaying the chain.
 #[derive(Debug)]
 pub struct LoadedSnapshot {
     /// Snapshot state (GDN, KV length, provenance).
     pub snapshot: Snapshot,
     /// Token chain to replay through the forward on adoption.
     pub tokens: Vec<u32>,
+    /// The §8.5 page-copy restore block (v3 files): per-layer GDN
+    /// slices, raw KV pages, positions, last hidden, n-gram fragment.
+    /// `None` for v1/v2 files, which restore by replay.
+    pub restore: Option<RestoreCapture>,
 }
 
-/// Load and verify a `.kpfx` snapshot, including the v2 token chain.
-///
-/// # Panics
-/// Internal fixed-size conversions are bounds-checked before use; no
-/// panic path is reachable from malformed input (errors are returned).
-///
-/// # Errors
-/// [`PersistError::ChecksumMismatch`] on corruption, plus magic/version/
-/// truncation errors; see enum.
-pub fn load_snapshot(path: &std::path::Path) -> Result<LoadedSnapshot, PersistError> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?.read_to_end(&mut bytes)?;
-    let (payload_end, expect, version) = parse_header(&bytes)?;
-    let payload = &bytes[HEADER_LEN..payload_end];
-    let actual: [u8; 32] = Sha256::digest(payload).into();
-    if expect != actual {
-        return Err(PersistError::ChecksumMismatch);
+/// Parse the v3 §8.5 page-copy restore block (per-layer GDN slices,
+/// raw KV pages, `kv_len`/`pos`, last hidden, n-gram fragment).
+fn parse_restore_block(payload: &[u8], off: &mut usize) -> Result<RestoreCapture, PersistError> {
+    let take_f32s = |payload: &[u8],
+                     off: &mut usize,
+                     n: usize,
+                     what: &'static str|
+     -> Result<Vec<f32>, PersistError> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let end = off
+                .checked_add(4)
+                .filter(|&e| e <= payload.len())
+                .ok_or(PersistError::Truncated(what))?;
+            out.push(f32::from_le_bytes(payload[*off..end].try_into().unwrap()));
+            *off = end;
+        }
+        Ok(out)
+    };
+    let n_layers = get_u32(payload, off, "gdn layer count")? as usize;
+    let mut gdn_layers = Vec::with_capacity(n_layers);
+    for _ in 0..n_layers {
+        let n = get_u32(payload, off, "gdn layer len")? as usize;
+        gdn_layers.push(take_f32s(payload, off, n, "gdn layer data")?);
     }
+    let n_pages = get_u32(payload, off, "kv page count")? as usize;
+    let mut kv_pages = Vec::with_capacity(n_pages);
+    for _ in 0..n_pages {
+        let filled = get_u32(payload, off, "kv page fill")? as usize;
+        let n_scales = get_u32(payload, off, "kv scales len")? as usize;
+        let scales = take_f32s(payload, off, n_scales, "kv scales")?;
+        let n_data = get_u32(payload, off, "kv data len")? as usize;
+        let mut data = Vec::with_capacity(n_data);
+        for _ in 0..n_data {
+            let b = *payload
+                .get(*off)
+                .ok_or(PersistError::Truncated("kv data"))?;
+            data.push(i8::from_le_bytes([b]));
+            *off += 1;
+        }
+        kv_pages.push(KvPageBytes {
+            data,
+            scales,
+            filled,
+        });
+    }
+    let kv_len = get_u32(payload, off, "kv_len")?;
+    let pos = get_u32(payload, off, "pos")?;
+    let n_hidden = get_u32(payload, off, "hidden len")? as usize;
+    let last_hidden = take_f32s(payload, off, n_hidden, "hidden data")?;
+    let n_frag = get_u32(payload, off, "ngram fragment len")? as usize;
+    let mut ngram_fragment = Vec::with_capacity(n_frag);
+    for _ in 0..n_frag {
+        let slot = get_u32(payload, off, "ngram slot")?;
+        let end = off
+            .checked_add(8)
+            .filter(|&e| e <= payload.len())
+            .ok_or(PersistError::Truncated("ngram entry"))?;
+        let entry = u64::from_le_bytes(payload[*off..end].try_into().unwrap());
+        *off = end;
+        ngram_fragment.push((slot, entry));
+    }
+    Ok(RestoreCapture {
+        gdn_layers,
+        kv_pages,
+        kv_len,
+        pos,
+        last_hidden,
+        ngram_fragment,
+    })
+}
+
+/// Parse the v2 payload body: the snapshot state fields plus the token
+/// chain (empty for v1 files). Returns the assembled [`Snapshot`], the
+/// replayable chain, and the byte offset just past the body (the v3
+/// restore block starts there).
+fn parse_snapshot_body(
+    payload: &[u8],
+    version: u32,
+) -> Result<(Snapshot, Vec<u32>, usize), PersistError> {
     let mut off = 0usize;
     let tier = tier_from_u32(get_u32(payload, &mut off, "tier")?)?;
     let stride = get_u32(payload, &mut off, "stride")? as usize;
@@ -309,39 +488,71 @@ pub fn load_snapshot(path: &std::path::Path) -> Result<LoadedSnapshot, PersistEr
             tokens.push(get_u32(payload, &mut off, "token")?);
         }
     }
+    let snapshot = Snapshot {
+        tier,
+        parent,
+        gdn_state: GpuSlice { data, stride },
+        kv_len,
+        kv_pages,
+        pending_replay: crate::ReplayRef::default(),
+        last3,
+        dfa,
+        rng: ChaCha12State {
+            s0: rng_words[0],
+            s1: rng_words[1],
+            s2: rng_words[2],
+            s3: rng_words[3],
+            s4: rng_words[4],
+            s5: rng_words[5],
+            s6: rng_words[6],
+            s7: rng_words[7],
+        },
+        config_hash,
+    };
+    Ok((snapshot, tokens, off))
+}
+
+/// Load and verify a `.kpfx` snapshot, including the v2 token chain
+/// and the v3 §8.5 page-copy restore block.
+///
+/// # Panics
+/// Internal fixed-size conversions are bounds-checked before use; no
+/// panic path is reachable from malformed input (errors are returned).
+///
+/// # Errors
+/// [`PersistError::ChecksumMismatch`] on corruption, plus magic/version/
+/// truncation errors; see enum.
+pub fn load_snapshot(path: &std::path::Path) -> Result<LoadedSnapshot, PersistError> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+    let (payload_end, expect, version) = parse_header(&bytes)?;
+    let payload = &bytes[HEADER_LEN..payload_end];
+    let actual: [u8; 32] = Sha256::digest(payload).into();
+    if expect != actual {
+        return Err(PersistError::ChecksumMismatch);
+    }
+    let (snapshot, tokens, mut off) = parse_snapshot_body(payload, version)?;
+    // v3 §8.5 page-copy restore block.
+    let restore = if version >= 3 {
+        Some(parse_restore_block(payload, &mut off)?)
+    } else {
+        None
+    };
     if off != payload.len() {
         return Err(PersistError::TrailingBytes);
     }
     Ok(LoadedSnapshot {
-        snapshot: Snapshot {
-            tier,
-            parent,
-            gdn_state: GpuSlice { data, stride },
-            kv_len,
-            kv_pages,
-            pending_replay: crate::ReplayRef::default(),
-            last3,
-            dfa,
-            rng: ChaCha12State {
-                s0: rng_words[0],
-                s1: rng_words[1],
-                s2: rng_words[2],
-                s3: rng_words[3],
-                s4: rng_words[4],
-                s5: rng_words[5],
-                s6: rng_words[6],
-                s7: rng_words[7],
-            },
-            config_hash,
-        },
+        snapshot,
         tokens,
+        restore,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Tier;
+    use crate::forward::ForwardState;
+    use crate::{ForwardCapture, ModelConfig, ModelWeights, Tier};
 
     fn sample() -> Snapshot {
         let mut s = Snapshot::new_sized(2, 3, Tier::T1);
@@ -471,5 +682,78 @@ mod tests {
         let cfg = [1u8; 32];
         assert_ne!(snapshot_key(&cfg, &[1, 2]), snapshot_key(&cfg, &[1, 3]));
         assert_eq!(snapshot_key(&cfg, &[1, 2]), snapshot_key(&cfg, &[1, 2]));
+    }
+
+    /// v3 page-copy round trip over a real forward capture: the saved
+    /// restore block loads back field-exact, and `try_resume` adopts it
+    /// bitwise — the resumed state continues generation exactly like
+    /// the state the checkpoint was taken from (no replay).
+    #[test]
+    fn v3_restore_block_adopts_the_committed_state() {
+        let cfg = ModelConfig::for_test();
+        let weights = ModelWeights::for_config(&cfg, 0x6b_65_73_74_72_65_6c_u64);
+        let tokens: Vec<u32> = (0..70)
+            .map(|i| u32::try_from(i % (cfg.vocab - 1) + 1).unwrap_or(1))
+            .collect();
+        let mut state = ForwardState::new(&cfg);
+        state.prefill(&weights, &tokens, None).expect("prefill");
+        let capture = state.capture();
+        let hidden = vec![0.5_f32; cfg.d_model];
+        let rc = RestoreCapture {
+            gdn_layers: capture.gdn_states.clone(),
+            kv_pages: capture.kv_pages.clone(),
+            kv_len: capture.kv_len,
+            pos: capture.pos,
+            last_hidden: hidden.clone(),
+            ngram_fragment: vec![(7, 0x1234_5678_9abc_def0), (1 << 21, 0x42)],
+        };
+        let dir = std::env::temp_dir().join(format!("kestrel-kpfx-v3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snap-v3.kpfx");
+        save_snapshot_v3(&path, &Snapshot::for_model(&cfg, Tier::T1), &tokens, &rc).unwrap();
+        let loaded = load_snapshot(&path).unwrap();
+        assert_eq!(loaded.tokens, tokens, "v3 keeps the replayable chain");
+        let rc2 = loaded.restore.expect("v3 carries the restore block");
+        assert_eq!(rc2, rc, "restore block round-trips field-exact");
+
+        // Adoption path: rebuild the capture and resume without replay.
+        let restored_capture = ForwardCapture {
+            table: (0..u32::try_from(rc2.kv_pages.len()).unwrap_or(u32::MAX)).collect(),
+            gdn_states: rc2.gdn_layers.clone(),
+            kv_pages: rc2.kv_pages.clone(),
+            kv_len: rc2.kv_len,
+            pos: rc2.pos,
+        };
+        let mut adopted = ForwardState::try_resume(&cfg, &restored_capture).expect("geometry");
+        // Bitwise continuation: three committed decode steps on both the
+        // original and the adopted state produce identical hiddens.
+        for t in [9u32, 4, 11] {
+            let a = state.decode_step(&weights, t, None).expect("decode");
+            let b = adopted.decode_step(&weights, t, None).expect("decode");
+            assert_eq!(a, b, "adopted state continues bitwise (token {t})");
+        }
+        assert_eq!(adopted.capture(), capture_after_steps(&state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Foreign/corrupt restore blocks must be rejected before any state
+    /// is built (the daemon serves untrusted `.kpfx` paths): a truncated
+    /// GDN slice is a `ShapeMismatch`, not a panic.
+    #[test]
+    fn try_resume_rejects_mismatched_geometry() {
+        let cfg = ModelConfig::for_test();
+        let mut capture = ForwardState::new(&cfg).capture();
+        capture.gdn_states[0].pop();
+        assert!(ForwardState::try_resume(&cfg, &capture).is_err());
+        if let Some(page) = capture.kv_pages.first_mut() {
+            page.data.pop();
+            assert!(ForwardState::try_resume(&cfg, &capture).is_err());
+        }
+    }
+
+    /// Post-step capture of `state` (the adopted state must match the
+    /// original's committed state after the same decode steps).
+    fn capture_after_steps(state: &ForwardState) -> ForwardCapture {
+        state.capture()
     }
 }
