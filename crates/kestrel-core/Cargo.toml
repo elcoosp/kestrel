@@ -14,5 +14,13 @@ sha2.workspace = true
 name = "row2_forward"
 harness = false
 
+[[bench]]
+name = "qsa_eval"
+harness = false
+
+[[bench]]
+name = "gdn_f16_drift"
+harness = false
+
 [lints]
 workspace = true
