@@ -22,5 +22,9 @@ harness = false
 name = "gdn_f16_drift"
 harness = false
 
+[[bench]]
+name = "alpha_proxy"
+harness = false
+
 [lints]
 workspace = true
