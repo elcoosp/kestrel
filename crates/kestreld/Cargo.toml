@@ -55,5 +55,9 @@ harness = false
 name = "head_sampler"
 harness = false
 
+[[bench]]
+name = "snapshot_restore"
+harness = false
+
 [lints]
 workspace = true
