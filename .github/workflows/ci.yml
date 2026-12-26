@@ -68,6 +68,18 @@ jobs:
         run: cargo test -p kestreld --test days24_state --locked
       - name: Row 24-26 snapshot restore gate bench (page-copy adopt vs chain replay)
         run: cargo test -p kestreld --bench snapshot_restore --locked
+      - name: Row 27-28 sparse-QSA eval flag pins (dense A/B flag, config surface)
+        run: cargo test -p kestrel-core --test qsa_eval --locked
+      - name: Row 27-28 sparse-QSA eval gate bench (measured >=3% decode gain)
+        run: cargo test -p kestrel-core --bench qsa_eval --locked
+      - name: Row 27-28 turbo profile pins (solver, frequency ranking, bit2 container)
+        run: cargo test -p kestrel-convert --test turbo_profile --locked
+      - name: Row 27-28 turbo launch selection pins (config, flags validation, governor limits)
+        run: cargo test -p kestreld --test turbo_launch --locked
+      - name: Row 27-28 gdn_state=f16 pins (store, resume bitwise, halved v3 block)
+        run: cargo test -p kestrel-core --test gdn_f16_state --locked
+      - name: Row 27-28 gdn_state=f16 drift eval bench
+        run: cargo test -p kestrel-core --bench gdn_f16_drift --locked
       - name: Row 3 layer-0 + decode-stack graph (structure + oracle pins)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
       - name: Deny
@@ -159,5 +171,17 @@ jobs:
         run: cargo test -p kestreld --test days24_state --locked
       - name: Row 24-26 snapshot restore gate bench (page-copy adopt vs chain replay)
         run: cargo test -p kestreld --bench snapshot_restore --locked
+      - name: Row 27-28 sparse-QSA eval flag pins (dense A/B flag, config surface)
+        run: cargo test -p kestrel-core --test qsa_eval --locked
+      - name: Row 27-28 sparse-QSA eval gate bench (measured >=3% decode gain)
+        run: cargo test -p kestrel-core --bench qsa_eval --locked
+      - name: Row 27-28 turbo profile pins (solver, frequency ranking, bit2 container)
+        run: cargo test -p kestrel-convert --test turbo_profile --locked
+      - name: Row 27-28 turbo launch selection pins (config, flags validation, governor limits)
+        run: cargo test -p kestreld --test turbo_launch --locked
+      - name: Row 27-28 gdn_state=f16 pins (store, resume bitwise, halved v3 block)
+        run: cargo test -p kestrel-core --test gdn_f16_state --locked
+      - name: Row 27-28 gdn_state=f16 drift eval bench
+        run: cargo test -p kestrel-core --bench gdn_f16_drift --locked
       - name: Row 3 layer-0 + decode-stack graph (device tests run when a device exists)
         run: cargo test -p kestrel-metal --test row3_layer_stack --locked
