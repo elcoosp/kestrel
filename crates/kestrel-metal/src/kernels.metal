@@ -98,31 +98,85 @@ kernel void gemv_q4a64(device const uchar* W [[buffer(0)]],
 
 struct MatParams { uint rows; uint cols; };
 
-// Generic dense GEMV over f32 row-major weights (router / LM head rows).
-kernel void dense_gemv(device const float* W [[buffer(0)]],
-                       device const float* x [[buffer(1)]],
-                       device float* y [[buffer(2)]],
-                       constant MatParams& p [[buffer(3)]],
-                       uint r [[thread_position_in_grid]]) {
+// §5.3 router_logits with the §5.2 norm fold: the router projection over
+// the raw post-attention stream, each thread recomputing the RMSNorm over
+// K=d_model in its prologue ("each TG recomputes the norm — cheaper than
+// a dispatch") — bitwise the separate rmsnorm → dense_gemv sequence (same
+// op order), one dispatch instead of two.
+kernel void router_logits(device const float* W [[buffer(0)]],
+                          device const float* x [[buffer(1)]],
+                          device const float* gain [[buffer(2)]],
+                          device float* y [[buffer(3)]],
+                          constant MatParams& p [[buffer(4)]],
+                          uint r [[thread_position_in_grid]]) {
     if (r >= p.rows) return;
+    float ss = 0.0f;
+    for (uint k = 0u; k < p.cols; k++) {
+        ss += x[k] * x[k];
+    }
+    float inv = 1.0f / sqrt(ss / float(p.cols) + 1e-6f);
     float acc = 0.0f;
-    for (uint k = 0; k < p.cols; k++) {
-        acc += W[r * p.cols + k] * x[k];
+    for (uint k = 0u; k < p.cols; k++) {
+        acc += W[r * p.cols + k] * (x[k] * inv * gain[k]);
     }
     y[r] = acc;
 }
 
-kernel void router_logits(device const float* W [[buffer(0)]],
-                          device const float* x [[buffer(1)]],
-                          device float* y [[buffer(2)]],
-                          constant MatParams& p [[buffer(3)]],
-                          uint r [[thread_position_in_grid]]) {
-    if (r >= p.rows) return;
-    float acc = 0.0f;
-    for (uint k = 0; k < p.cols; k++) {
-        acc += W[r * p.cols + k] * x[k];
+// §5.4 gdn_inproj (Days 27–28 prologue/epilogue fusion): the norm-folded
+// prologue + the five fused q,k,v,β,α in-projections + the sigmoid squash
+// on the β/α segments ("fused q,k,v,β,gate + … norm-folded prologue") —
+// one dispatch replacing the separate rmsnorm, five dense GEMVs and the
+// two sigmoid squashes. One thread per output element of node 0's window
+// (surplus threads of a wider staged window early-exit, §5.1 predication);
+// the normed input is recomputed per thread bitwise the rmsnorm kernel
+// (same op order), so every projection is bitwise the unfused sequence.
+struct GdnInprojParams { uint d; uint rows_q; uint rows_k; uint rows_v; uint rows_ba; };
+
+kernel void gdn_inproj(device const float* wq [[buffer(0)]],
+                       device const float* wk [[buffer(1)]],
+                       device const float* wv [[buffer(2)]],
+                       device const float* w_beta [[buffer(3)]],
+                       device const float* w_alpha [[buffer(4)]],
+                       device const float* x [[buffer(5)]],
+                       device const float* gain [[buffer(6)]],
+                       device float* q [[buffer(7)]],
+                       device float* k [[buffer(8)]],
+                       device float* v [[buffer(9)]],
+                       device float* beta [[buffer(10)]],
+                       device float* alpha [[buffer(11)]],
+                       constant GdnInprojParams& p [[buffer(12)]],
+                       uint t [[thread_position_in_grid]]) {
+    const uint rows_qk = p.rows_q + p.rows_k;
+    const uint rows_qkv = rows_qk + p.rows_v;
+    const uint rows_total = rows_qkv + p.rows_ba + p.rows_ba;
+    if (t >= rows_total) return;
+    float ss = 0.0f;
+    for (uint i = 0u; i < p.d; i++) {
+        ss += x[i] * x[i];
     }
-    y[r] = acc;
+    float inv = 1.0f / sqrt(ss / float(p.d) + 1e-6f);
+    device const float* w;
+    device float* out;
+    uint r;
+    bool squash;
+    if (t < p.rows_q) {
+        w = wq; out = q; r = t; squash = false;
+    } else if (t < rows_qk) {
+        w = wk; out = k; r = t - p.rows_q; squash = false;
+    } else if (t < rows_qkv) {
+        w = wv; out = v; r = t - rows_qk; squash = false;
+    } else if (t < rows_qkv + p.rows_ba) {
+        w = w_beta; out = beta; r = t - rows_qkv; squash = true;
+    } else {
+        w = w_alpha; out = alpha; r = t - rows_qkv - p.rows_ba; squash = true;
+    }
+    float acc = 0.0f;
+    for (uint i = 0u; i < p.d; i++) {
+        acc += w[r * p.d + i] * (x[i] * inv * gain[i]);
+    }
+    // §5.4: raw β/α projections through the sigmoid (1/(1+e^-x), the
+    // forward's squash — bitwise the separate sigmoid dispatch).
+    out[r] = squash ? (1.0f / (1.0f + exp(-acc))) : acc;
 }
 
 kernel void lm_head_rows(device const float* W [[buffer(0)]],
@@ -142,40 +196,66 @@ struct MoeParams { uint d; uint inter; uint topk; };
 
 static inline float silu(float v) { return v / (1.0f + exp(-v)); }
 
-// out[i] = silu(gate_i · x) * (up_i · x), one thread per intermediate.
-kernel void moe_gate_up_silu(device const float* gate [[buffer(0)]],
-                             device const float* up [[buffer(1)]],
+// §5.3 moe_gate_up_silu with the §5.1 maximum-grid fusion (Days 27–28):
+// one dispatch covers all `topk` staged slots ("maximum-size grids with
+// early-exit predication … never by re-encoding") — thread i owns slot
+// `i / inter`'s intermediate element `i % inter`, the slot's gathered
+// gate/up matrices riding one staged arena each (slot-major, §5.3
+// expert-major gather). The norm fold (§5.2) recomputes the RMSNorm over
+// d_model per thread — bitwise the separate rmsnorm the unfused slots
+// read — so every slot's `silu(gate·h)·(up·h)` is bitwise the unfused
+// per-slot dispatch's.
+kernel void moe_gate_up_silu(device const float* gates [[buffer(0)]],
+                             device const float* ups [[buffer(1)]],
                              device const float* x [[buffer(2)]],
-                             device float* out [[buffer(3)]],
-                             constant MoeParams& p [[buffer(4)]],
+                             device const float* gain [[buffer(3)]],
+                             device float* out [[buffer(4)]],
+                             constant MoeParams& p [[buffer(5)]],
                              uint i [[thread_position_in_grid]]) {
-    if (i >= p.inter) return;
+    if (i >= p.topk * p.inter) return;
+    const uint slot = i / p.inter;
+    const uint idx = i % p.inter;
+    device const float* gate = gates + slot * p.inter * p.d;
+    device const float* up = ups + slot * p.inter * p.d;
+    float ss = 0.0f;
+    for (uint k = 0u; k < p.d; k++) {
+        ss += x[k] * x[k];
+    }
+    float inv = 1.0f / sqrt(ss / float(p.d) + 1e-6f);
     float g = 0.0f;
     float u = 0.0f;
-    for (uint k = 0; k < p.d; k++) {
-        g += gate[i * p.d + k] * x[k];
-        u += up[i * p.d + k] * x[k];
+    for (uint k = 0u; k < p.d; k++) {
+        float h = x[k] * inv * gain[k];
+        g += gate[idx * p.d + k] * h;
+        u += up[idx * p.d + k] * h;
     }
     out[i] = silu(g) * u;
 }
 
-// out[o] = Σ_e w_e · (down_e[o] · in_e), down layout [topk][d][inter].
-kernel void moe_down(device const float* inputs [[buffer(0)]],
-                     device const float* down [[buffer(1)]],
-                     device const float* weights [[buffer(2)]],
-                     device float* out [[buffer(3)]],
-                     constant MoeParams& p [[buffer(4)]],
-                     uint o [[thread_position_in_grid]]) {
+// §5.3 moe_down with the residual epilogue (Days 27–28): the weighted
+// expert-major reduction writes the next residual stream directly —
+// "x_next = residual + Σ partials(≤9 per node) in fixed expert order (no
+// float atomics, deterministic)" — replacing the separate moe_down +
+// residual_add dispatches. Expert e's down matrix rides the staged arena
+// at offset `(e·d + o)·inter`; the accumulation order is the unfused
+// kernel's (experts ascending, elements ascending), so the sum is bitwise
+// and `x[o] + acc` is the residual_add's `x[o] + moe_out[o]` exactly.
+kernel void moe_down_residual(device const float* inputs [[buffer(0)]],
+                              device const float* down [[buffer(1)]],
+                              device const float* weights [[buffer(2)]],
+                              device float* x [[buffer(3)]],
+                              constant MoeParams& p [[buffer(4)]],
+                              uint o [[thread_position_in_grid]]) {
     if (o >= p.d) return;
     float acc = 0.0f;
-    for (uint e = 0; e < p.topk; e++) {
+    for (uint e = 0u; e < p.topk; e++) {
         float dot = 0.0f;
-        for (uint k = 0; k < p.inter; k++) {
+        for (uint k = 0u; k < p.inter; k++) {
             dot += down[(e * p.d + o) * p.inter + k] * inputs[e * p.inter + k];
         }
         acc += weights[e] * dot;
     }
-    out[o] = acc;
+    x[o] += acc;
 }
 
 struct GdnParams { uint v_heads; uint qk_heads; uint d; };
@@ -355,60 +435,103 @@ kernel void flash_decode_sparse(device const float* q_rope [[buffer(0)]],
 // lo = a·sin − b·cos, hi = b·sin + a·cos — the forward's sin_cos
 // binding). Grid: one 32-thread threadgroup per K group, per V group,
 // then the q elements.
-struct QsaAppendParams { uint q_total; uint kv_half; uint head_dim; float theta; };
+struct QsaAppendParams { uint q_total; uint kv_half; uint head_dim; float theta; uint d; };
 
-kernel void qkv_rope_append(device const float* q_raw [[buffer(0)]],
-                            device const float* k_raw [[buffer(1)]],
-                            device const float* v_raw [[buffer(2)]],
-                            device float* q_rope [[buffer(3)]],
-                            device uchar* k_q8 [[buffer(4)]],
-                            device float* k_scales [[buffer(5)]],
-                            device uchar* v_q8 [[buffer(6)]],
-                            device float* v_scales [[buffer(7)]],
-                            constant QsaFrame& f [[buffer(8)]],
-                            constant QsaAppendParams& ap [[buffer(9)]],
+// §5.5 qkv_rope_append with the Days 27–28 projection fusion: the §5.2
+// norm fold + the q/k/v projections fold into the append prologue — one
+// dispatch replacing the separate rmsnorm and the three dense GEMVs ("QSA
+// layer (4)": append · block-select · flash · reduce, §5.7). Each thread
+// projects its element's dot (and its rope partner's, ascending k — the
+// unfused GEMV's order, so bitwise the separate rmsnorm → dense_gemv →
+// append sequence) against the recomputed normed stream, then ropes and
+// Q8-quantizes exactly as before: K/V groups of 32 elements ride one
+// 32-lane threadgroup each (the simdgroup IS the group), q groups rope
+// pairwise.
+kernel void qkv_rope_append(device const float* wq [[buffer(0)]],
+                            device const float* wk [[buffer(1)]],
+                            device const float* wv [[buffer(2)]],
+                            device const float* x [[buffer(3)]],
+                            device const float* gain [[buffer(4)]],
+                            device float* q_rope [[buffer(5)]],
+                            device uchar* k_q8 [[buffer(6)]],
+                            device float* k_scales [[buffer(7)]],
+                            device uchar* v_q8 [[buffer(8)]],
+                            device float* v_scales [[buffer(9)]],
+                            constant QsaFrame& f [[buffer(10)]],
+                            constant QsaAppendParams& ap [[buffer(11)]],
                             uint tg [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_threadgroup]]) {
     const uint k_groups = ap.kv_half / 32u;
-    const uint q_groups = (ap.q_total + 31u) / 32u;
     const uint half_dh = ap.head_dim / 2u;
-    float x;
+    // §5.2 norm fold: the recomputed norm scale (bitwise the rmsnorm
+    // kernel's — same accumulation order, same epsilon).
+    float ss = 0.0f;
+    for (uint i = 0u; i < ap.d; i++) {
+        ss += x[i] * x[i];
+    }
+    float inv = 1.0f / sqrt(ss / float(ap.d) + 1e-6f);
+    // One projection dot: `Σ w[row]·normed` in ascending order — bitwise
+    // the separate dense_gemv over the rmsnorm output.
+    // w: the projection matrix · row: the output row (a KV/q head) ·
+    // d: the stream width.
+    float a;
+    float b;
+    float x_v;
     uint elem;
     if (tg < k_groups) {
-        // K group: rope, then quantize into the staged slot.
+        // K group: project (own + rope partner), rope, quantize into the
+        // staged slot. The projection is one weight row per output
+        // element: element `e`'s dot is `wk[e] · normed`; its rope
+        // partner `e′ = row·head_dim + partner` shares the head.
         elem = tg * 32u + lane;
         const uint row = elem / ap.head_dim;
         const uint j = elem % ap.head_dim;
         const uint pair = (j < half_dh) ? j : (j - half_dh);
         const uint partner = (j < half_dh) ? (j + half_dh) : (j - half_dh);
+        const uint pelem = row * ap.head_dim + partner;
         const float freq = pow(ap.theta, -(2.0f * float(pair)) / float(ap.head_dim));
         const float s = sin(float(f.pos) * freq);
         const float c = cos(float(f.pos) * freq);
-        const float a = k_raw[row * ap.head_dim + j];
-        const float b = k_raw[row * ap.head_dim + partner];
-        x = (j < half_dh) ? (a * s - b * c) : (a * s + b * c);
+        a = 0.0f;
+        b = 0.0f;
+        for (uint i = 0u; i < ap.d; i++) {
+            float h = x[i] * inv * gain[i];
+            a += wk[elem * ap.d + i] * h;
+            b += wk[pelem * ap.d + i] * h;
+        }
+        x_v = (j < half_dh) ? (a * s - b * c) : (a * s + b * c);
     } else if (tg < k_groups + k_groups) {
-        // V group: quantize the raw projection (no rope).
+        // V group: project the raw element (no rope).
         elem = (tg - k_groups) * 32u + lane;
-        x = v_raw[elem];
+        a = 0.0f;
+        for (uint i = 0u; i < ap.d; i++) {
+            a += wv[elem * ap.d + i] * (x[i] * inv * gain[i]);
+        }
+        x_v = a;
     } else {
-        // q elements: rope only.
+        // q elements: project (own + rope partner), rope.
         elem = (tg - k_groups - k_groups) * 32u + lane;
         if (elem >= ap.q_total) return;
         const uint row = elem / ap.head_dim;
         const uint j = elem % ap.head_dim;
         const uint pair = (j < half_dh) ? j : (j - half_dh);
         const uint partner = (j < half_dh) ? (j + half_dh) : (j - half_dh);
+        const uint pelem = row * ap.head_dim + partner;
         const float freq = pow(ap.theta, -(2.0f * float(pair)) / float(ap.head_dim));
         const float s = sin(float(f.pos) * freq);
         const float c = cos(float(f.pos) * freq);
-        const float a = q_raw[row * ap.head_dim + j];
-        const float b = q_raw[row * ap.head_dim + partner];
+        a = 0.0f;
+        b = 0.0f;
+        for (uint i = 0u; i < ap.d; i++) {
+            float h = x[i] * inv * gain[i];
+            a += wq[elem * ap.d + i] * h;
+            b += wq[pelem * ap.d + i] * h;
+        }
         q_rope[elem] = (j < half_dh) ? (a * s - b * c) : (a * s + b * c);
         return;
     }
     // Per-32-group Q8A32 quantize (the simdgroup IS the group).
-    const float m = simd_max(fabs(x));
+    const float m = simd_max(fabs(x_v));
     const float scale = (m > 0.0f) ? (m / 127.0f) : 0.0f;
     const bool is_k = tg < k_groups;
     const uint g = is_k ? tg : (tg - k_groups);
@@ -417,7 +540,7 @@ kernel void qkv_rope_append(device const float* q_raw [[buffer(0)]],
         // Two's-complement byte store (the store's i8 layout): the
         // uchar cast of a negative float is undefined in MSL, so the
         // clamped quantized value goes through int8_t's bit pattern.
-        const int8_t q = int8_t(clamp(round(x / scale), -127.0f, 127.0f));
+        const int8_t q = int8_t(clamp(round(x_v / scale), -127.0f, 127.0f));
         if (is_k) {
             k_q8[slot * ap.kv_half + elem] = as_type<uint8_t>(q);
         } else {
@@ -579,30 +702,14 @@ kernel void rmsnorm(device const float* x [[buffer(0)]],
     y[i] = x[i] * inv * gain[i];
 }
 
-// Sigmoid squash, in place (§5.4: raw β/α projections through the
-// sigmoid; 1/(1+e^-x) matches kestrel_core::forward's sigmoid_vec).
-kernel void sigmoid(device float* v [[buffer(0)]],
-                    constant VecParams& p [[buffer(1)]],
-                    uint i [[thread_position_in_grid]]) {
-    if (i >= p.n) return;
-    v[i] = 1.0f / (1.0f + exp(-v[i]));
-}
-
-// Residual stream add, in place: x[i] += y[i].
-kernel void residual_add(device float* x [[buffer(0)]],
-                         device const float* y [[buffer(1)]],
-                         constant VecParams& p [[buffer(2)]],
-                         uint i [[thread_position_in_grid]]) {
-    if (i >= p.n) return;
-    x[i] += y[i];
-}
-
-// §5.5 fd_reduce_oproj (Days 9–12 hybrid slice): the fixed-order
-// combine fused with the o_proj and the residual add — x[d] +=
-// wo[d]·attn_out, the row dot in ascending order (the forward's
-// matvec), added into the residual stream. Mode 1 (a QSA layer 0)
-// initializes the stream from the pristine embed row first
-// (x = embed + proj, the layer-0 residual primitive).
+// §5.5 fd_reduce_oproj (Days 9–12 hybrid slice; §5.4 gdn_outproj since the
+// Days 27–28 fusion): the fixed-order combine fused with the o_proj and
+// the residual add — x[d] += wo[d]·attn_out, the row dot in ascending
+// order (the forward's matvec), added into the residual stream. Mode 1
+// (a layer-0 block — GDN or QSA) initializes the stream from the pristine
+// embed row first (x = embed + proj, the layer-0 residual primitive). The
+// Days 27–28 fusion binds the §5.4 GDN out-projection to this same
+// kernel: one dispatch replaces the separate wo GEMV + residual add.
 struct FdReduceParams { uint q_total; uint d_model; uint mode; };
 
 kernel void fd_reduce_oproj(device const float* attn_out [[buffer(0)]],
@@ -617,15 +724,6 @@ kernel void fd_reduce_oproj(device const float* attn_out [[buffer(0)]],
         acc += wo[d * p.q_total + j] * attn_out[j];
     }
     x[d] = (p.mode == 1u ? embed_out[d] : x[d]) + acc;
-}
-
-kernel void mtp_block(device const float* a [[buffer(0)]],
-                      device const float* b [[buffer(1)]],
-                      device float* out [[buffer(2)]],
-                      constant VecParams& p [[buffer(3)]],
-                      uint i [[thread_position_in_grid]]) {
-    if (i >= p.n) return;
-    out[i] = a[i] + b[i];
 }
 
 struct AcceptParams { uint n; uint accepted; };
