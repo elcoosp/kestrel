@@ -5,7 +5,7 @@ A Rust inference-engine workspace for Apple Silicon (see
 
 ## Status
 
-**All subsystems implemented and tested (261 tests)** against
+**All subsystems implemented and tested (277 tests)** against
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), with honestly documented
 scope limits instead of silent stubs:
 
@@ -270,6 +270,33 @@ scope limits instead of silent stubs:
   the gap share (probe → fetch → scan p99 ≈0.4 µs, gate <50 µs; the
   full-vocab CPU apply is measured ungated as the fail-open
   reference — on device it is the wired sampler's ≈10 µs §9 job).
+- The §12 Days 27–28 row's **flag slices 1–3** land end-to-end (the
+  row's fourth noun — dispatch fusion toward ≤220 — is the next
+  slice): **sparse-QSA eval** — the §5.5 dense-attention A/B flag
+  (`dense_attention` in `ModelConfig`, R7) switches the QSA attention
+  set through the real forward seam (dense gathers every committed
+  page in page order; the default keeps the top-8 block select), the
+  eval bench measures the gate quantities end-to-end (argmax
+  agreement 0.958, min hidden cosine 0.991 at 4× the page cap; sparse
+  decode 2.2× dense — the ≥3 % gain gate holds on the host), and the
+  flag ships default-off (sparse stays default until device-trace
+  quality sign-off); **turbo profile (Q3A64)** — the §3.1 launch
+  profiles (`balanced`/`turbo`/`safe` with the plan's budgets) select
+  the converter output at launch: the §4.1 flags bit2 rides the
+  container (writer → parser → loader), the §4.5 frequency-ranked
+  turbo pass keeps hot routed experts `Q4A64` (cold ones take the
+  `Q3A64` demotion), and kestreld validates the resolved profile
+  against the container flags with the turbo governor limits applied
+  (the §3 table's ≤4.5 GB hot set); **`gdn_state=f16`** — the §8.3
+  flag arms an f16 committed-state store (compute accumulates f32;
+  the state each window commits and each snapshot captures round-trips
+  through f16 halves), the §8.5 v3 restore block halves its GDN bytes
+  when armed, resume continues bitwise, and the drift eval measures
+  the loss over a 1024-step trace (argmax agreement 1.000, min hidden
+  cosine 0.9995). The slice also fixes a latent `f16_to_f32`
+  subnormal-decode bug (the exponent was off by one — subnormal halves
+  decoded at half their value; dormant for the normal-range scale
+  planes, fatal for decayed state elements).
 - The §12 Days 24–26 row lands end-to-end: **streaming prefill** — the
   §10.2 `Append{STREAM}` frames prefill whole ≥256-token micro-chunks
   while the tool streams (the committed counter shows the overlap; the
@@ -350,6 +377,9 @@ cargo run -p kestreld --example mtp_draft              # Days 17–20 slice 5: �
 cargo run -p kestreld --example mtp_tail               # Days 17–20 device half: §7.2 source-2 CB_B tail → per-pass dispatch shape + the oracle↔chain contract
 cargo run -p kestreld --example masked_head        # Days 21–23: §5.6 head tail dispatch shapes → the §9 forced fast path → the schema-valid stream
 cargo run -p kestreld --example persistence        # Days 24–26: §10.2 streaming prefill → §8.4 turn rewind → §8.5 page-copy restore + periodic checkpoint
+cargo run -p kestrel-core --example qsa_eval        # Days 27–28 slice 1: §5.5 dense A/B flag → the eval quantities + ≥3% gain
+cargo run -p kestrel-convert --example turbo_profile # Days 27–28 slice 2: §3.1 profiles → §4.5 ranked turbo → bit2 container
+cargo run -p kestrel-core --example gdn_f16_drift   # Days 27–28 slice 3: §8.3 f16 state store → the drift quantities
 ```
 
 ## Layout notes
