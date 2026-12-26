@@ -164,6 +164,11 @@ pub struct RestoreCapture {
     /// The session's n-gram index fragment (§8.5): nonzero
     /// `(slot, entry)` pairs, ascending slot order.
     pub ngram_fragment: Vec<(u32, u64)>,
+    /// §8.3 `gdn_state=f16` flag the writer armed: the GDN slices were
+    /// persisted as f16 halves (2 bytes/element) instead of f32 — the
+    /// Days 27–28 halved state block. The values themselves are
+    /// f16-representable (the store invariant), so decoding is exact.
+    pub gdn_state_f16: bool,
 }
 
 /// Serialize `snap` + `tokens` + the §8.5 page-copy restore block for
@@ -236,11 +241,20 @@ fn snapshot_payload(snap: &Snapshot, tokens: &[u32]) -> Result<Vec<u8>, PersistE
 /// Append the v3 §8.5 page-copy restore block (per-layer GDN slices,
 /// raw KV pages, `kv_len`/`pos`, last hidden, n-gram fragment).
 fn append_restore_block(payload: &mut Vec<u8>, rc: &RestoreCapture) -> Result<(), PersistError> {
+    // §8.3 state format: 0 = f32 (the pre-flag layout), 1 = f16 halves
+    // (2 bytes/element, the Days 27–28 halved block).
+    put_u32(payload, u32::from(rc.gdn_state_f16));
     put_len_u32(payload, rc.gdn_layers.len())?;
     for layer in &rc.gdn_layers {
         put_len_u32(payload, layer.len())?;
-        for x in &**layer {
-            payload.extend_from_slice(&x.to_le_bytes());
+        if rc.gdn_state_f16 {
+            for &x in &**layer {
+                payload.extend_from_slice(&crate::f16::f32_to_f16(x).to_le_bytes());
+            }
+        } else {
+            for x in &**layer {
+                payload.extend_from_slice(&x.to_le_bytes());
+            }
         }
     }
     put_len_u32(payload, rc.kv_pages.len())?;
@@ -364,11 +378,30 @@ fn parse_restore_block(payload: &[u8], off: &mut usize) -> Result<RestoreCapture
         }
         Ok(out)
     };
+    let fmt = get_u32(payload, off, "gdn state format")?;
+    if fmt > 1 {
+        return Err(PersistError::Truncated("gdn state format"));
+    }
+    let gdn_state_f16 = fmt == 1;
     let n_layers = get_u32(payload, off, "gdn layer count")? as usize;
     let mut gdn_layers = Vec::with_capacity(n_layers);
     for _ in 0..n_layers {
         let n = get_u32(payload, off, "gdn layer len")? as usize;
-        gdn_layers.push(take_f32s(payload, off, n, "gdn layer data")?);
+        if gdn_state_f16 {
+            let mut layer = Vec::with_capacity(n);
+            for _ in 0..n {
+                let end = off
+                    .checked_add(2)
+                    .filter(|&e| e <= payload.len())
+                    .ok_or(PersistError::Truncated("gdn layer data"))?;
+                let bits = u16::from_le_bytes(payload[*off..end].try_into().unwrap());
+                layer.push(crate::f16::f16_to_f32(bits));
+                *off = end;
+            }
+            gdn_layers.push(layer);
+        } else {
+            gdn_layers.push(take_f32s(payload, off, n, "gdn layer data")?);
+        }
     }
     let n_pages = get_u32(payload, off, "kv page count")? as usize;
     let mut kv_pages = Vec::with_capacity(n_pages);
@@ -414,6 +447,7 @@ fn parse_restore_block(payload: &[u8], off: &mut usize) -> Result<RestoreCapture
         pos,
         last_hidden,
         ngram_fragment,
+        gdn_state_f16,
     })
 }
 
@@ -701,6 +735,7 @@ mod tests {
         let hidden = vec![0.5_f32; cfg.d_model];
         let rc = RestoreCapture {
             gdn_layers: capture.gdn_states.clone(),
+            gdn_state_f16: false,
             kv_pages: capture.kv_pages.clone(),
             kv_len: capture.kv_len,
             pos: capture.pos,
