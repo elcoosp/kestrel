@@ -325,7 +325,17 @@ pub struct ForwardState {
     config: ModelConfig,
     geom: GdnGeom,
     /// One state slice per GDN layer (ordinal, not model layer id).
+    /// Under the §8.3 `gdn_state=f16` flag this is the f32
+    /// materialization of [`Self::f16_store`] — the values the
+    /// recurrence reads and the store commits back.
     gdn_states: Vec<Vec<f32>>,
+    /// §8.3 committed-state store when `gdn_state_f16` is armed: one
+    /// f16-halves slice per GDN layer. Compute still accumulates f32
+    /// (the recurrence is untouched); the state each window commits —
+    /// and each snapshot captures — is the store's f16-rounded values
+    /// (the plan's halved state traffic; drift is the Days 27–28 eval
+    /// quantity).
+    f16_store: Vec<Vec<u16>>,
     kv: PagedKv,
     table: Vec<u32>,
     kv_len: u32,
@@ -362,16 +372,54 @@ impl ForwardState {
         let gdn_states = (0..config.n_gdn_layers)
             .map(|_| vec![0.0f32; geom.state_elems()])
             .collect();
+        let f16_store = if config.gdn_state_f16 {
+            (0..config.n_gdn_layers)
+                .map(|_| vec![0u16; geom.state_elems()])
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             config: config.clone(),
             geom,
             gdn_states,
+            f16_store,
             kv: PagedKv::from_config(config),
             table: Vec::new(),
             kv_len: 0,
             pos: 0,
             page_cache: Vec::new(),
         }
+    }
+
+    /// §8.3 f16 store: materialize the committed halves into the f32
+    /// compute slices (window start). Exact — the store holds the
+    /// committed values' bits.
+    fn materialize_states(&mut self) {
+        if !self.config.gdn_state_f16 {
+            return;
+        }
+        for (dst, src) in self.gdn_states.iter_mut().zip(&self.f16_store) {
+            for (d, &h) in dst.iter_mut().zip(src) {
+                *d = crate::f16::f16_to_f32(h);
+            }
+        }
+    }
+
+    /// §8.3 f16 store: commit the f32 compute slices through the f16
+    /// halves (window end) — the state the next window, capture, and
+    /// snapshot see — then reflect the store back so the compute
+    /// slices hold exactly the committed values.
+    fn commit_states(&mut self) {
+        if !self.config.gdn_state_f16 {
+            return;
+        }
+        for (src, dst) in self.gdn_states.iter().zip(self.f16_store.iter_mut()) {
+            for (s, d) in src.iter().zip(dst.iter_mut()) {
+                *d = crate::f16::f32_to_f16(*s);
+            }
+        }
+        self.materialize_states();
     }
 
     /// Absolute position of the next token.
@@ -538,6 +586,17 @@ impl ForwardState {
             );
             dst.clone_from(src);
         }
+        // §8.3 f16 store: the capture carries the committed (f16-
+        // representable) values — rebuild the halves store and reflect
+        // it back so the compute slices hold exactly the stored bits.
+        if config.gdn_state_f16 {
+            state.f16_store = state
+                .gdn_states
+                .iter()
+                .map(|s| s.iter().map(|&v| crate::f16::f32_to_f16(v)).collect())
+                .collect();
+            state.commit_states();
+        }
         state.table = capture
             .kv_pages
             .iter()
@@ -681,6 +740,9 @@ impl ForwardState {
             }
         }
         self.refresh_page_cache();
+        // §8.3 f16 store: read the committed halves into the compute
+        // slices before any layer runs.
+        self.materialize_states();
 
         // Per-token activations for the window.
         let mut xs: Vec<Vec<f32>> = window
@@ -726,6 +788,9 @@ impl ForwardState {
                 .append_token(&mut self.table, &mut self.kv_len, &k_all, &v_all);
         }
         self.pos += u32::try_from(window.len()).unwrap_or(u32::MAX);
+        // §8.3 f16 store: commit the window's post-recurrence states
+        // through the halves (compute stayed f32; the store rounds).
+        self.commit_states();
         Ok(xs)
     }
 
@@ -1121,12 +1186,18 @@ fn score_pages(win: &QsaWindow<'_>, q_all: &[f32], pos: u32) -> Vec<(f32, usize)
     page_scores
 }
 
-/// Sparse QSA attention for one token (§5.5): `RoPE`'d q, page
-/// candidates scored by `q·meanK` (block select), top-`SELECT_PAGES`
-/// pages plus the intra-window K/V gathered per head into a per-head
-/// max-shifted softmax (the §5.5 `flash_decode_sparse` semantics: every
-/// head normalizes over its own sources), GQA head mapping, concat
-/// heads. The intra-window set includes the query token itself.
+/// QSA attention for one token (§5.5): `RoPE`'d q, page candidates
+/// scored by `q·meanK` (block select), top-`SELECT_PAGES` pages plus
+/// the intra-window K/V gathered per head into a per-head max-shifted
+/// softmax (the §5.5 `flash_decode_sparse` semantics: every head
+/// normalizes over its own sources), GQA head mapping, concat heads.
+/// The intra-window set includes the query token itself.
+///
+/// The §5.5 dense-attention A/B flag (R7, Days 27–28 eval) switches the
+/// candidate set: `dense_attention = true` attends *every* committed
+/// page in ascending page order, while the default keeps the top-8
+/// block select gathered in descending-score order — the regime the
+/// sparse-QSA eval measures against (§12 row 27–28).
 fn qsa_attention(win: &QsaWindow<'_>, qw: &QsaLayerWeights, h: &[f32], pos: u32) -> Vec<f32> {
     let cfg = win.cfg;
     let dh = cfg.qsa_head_dim;
@@ -1136,8 +1207,14 @@ fn qsa_attention(win: &QsaWindow<'_>, qw: &QsaLayerWeights, h: &[f32], pos: u32)
     let scale = 1.0 / (dh as f32).sqrt();
 
     let mut page_scores = score_pages(win, &q_all, pos);
-    page_scores.sort_by(|a, b| tie_key(b.0).total_cmp(&tie_key(a.0)));
-    let selected = &page_scores[..page_scores.len().min(SELECT_PAGES)];
+    // `score_pages` emits pages in ascending page order (the dense
+    // gather order); the sparse arm re-ranks by score and keeps the
+    // top-`SELECT_PAGES` block select (§5.5).
+    if !cfg.dense_attention {
+        page_scores.sort_by(|a, b| tie_key(b.0).total_cmp(&tie_key(a.0)));
+        page_scores.truncate(SELECT_PAGES);
+    }
+    let selected = &page_scores[..];
 
     // Per-head gather: per selected page, its committed cache slots
     // then its stashed window slots (ascending positions) — each head
