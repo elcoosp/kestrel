@@ -285,6 +285,15 @@ impl RoutingTraceRecorder {
         Self::default()
     }
 
+    /// Recorder over pre-built events — the recorded-trace path
+    /// (`crate::trace::RecordedTrace` re-loads a session's events into
+    /// a fresh recorder so the Days 9–12 ρ measurement consumes a
+    /// persisted `.ktrc` exactly like a live capture).
+    #[must_use]
+    pub fn from_events(events: Vec<RoutingEvent>) -> Self {
+        Self { events }
+    }
+
     /// Recorded events in append order (layer-major within a window).
     #[must_use]
     pub fn events(&self) -> &[RoutingEvent] {
